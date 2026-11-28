@@ -498,48 +498,6 @@
   .trade-vs-badge { width: 28px; height: 28px; font-size: 1rem; }
   .trade-picker-grid { grid-template-columns: repeat(auto-fill, minmax(80px, 1fr)); }
 }
-/* ── Trade system messages in chat ─────────────────── */
-/* Cancelled trade */
-.chat-msg.system-trade-msg {
-  justify-content: center;
-}
-.chat-msg.system-trade-msg .chat-msg-body {
-  background: rgba(201,168,76,0.07);
-  border: 1px solid rgba(201,168,76,0.22);
-  border-radius: 10px;
-  padding: 7px 16px;
-  text-align: center;
-  max-width: 100%;
-}
-.system-trade-text {
-  font-size: 0.8rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  /* Solid bright color — readable on any dark or map background */
-  color: #e8c97a;
-  text-shadow:
-    0 1px 6px rgba(0,0,0,0.95),
-    0 0px 2px rgba(0,0,0,1);
-}
-
-/* Cancelled variant — pinkish-red, still readable everywhere */
-.system-trade-text.cancelled,
-.system-trade-text[data-type="cancelled"] {
-  color: #f08080;
-  text-shadow:
-    0 1px 6px rgba(0,0,0,0.95),
-    0 0px 2px rgba(0,0,0,1);
-}
-
-/* Complete variant — green, still readable everywhere */
-.system-trade-text.complete,
-.system-trade-text[data-type="complete"] {
-  color: #7ecfa0;
-  text-shadow:
-    0 1px 6px rgba(0,0,0,0.95),
-    0 0px 2px rgba(0,0,0,1);
-}
-
 /* Fallback: if trade system msgs reuse the duel class, override here too */
 .chat-msg.system-duel-msg .system-duel-text[data-trade="cancelled"] {
   color: #f08080;
@@ -551,6 +509,7 @@
 }
 
 /* ── Trade system messages in chat ────────────────────────────────────
+   (single consolidated block — previously defined twice with near-identical values)
    The chat renderer should apply .system-trade-msg on the wrapper and
    .system-trade-text on the text span, with data-subtype="cancelled"
    or data-subtype="complete". Falls back to emoji-prefix detection.
@@ -575,12 +534,14 @@
 }
 /* Cancelled — red */
 .system-trade-text[data-subtype="cancelled"],
+.system-trade-text[data-type="cancelled"],
 .system-trade-text.cancelled {
   color: #f08080;
   text-shadow: 0 1px 6px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,1);
 }
 /* Complete — green */
 .system-trade-text[data-subtype="complete"],
+.system-trade-text[data-type="complete"],
 .system-trade-text.complete {
   color: #7ecfa0;
   text-shadow: 0 1px 6px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,1);

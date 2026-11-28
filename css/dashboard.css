@@ -46,11 +46,14 @@
 .inv-item,
 .profession-card,
 .market-item,
-.trade-card,
-.companion-card,
-.duel-card-wrapper {
+.companion-card {
   background: #2A2418 !important;
 }
+/* NOTE: .duel-card-wrapper and .trade-card used to be in the list above. Forcing
+   #2A2418 !important on the duel wrapper painted a brown slab across the full chat
+   width behind the duel card (the card itself is already dark), and on .trade-card it
+   overrode the dark card background defined in trade.css so that stylesheet's design
+   never rendered. Both now take their own styles (duel.css / trade.css). */
 
 /* Hardcoded background overrides — lift the darkest spots */
 /* battle log: win/loss backgrounds */

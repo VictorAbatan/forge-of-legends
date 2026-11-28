@@ -16,6 +16,13 @@ import {
 import { logoutUser, showToast, hideLoading } from "./auth.js";
 import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 import { getApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+// Shared combat stat rules (equipment tables, stat resolver, crit/dodge) — also used by duel.js
+import {
+  EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS, getRaceEquipBonus, calcEquipBonus,
+  effectiveMaxHp, effectiveMaxMana, resolveCombatStats, calcCritChance, calcDodgeChance,
+  companionBonus, companionExpMult, resourceFindMult, healingReceivedMult,
+  combatRegenAmount, lifestealChance,
+} from "./combat-stats.js";
 
 // ═══════════════════════════════════════════════════
 //  INVENTORY WRITE QUEUE  (prevents race conditions)
@@ -308,7 +315,7 @@ window.showBossRaidArena = function(state) {
   // Show boss info
   set('monster-name', state.boss.name);
   set('monster-grade', `Boss`);
-  updateBattleBars(state.boss.hp, state.boss.maxHp, state.party[state.leaderIdx].hp, state.party[state.leaderIdx].hpMax, 0, 0);
+  updateBattleBars(state.boss.hp, state.boss.maxHp, state.party[state.leaderIdx].hp, state.party[state.leaderIdx].maxHp, state.party[state.leaderIdx].mana || 0, state.party[state.leaderIdx].maxMana || 1);
   set('battle-player-name', state.party[state.leaderIdx].name);
   set('battle-player-rank', `${state.party[state.leaderIdx].rank||'Wanderer'} Lv.${_displayLevel(state.party[state.leaderIdx].level||1)}`);
   // Hide mana bar for now
@@ -1307,76 +1314,9 @@ window.tryStartBossRaid = function(bossId) {
 };
 //  EQUIPMENT STAT BONUSES
 // ═══════════════════════════════════════════════════
-const EQUIP_WEAPON_STATS = {
-  // E-GRADE
-  "Rusted Greatsword":{str:7}, "Crude Bow":{dex:6}, "Iron Dagger":{dex:5}, "Apprentice Wand":{int:8},
-  "Shortblade":{str:6}, "Bone Mace":{str:7}, "Hunter Knife":{dex:6}, "Quartz Rod":{int:9},
-  "Tin Blade":{str:5}, "Feather Knife":{dex:6},
-  // D-GRADE
-  "Obsidian Greatsword":{str:14,dex:5}, "Silver Wand":{int:12,dex:6}, "Longbow":{dex:13,str:5},
-  "Twin Daggers":{dex:11,str:6}, "Warhammer":{str:15,def:4}, "Arc Rod":{int:14,str:5},
-  "Bronze Blade":{str:13,dex:6}, "Hunter Bow":{dex:12,int:5}, "Spiked Mace":{str:14,dex:5},
-  "Mystic Knife":{dex:13,int:6},
-  // C-GRADE
-  "Silver Greatsword":{str:25,dex:8}, "Arcane Staff":{int:28,dex:10}, "Composite Bow":{dex:26,str:9},
-  "Assassin Daggers":{dex:27,int:8}, "Mystic Blade":{str:24,int:11}, "Spellknife":{dex:23,int:12},
-  "Dagon Bow":{dex:25,str:9}, "Bronze Cleaver":{str:28,dex:7}, "Dark Rod":{int:29,str:6}, "War Maul":{str:30,dex:5},
-  // B-GRADE
-  "Myth-Blade":{str:48,dex:15}, "High-Scepter":{int:50,str:14}, "Draconic Bow":{dex:47,str:16},
-  "Shadow-Strike":{dex:46,int:18}, "Warbreaker":{str:52,dex:10}, "Mystic Jian":{str:45,int:20},
-  "Phantom Longbow":{dex:48,int:14}, "Spellhammer":{str:51,int:12}, "Venom Daggers":{dex:47,str:16},
-  "Ancient Wand":{int:53,dex:10},
-  // A-GRADE
-  "Eragon-blade":{str:70,dex:20}, "Void-Steel":{str:75,def:15}, "Star Lance":{int:78,dex:18},
-  "Crack":{dex:68,int:22}, "Divine Fall":{str:72,int:20}, "Nether-Bow":{dex:69,str:19},
-  "Holy Relic":{int:77,str:16}, "Realm Cleaver":{str:74,dex:18}, "BeastFang":{dex:71,str:20},
-  "Scion":{str:73,int:17},
-  // S-GRADE
-  "Abjuration":{str:100,dex:40,int:30}, "Genesis":{int:100,str:35,dex:35}, "Longinus":{dex:100,str:40,int:25},
-  "Jingu Bang":{dex:100,int:45,str:20}, "Ragnarok":{str:100,dex:30,int:30}, "Godslayer":{int:100,str:30,dex:30},
-  "Durandal":{str:100,dex:35,int:20}, "Excalibur":{str:100,int:25,dex:35}, "Bane":{dex:100,int:35,str:25},
-  "Judgment":{int:100,str:30,dex:30},
-};
-const EQUIP_ARMOR_STATS = {
-  // E-GRADE
-  "Leather Vest":{def:6}, "Iron Plate":{def:8}, "Bone Armor":{def:7}, "Fur Coat":{def:5},
-  "Hide Armor":{def:6}, "Feather Cloak":{def:5}, "Tin Armor":{def:7}, "Copper Plate":{def:6},
-  "Marble Guard":{def:8}, "Obsidian Layer":{def:9},
-  // D-GRADE
-  "Steel Armor":{def:15,hp:7}, "Reinforced Leather":{def:13,hp:6}, "Silver Guard":{def:14,hp:7},
-  "Bone Plate":{def:16,hp:8}, "Fur Armor":{def:12,hp:6}, "Horned Armor":{def:17,hp:9},
-  "Scale Vest":{def:15,hp:7}, "Bronze Armor":{def:16,hp:8}, "Obsidian Plate":{def:18,hp:9},
-  "Marble Armor":{def:14,hp:6},
-  // C-GRADE
-  "Shining Armor":{def:30,hp:15}, "Bronze Cuirass":{def:32,hp:18}, "Jagged Chainmail":{def:28,hp:14},
-  "Bone Fortress":{def:31,hp:16}, "Obsidian Vest":{def:33,hp:17}, "Reptilian Scale":{def:29,hp:14},
-  "Shadow Cloak":{def:27,hp:13}, "Golden Cape":{def:26,hp:12}, "Warlord Hide":{def:30,hp:15},
-  "Arcane Shell":{def:34,hp:19},
-  // B-GRADE
-  "Void-Spell Armor":{def:50,hp:30}, "Golden Scales":{def:48,hp:25}, "Night Cloak":{def:45,hp:28},
-  "Spirit-Ward":{def:52,hp:35}, "Paladin's Mantle":{def:44,hp:24}, "Draconic Robe":{def:49,hp:27},
-  "Titanic Hide":{def:54,hp:39}, "Golden Warplate":{def:53,hp:36}, "Mythic Cuirass":{def:46,hp:26},
-  "Quintessence Mantle":{def:51,hp:33},
-  // A-GRADE
-  "Heart Hide":{def:75,hp:55}, "Destroyer Mantle":{def:79,hp:59}, "Chaos-garb":{def:68,hp:47},
-  "Devastator Armor":{def:66,hp:45}, "Tectonic-Mail":{def:72,hp:50}, "Elemental Shroud":{def:74,hp:52},
-  "Colossal Veil":{def:78,hp:58}, "Realm-Bound Tunic":{def:70,hp:49}, "Serpentine-Robe":{def:65,hp:44},
-  "Vasto-Shell":{def:76,hp:54},
-  // S-GRADE
-  "Saturn":{def:100,hp:80}, "Unshadowed":{def:100,hp:70}, "Null":{def:100,hp:78},
-  "Dominion":{def:100,hp:80}, "Godshroud":{def:100,hp:68}, "Oblivion":{def:100,hp:75},
-  "Gungnir":{def:100,hp:76}, "Imperium":{def:100,hp:79}, "Worldshell":{def:100,hp:74},
-  "Eternity":{def:100,hp:77},
-};
-
-function getRaceEquipBonus(race) {
-  // Spec: Dwarf +10% gear stats, Titan (ascended Dwarf) +20%
-  if (!race) return 0;
-  const r = race.toLowerCase();
-  if (r.includes('titan'))  return 0.20;  // Dwarf ascension
-  if (r.includes('dwarf'))  return 0.10;
-  return 0;
-}
+// Equipment tables (EQUIP_WEAPON_STATS / EQUIP_ARMOR_STATS), getRaceEquipBonus,
+// calcEquipBonus, effectiveMaxHp, resolveCombatStats and the crit/dodge formulas now
+// live in ./combat-stats.js so dashboard.js and duel.js can never drift apart.
 
 function _getRaceExpMult(race) {
   // Spec: Human +10% EXP, Sage (ascended Human) +20%
@@ -1387,10 +1327,9 @@ function _getRaceExpMult(race) {
   return 1;
 }
 
-function _getCompanionExpMult(companion) {
-  // Spec: Whispling +10% EXP gain
-  if (!companion) return 1;
-  return companion.toLowerCase() === 'whispling' ? 1.10 : 1;
+function _getCompanionExpMult(c) {
+  // Whispling: +10% EXP gain (scaled by companion level) — see combat-stats.js
+  return companionExpMult(c);
 }
 
 function _getLuckMult(charData) {
@@ -1659,10 +1598,12 @@ window.openEquipModal = function(type) {
         if (after - before !== 0) diff[k] = after - before;
       });
 
-      await updateDoc(charRef, { [field]: storeName });
+      // Also record WHICH copy is equipped (unique id) so its own enchant is the one used
+      await updateDoc(charRef, { [field]: storeName, [field + 'Iid']: selected.iid || '' });
       if (window._charData) {
         if (!window._charData.equipment) window._charData.equipment = {};
         window._charData.equipment[type] = storeName;
+        window._charData.equipment[type + 'Iid'] = selected.iid || '';
       }
       _renderEquipPanel(window._charData || {});
       populateDashboard(window._charData);   // ← refresh character panel stats
@@ -1716,10 +1657,11 @@ window.closeEquipModal = function() {
 window.unequipSlot = async function(type) {
   try {
     const field = type === 'weapon' ? 'equipment.weapon' : 'equipment.armor';
-    await updateDoc(doc(db, 'characters', _uid), { [field]: '' });
+    await updateDoc(doc(db, 'characters', _uid), { [field]: '', [field + 'Iid']: '' });
     if (window._charData) {
       if (!window._charData.equipment) window._charData.equipment = {};
       window._charData.equipment[type] = '';
+      window._charData.equipment[type + 'Iid'] = '';
     }
     _renderEquipPanel(window._charData || {});
     populateDashboard(window._charData);
@@ -3445,24 +3387,15 @@ export function initDashboard() {
 function populateDashboard(c) {
   window._charData = c;
   // Clamp hp/mana in charData on load — fixes any over-limit values from DB
-  const _hpClamped   = Math.min(c.hp   ?? 100, c.hpMax   ?? 100);
-  const _manaClamped = Math.min(c.mana ?? 50,  c.manaMax ?? 50);
+  const _hpClamped   = Math.min(c.hp   ?? 100, effectiveMaxHp(c));   // incl. armor HP — raw hpMax silently cut armor HP on every reload
+  const _manaClamped = Math.min(c.mana ?? 50,  effectiveMaxMana(c));
   if (_hpClamped !== (c.hp ?? 100) || _manaClamped !== (c.mana ?? 50)) {
     c.hp = _hpClamped; c.mana = _manaClamped;
     // Persist correction to Firestore silently
     if (_uid) updateDoc(doc(db, 'characters', _uid), { hp: _hpClamped, mana: _manaClamped }).catch(()=>{});
   }
-  // Compute equipment HP bonus early so all HP-max displays are correct
-  const _earlyEquipHpBonus = (() => {
-    let hp = 0;
-    if (c.equipment?.armor) {
-      const aBase = c.equipment.armor.replace(/\s*\+\d+$/, '').trim();
-      hp = EQUIP_ARMOR_STATS[aBase]?.hp || 0;
-    }
-    const racePct = getRaceEquipBonus(c.race);
-    return Math.round(hp * (1 + racePct));
-  })();
-  const _effectiveHpMax = (c.hpMax ?? 100) + _earlyEquipHpBonus;
+  // Max HP including armor HP — same helper every battle, regen and potion uses
+  const _effectiveHpMax = effectiveMaxHp(c);
   const classIcon = CLASS_ICONS[c.charClass] || "⚔️";
   const deityIcon = DEITY_ICONS[c.deity]     || "✨";
   const xpPct     = Math.min(100, Math.round(((c.xp||0)/(c.xpMax||100))*100));
@@ -3485,7 +3418,7 @@ function populateDashboard(c) {
   set("stat-hp",        c.hp      ?? 100);
   set("stat-hp-max",   `/ ${_effectiveHpMax}`);
   set("stat-mana",      c.mana    ?? 50);
-  set("stat-mana-max", `/ ${c.manaMax ?? 50}`);
+  set("stat-mana-max", `/ ${effectiveMaxMana(c)}`);
   const overviewLocRaw = (c.kingdom || c.location || "—").split("—")[0].trim();
   const overviewContRaw = c.continent || c.travelContinent || _resolveContinentFromLocation(c) || "";
   set("stat-loc",       overviewLocRaw ? overviewLocRaw.toUpperCase() : "—");
@@ -3524,10 +3457,9 @@ function populateDashboard(c) {
   set("prof-profession",   c.profession || "None yet");
   set("prof-faction",      c.faction    || "None yet");
   // Always refresh companion EXP/level UI using new PET GROWTH curve
-  const rankOrder = ["Wanderer","Follower","Disciple","Ascendant","Exalted","Mythic"];
-  const hasUnlocked = (rankOrder.indexOf(c.rank) >= 1) || c.isDeity;
+  const hasUnlocked = (RANK_ORDER.indexOf(c.rank) >= 1) || c.isDeity;   // Follower+ (was a bogus rank list that locked out Master and Crown+)
   if (c.companion && typeof c.companion === 'object' && c.companion.name) {
-    const COMPANION_EXP_TABLE = [0, 1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000];
+    const COMPANION_EXP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000] /* EXP needed to leave level N is [N-1]: 1→2 = 1000 … 9→10 = 15000 (was shifted one level) */;
     let compLevel = c.companionLevel || 1;
     let compExp = c.companionExp || 0;
     let compXpMax = COMPANION_EXP_TABLE[compLevel-1] || 1000;
@@ -3547,7 +3479,7 @@ function populateDashboard(c) {
   set("prof-bio",          c.bio        || "No history written yet.");
 
   set("s-hp",    `${c.hp??100} / ${_effectiveHpMax}`);
-  set("s-mana",  `${c.mana??50} / ${c.manaMax??50}`);
+  set("s-mana",  `${c.mana??50} / ${effectiveMaxMana(c)}`);
   set("s-gold",  c.gold  ?? 100);
   set("s-xp",    `${c.xp??0} / ${c.xpMax??100}`);
   set("s-faith", c.faithLevel ?? 0);
@@ -3559,28 +3491,8 @@ function populateDashboard(c) {
   // Stat allocation + equipment bonuses
   const stats = c.stats || { str:10, int:10, def:10, dex:10 };
   const pts   = c.statPoints ?? 20;
-  // Equipment bonuses
-  let equipBonus = { str:0, int:0, def:0, dex:0, hp:0 };
-  if (c.equipment?.weapon) {
-    const wBase = c.equipment.weapon.replace(/\s*\+\d+$/, '').trim();
-    const w = EQUIP_WEAPON_STATS[wBase];
-    if (w) {
-      // Find enchant level from inventory item
-      const wEnchant = (window._allInvItems || []).find(i => (i.name||'').replace(/\s*\+\d+$/,'').trim() === wBase)?.enchantLevel || 0;
-      for (const k in w) equipBonus[k] = (equipBonus[k]||0) + w[k] + (w[k] ? wEnchant : 0);
-    }
-  }
-  if (c.equipment?.armor) {
-    const aBase = c.equipment.armor.replace(/\s*\+\d+$/, '').trim();
-    const a = EQUIP_ARMOR_STATS[aBase];
-    if (a) {
-      const aEnchant = (window._allInvItems || []).find(i => (i.name||'').replace(/\s*\+\d+$/,'').trim() === aBase)?.enchantLevel || 0;
-      for (const k in a) equipBonus[k] = (equipBonus[k]||0) + a[k] + (a[k] ? aEnchant : 0);
-    }
-  }
-  // Race bonus
-  const raceBonusPct = getRaceEquipBonus(c.race);
-  for (const k in equipBonus) equipBonus[k] = Math.round(equipBonus[k] * (1 + raceBonusPct));
+  // Equipment bonuses (shared rules: enchant, +N in name, Dwarf/Titan gear bonus)
+  const equipBonus = calcEquipBonus(c);
   // Total stats
   const totalStats = {
     str:   (stats.str??10) + (equipBonus.str||0),
@@ -4521,24 +4433,16 @@ async function _useItemInner(itemName, kind) {
     // Spec: Minor=+20% HP, Standard=+40% HP, Greater=+70% HP
     const pct     = itemName.includes('Minor') ? 0.20 : itemName.includes('Greater') ? 0.70 : 0.40;
     // Use effective max HP (base + armor equipment bonus) so potions heal to the correct cap
-    const equipHpBonus = (() => {
-      let hp = 0;
-      if (_charData.equipment?.armor) {
-        const aBase = (_charData.equipment.armor || '').replace(/\s*\+\d+$/, '').trim();
-        hp = (typeof EQUIP_ARMOR_STATS !== 'undefined' && EQUIP_ARMOR_STATS[aBase]?.hp) || 0;
-      }
-      return Math.round(hp * (1 + (typeof getRaceEquipBonus === 'function' ? getRaceEquipBonus(_charData.race) : 0)));
-    })();
-    const maxHp   = (_charData.hpMax || 100) + equipHpBonus;
+    const maxHp   = effectiveMaxHp(_charData);
     const curHp   = _charData.hp    || 0;
-    const heal    = Math.round(maxHp * pct);
+    const heal    = Math.round(maxHp * pct * healingReceivedMult(_charData));   // Glimmer: +healing received
     const applied = Math.min(heal, maxHp - curHp);
     updates.hp = Math.min(maxHp, curHp + applied);
     toastMsg = `Used ${itemName} — restored ${applied} HP (+${Math.round(pct*100)}% of max)`;
   } else if (itemName.includes('Mana Potion')) {
     // Spec: Minor=+20% Mana, Standard=+40% Mana, Greater=+70% Mana
     const pct      = itemName.includes('Minor') ? 0.20 : itemName.includes('Greater') ? 0.70 : 0.40;
-    const maxMana  = _charData.manaMax || 50;
+    const maxMana  = effectiveMaxMana(_charData);
     const curMana  = _charData.mana    || 0;
     const restore  = Math.round(maxMana * pct);
     const applied  = Math.min(restore, maxMana - curMana);
@@ -4637,8 +4541,8 @@ async function _useItemInner(itemName, kind) {
       _consumeOne(inv, itemName);   // aborts if the server no longer has it
     }, {
       isDead: false,
-      hp: _charData.hpMax || 100,
-      mana: _charData.manaMax || 50,
+      hp: effectiveMaxHp(_charData),
+      mana: effectiveMaxMana(_charData),
       resurrectAt: null
     });
     await refreshCharData();
@@ -4672,8 +4576,12 @@ async function _useItemInner(itemName, kind) {
     const WELCOME_BONUS = 20;
     const RANK_ORDER = ['Wanderer','Follower','Disciple','Master','Exalted','Crown','Supreme','Legend','Myth','Eternal'];
     const rankIdx      = Math.max(0, RANK_ORDER.indexOf(_charData.rank || 'Wanderer'));
+    // Level is stored as an ABSOLUTE number (rankIdx*100 + level-in-rank) and each
+    // ascension also moves it up by one without granting the +3 level-up points —
+    // it grants +25 instead. So only (level - 1 - rankIdx) steps were real
+    // level-ups; counting them all over-refunded 3 points per rank ascended.
     const earnedPoints = WELCOME_BONUS
-      + Math.max(0, ((_charData.level || 1) - 1) * 3)
+      + Math.max(0, ((_charData.level || 1) - 1 - rankIdx) * 3)
       + rankIdx * 25;
     await _invWrite(_uid, inv => {
       _consumeOne(inv, itemName);   // aborts if the server no longer has it
@@ -7793,7 +7701,7 @@ window._doGather = async function() {
     const _luckM    = _getLuckMult(_charData);
     const _raceR    = (_charData?.race || '').toLowerCase();
     const _raceLk   = (_raceR.includes('fairy') || _raceR.includes('spirit')) ? 1.10 : 1;
-    const _trackit  = (_charData?.companion?.name || '').toLowerCase() === 'trackit' ? 1.10 : 1;
+    const _trackit  = resourceFindMult(_charData);   // Trackit: +10% resource find rate (level-scaled)
     const _totalLuck = _luckM * _raceLk * _trackit;
     const roll = Math.max(0, (Math.random() * 100) / _totalLuck);
 
@@ -7825,7 +7733,7 @@ window._doGather = async function() {
     // server value was an absolute computed from the local copy, so a stale tab,
     // the weekly penalty or a refresh mid-gather left the XP bar and the stored
     // XP disagreeing.
-    const COMP_TABLE = [0,1000,1800,3000,4200,5700,7000,9600,12000,15000];
+    const COMP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000];
     const compGain = ({ common:10, uncommon:25, rare:60, legendary:150, mythic:500 }[rarity] || 10) * count;
     const _prog = (src) => {
       let profXp = (src.professionXp || 0) + xpGainFinal;
@@ -8151,10 +8059,12 @@ window.openEquipModal = function(type) {
       const field = type === 'weapon' ? 'equipment.weapon' : 'equipment.armor';
       // Always store the base name — enchant level lives on the inventory item
       const storeName = (selected.name || '').replace(/\s*\+\d+$/, '').trim();
-      await updateDoc(charRef, { [field]: storeName });
+      // Also record WHICH copy is equipped (unique id) so its own enchant is the one used
+      await updateDoc(charRef, { [field]: storeName, [field + 'Iid']: selected.iid || '' });
       if (window._charData) {
         if (!window._charData.equipment) window._charData.equipment = {};
         window._charData.equipment[type] = storeName;
+        window._charData.equipment[type + 'Iid'] = selected.iid || '';
       }
       _renderEquipPanel(window._charData || {});
       populateDashboard(window._charData);
@@ -9661,23 +9571,10 @@ function _getPrimaryStat(charClass, stats) {
 // ── Crit & Dodge helpers ───────────────────────────────────────────────────
 // Returns the player's crit chance (0–0.60) based on companions, race, and
 // any active battle-state buff (e.g. Predator's Instinct).
-function _calcCritChance(char, battleState) {
-  let chance = 0.05; // base 5%
-  const comp = (char?.companion?.name || '').toLowerCase();
-  if (comp === 'duskit') chance += 0.10;
-  const race = (char?.race || '').toLowerCase();
-  if (race.includes('fairy')) chance += 0.03;
-  // Predator's Instinct / active crit buff stored in battleState
-  if (battleState?.critBoost) chance += battleState.critBoost;
-  return Math.min(0.60, chance);
-}
+function _calcCritChance(char, battleState) { return calcCritChance(char, battleState); }
 
 // Returns the player's dodge chance (0–0.35) based on DEX advantage.
-function _calcDodgeChance(playerDex, monsterDex) {
-  if (playerDex <= monsterDex) return 0;
-  const advantage = playerDex - monsterDex;
-  return Math.min(0.35, Math.floor(advantage / 10) * 0.01);
-}
+function _calcDodgeChance(playerDex, monsterDex) { return calcDodgeChance(playerDex, monsterDex); }
 
 // Rolls a crit. Returns { isCrit, mult } where mult is 1.0 or 1.5.
 function _rollCrit(chance) {
@@ -10050,9 +9947,8 @@ function _rollDrops(grade, zoneName) {
     rareBonusDrop = null;
   }
 
-  // Spriglet companion: +5% gold drop
-  const spriglet = (_charData?.companion?.name || '').toLowerCase() === 'spriglet' ? 1.05 : 1;
-  const gold = Math.round(_randInt(goldRange[0], goldRange[1]) * spriglet);
+  // (Spriglet's bonus is +5% HP regen per combat turn — not a gold bonus.)
+  const gold = _randInt(goldRange[0], goldRange[1]);
 
   // Luck potion multiplier boosts item drop chances
   const luckMult = _getLuckMult(_charData);
@@ -10142,8 +10038,8 @@ async function _clientStartBattle(grade, zoneName=null, existingMonster=null) {
   const monster = existingMonster || _generateMonster(grade, zoneName);
   const state = {
     grade, monster,
-    playerHp:   char.hp   ?? char.hpMax   ?? 100,
-    playerMana: char.mana ?? char.manaMax ?? 50,
+    playerHp:   char.hp   ?? effectiveMaxHp(char),
+    playerMana: char.mana ?? effectiveMaxMana(char),
     turn: 1, status: "active",
   };
   // Save to Firestore so battleTurn can pick it up
@@ -10159,36 +10055,8 @@ async function _clientStartBattle(grade, zoneName=null, existingMonster=null) {
 // Mirrors _buildFighter but returns only the stats object (str/int/def/dex).
 // Applies: equipment bonuses + Dwarf/Titan gear bonus + food buffs + race bonuses + companion bonuses.
 function _resolveCombatStats(c) {
-  const base  = c.stats || { str:10, int:10, def:10, dex:10 };
-  const bonus = _calcEquipBonus(c);   // equipment + Dwarf race gear bonus
-
-  let str = (base.str ?? 10) + (bonus.str || 0);
-  let int_ = (base.int ?? 10) + (bonus.int || 0);
-  let def  = (base.def ?? 10) + (bonus.def || 0);
-  let dex  = (base.dex ?? 10) + (bonus.dex || 0);
-
-  // Active food buffs (timed)
-  const now = Date.now();
-  const foods = c.activeFoods || {};
-  if (foods.str && foods.str.expiry > now) str  = Math.round(str  * (1 + foods.str.pct));
-  if (foods.int && foods.int.expiry > now) int_ = Math.round(int_ * (1 + foods.int.pct));
-  if (foods.def && foods.def.expiry > now) def  = Math.round(def  * (1 + foods.def.pct));
-  if (foods.dex && foods.dex.expiry > now) dex  = Math.round(dex  * (1 + foods.dex.pct));
-
-  // Race bonuses
-  const race = (c.race || '').toLowerCase();
-  if (race.includes('orc') || race.includes('warlord'))  str  = Math.round(str  * 1.10);
-  if (race.includes('undead') || race.includes('lich'))  def  = Math.round(def  * 1.10);
-
-  // Companion bonuses
-  const comp = (c.companion?.name || '').toLowerCase();
-  if (comp === 'emberling') str  = Math.round(str  * 1.10);
-  if (comp === 'pebblin')   def  += 10;
-  if (comp === 'zappit')    dex  = Math.round(dex  * 1.10);
-  if (comp === 'trackit')   dex  = Math.round(dex  * 1.06);
-  if (comp === 'whispling') int_ = Math.round(int_ * 1.10);
-
-  return { str, int: int_, def, dex };
+  const r = resolveCombatStats(c);          // shared rules (combat-stats.js)
+  return { str: r.str, int: r.int, def: r.def, dex: r.dex };
 }
 
 async function _clientBattleTurn(action, skillName) {
@@ -10207,7 +10075,7 @@ async function _clientBattleTurn(action, skillName) {
   const stats  = _resolveCombatStats(char);
   const log    = [];
   let { playerHp, playerMana, monster } = b;
-  const playerHpMax = char.hpMax || 100;
+  const playerHpMax = effectiveMaxHp(char);
 
   // ── Flee ──
   if (action === 'flee') {
@@ -10251,7 +10119,7 @@ async function _clientBattleTurn(action, skillName) {
     if (monster.hp <= 0) {
       const drops  = _rollDrops(b.grade, b.zoneName || monster?.zoneName);
       const _veilExpBonus = _charData?.deity === 'Veil' ? (1 + _getFaithBlessingPct(_charData)) : 1;
-      const expGain = Math.round(((b.zoneName||monster?.zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[b.zoneName||monster?.zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[b.grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData?.companion?.name) * _veilExpBonus * _getExpBuffMult(_charData));
+      const expGain = Math.round(((b.zoneName||monster?.zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[b.zoneName||monster?.zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[b.grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData) * _veilExpBonus * _getExpBuffMult(_charData));
       // Transactional payout (see _commitKillReward) — no stale local overwrite.
       const _kr = await _commitKillReward(uid, { drops, expGain, hp: playerHp, mana: playerMana });
       let newLevel = char.level, newRank = char.rank, leveledUp = false;
@@ -10267,7 +10135,7 @@ async function _clientBattleTurn(action, skillName) {
 
   // ── Tick HoT ──
   if (b.hotActive && b.hotTurns > 0) {
-    const hotHeal = Math.round(playerHpMax * b.hotPct);
+    const hotHeal = Math.round(playerHpMax * b.hotPct * healingReceivedMult(_charData));
     playerHp = Math.min(playerHpMax, playerHp + hotHeal);
     const newTurns = b.hotTurns - 1;
     log.push(`💚 Regeneration: +${hotHeal} HP! (${newTurns} turns left)`);
@@ -10276,6 +10144,7 @@ async function _clientBattleTurn(action, skillName) {
     });
   }
 
+  const _monHpBeforeAction = monster.hp;   // for Nibblit: damage dealt by this action
   // ── Player action ──
   let battleUpdates = {};
 
@@ -10296,8 +10165,8 @@ async function _clientBattleTurn(action, skillName) {
     if (typeof updateBattleBars === 'function') {
       updateBattleBars(
         monster.hp, monster.maxHp || _currentBattle?.monster?.maxHp || monster.hp,
-        playerHp,   char.hpMax||100,
-        playerMana, char.manaMax||50
+        playerHp,   effectiveMaxHp(char),
+        playerMana, effectiveMaxMana(char)
       );
     }
 
@@ -10320,8 +10189,8 @@ async function _clientBattleTurn(action, skillName) {
       if (typeof updateBattleBars === 'function') {
         updateBattleBars(
           monster.hp, monster.maxHp || _currentBattle?.monster?.maxHp || monster.hp,
-          playerHp,   char.hpMax||100,
-          playerMana, char.manaMax||50
+          playerHp,   effectiveMaxHp(char),
+          playerMana, effectiveMaxMana(char)
         );
       }
     }
@@ -10330,6 +10199,14 @@ async function _clientBattleTurn(action, skillName) {
   log.push(`👹 Monster HP: ${monster.hp} / ${monster.maxHp}`);
   const activeState = { ...b, ...battleUpdates };
 
+  // ── Nibblit: chance to lifesteal the damage this action dealt ──
+  {
+    const _dealt = _monHpBeforeAction - monster.hp;
+    if (_dealt > 0 && Math.random() < lifestealChance(_charData)) {
+      const _ls = Math.min(_dealt, playerHpMax - playerHp);
+      if (_ls > 0) { playerHp += _ls; log.push(`🩸 Nibblit siphons ${_ls} HP!`); }
+    }
+  }
   // ── Summon tick ──
   if (activeState.summonActive && activeState.summonTurns > 0) {
     const intWithBuff = Math.round((stats.int || 10) * (1 + (activeState.buff_int || 0)));
@@ -10346,12 +10223,12 @@ async function _clientBattleTurn(action, skillName) {
   if (monster.hp <= 0) {
     const drops  = _rollDrops(b.grade, b.zoneName || monster?.zoneName);
     const _veilExpBonus = _charData?.deity === 'Veil' ? (1 + _getFaithBlessingPct(_charData)) : 1;
-        const expGain = Math.round(((b.zoneName||monster?.zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[b.zoneName||monster?.zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[b.grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData?.companion?.name) * _veilExpBonus * _getExpBuffMult(_charData));
+        const expGain = Math.round(((b.zoneName||monster?.zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[b.zoneName||monster?.zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[b.grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData) * _veilExpBonus * _getExpBuffMult(_charData));
     const extra = {};   // companion fields, merged into the transactional payout
     // Award companion EXP for battle victory
     let companionExpMsg = '';
     if (char.companion) {
-      const COMPANION_EXP_TABLE = [0, 1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000];
+      const COMPANION_EXP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000] /* EXP needed to leave level N is [N-1]: 1→2 = 1000 … 9→10 = 15000 (was shifted one level) */;
       let companionLevel = char.companionLevel || 1;
       let companionExp   = char.companionExp   || 0;
       let companionXpMax = COMPANION_EXP_TABLE[companionLevel-1] || 1000;
@@ -10433,6 +10310,11 @@ async function _clientBattleTurn(action, skillName) {
     _renderBattleStatus({ ...b, ...battleUpdates }, false);
   }
 
+  // ── Spriglet: HP regen at the end of each combat turn ──
+  if (playerHp > 0) {
+    const _reg = Math.min(combatRegenAmount(_charData, playerHpMax), playerHpMax - playerHp);
+    if (_reg > 0) { playerHp += _reg; log.push(`🌿 Spriglet restores ${_reg} HP.`); }
+  }
   // ── Defeat ──
   if (playerHp <= 0) {
     // FIXED: Was a raw updateDoc with `char.inventory` (stale snapshot).
@@ -10472,9 +10354,9 @@ async function _clientAutoBattle(grade, maxTurns=15, zoneName=null) {
   const primary = _getPrimaryStat(char.charClass, stats);
   const monster = _generateMonster(grade, zoneName);
   const log = [`⚔️ Auto-battle started vs ${monster.name}!`];
-  let playerHp   = char.hp   ?? char.hpMax   ?? 100;
-  let playerMana = char.mana ?? char.manaMax ?? 50;
-  const playerHpMax = char.hpMax || 100;
+  let playerHp   = char.hp   ?? effectiveMaxHp(char);
+  let playerMana = char.mana ?? effectiveMaxMana(char);
+  const playerHpMax = effectiveMaxHp(char);
   let monHp = monster.hp;
   let status = "ongoing", turn = 0;
 
@@ -10542,7 +10424,7 @@ async function _clientAutoBattle(grade, maxTurns=15, zoneName=null) {
   if (status === "victory") {
     const drops   = _rollDrops(grade, zoneName);
     const _veilExpBonus2 = _charData?.deity === 'Veil' ? (1 + _getFaithBlessingPct(_charData)) : 1;
-    const expGain = Math.round(((zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData?.companion?.name) * _veilExpBonus2 * _getExpBuffMult(_charData));
+    const expGain = Math.round(((zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData) * _veilExpBonus2 * _getExpBuffMult(_charData));
     const inv = [...(char.inventory||[])];
     drops.items.forEach(item => {
       const ex = inv.find(i => i.name === item.name);
@@ -10558,7 +10440,7 @@ async function _clientAutoBattle(grade, maxTurns=15, zoneName=null) {
     // Award companion EXP for auto-battle victory
     let companionExpMsg = '';
     if (char.companion) {
-      const COMPANION_EXP_TABLE = [0, 1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000];
+      const COMPANION_EXP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000] /* EXP needed to leave level N is [N-1]: 1→2 = 1000 … 9→10 = 15000 (was shifted one level) */;
       let companionLevel = char.companionLevel || 1;
       let companionExp   = char.companionExp   || 0;
       let companionXpMax = COMPANION_EXP_TABLE[companionLevel-1] || 1000;
@@ -10803,7 +10685,7 @@ function _applySkill(skillName, playerHp, playerMana, playerHpMax, monster, stat
       break;
     }
     case "heal": {
-      const _glimmerMult = (_charData?.companion?.name || '').toLowerCase() === 'glimmer' ? 1.15 : 1;
+      const _glimmerMult = healingReceivedMult(_charData);
       const healed = Math.round(playerHpMax * sk.healPct * _glimmerMult);
       playerHp = Math.min(playerHpMax, playerHp + healed);
       log.push(`💚 ${skillName}: Restored ${healed} HP!`);
@@ -10965,7 +10847,7 @@ function _applySkill(skillName, playerHp, playerMana, playerHpMax, monster, stat
         log.push(`🐉 Offering: No active summons to sacrifice!`);
         break;
       }
-      const _glimmerM = (_charData?.companion?.name || '').toLowerCase() === 'glimmer' ? 1.15 : 1;
+      const _glimmerM = healingReceivedMult(_charData);
       const healed = Math.round(playerHpMax * sk.healPct * _glimmerM);
       playerHp = Math.min(playerHpMax, playerHp + healed);
       // Reduce summon count by 1 (Leviathan cannot be sacrificed)
@@ -11145,10 +11027,10 @@ function _launchAutoBattleLoop(grade, zoneName) {
 
   let killCount    = 0; // tracks kills THIS session only (for in-memory pool guard)
   let skillIdx     = 0;
-  let playerHp     = char.hp    ?? char.hpMax   ?? 100;
-  let playerMana   = char.mana  ?? char.manaMax ?? 50;
-  const playerHpMax   = char.hpMax   || 100;
-  const playerManaMax = char.manaMax || 50;
+  let playerHp     = char.hp    ?? effectiveMaxHp(char);
+  let playerMana   = char.mana  ?? effectiveMaxMana(char);
+  const playerHpMax   = effectiveMaxHp(char);
+  const playerManaMax = effectiveMaxMana(char);
 
   // Read existing kill count so HUD reflects real state (e.g. resuming after manual fights)
   const existingKills = _getZoneKills(zoneName).count || 0;
@@ -11259,12 +11141,13 @@ function _launchAutoBattleLoop(grade, zoneName) {
 
       // ── Tick HoT on player ──
       if (battleState.hotActive && battleState.hotTurns > 0) {
-        const hotHeal = Math.round(playerHpMax * battleState.hotPct);
+        const hotHeal = Math.round(playerHpMax * battleState.hotPct * healingReceivedMult(_charData));
         playerHp = Math.min(playerHpMax, playerHp + hotHeal);
         battleState.hotTurns--;
         if (battleState.hotTurns <= 0) battleState.hotActive = false;
       }
 
+      const _monHpBeforeAction = monHp;   // for Nibblit: damage dealt by this action
       // ── Priority-based AI skill selection (spec Section 7) ──────────────
       // P1 Survival: heal if HP < 25%
       // P2 Buff maintenance: buff if no offensive buff active
@@ -11354,6 +11237,14 @@ function _launchAutoBattleLoop(grade, zoneName) {
         monHp = Math.max(0, monHp - dmg);
       }
 
+      // Nibblit: chance to lifesteal the damage this action dealt
+      {
+        const _dealt = _monHpBeforeAction - monHp;
+        if (_dealt > 0 && Math.random() < lifestealChance(char)) {
+          const _ls = Math.min(_dealt, playerHpMax - playerHp);
+          if (_ls > 0) { playerHp += _ls; addBattleLog(`🩸 Nibblit siphons ${_ls} HP!`); }
+        }
+      }
       // Monster counter-attack (skip if stunned or skip-on-killed)
       if (monHp > 0) {
         if (battleState.monsterStunned) {
@@ -11385,6 +11276,11 @@ function _launchAutoBattleLoop(grade, zoneName) {
         _renderBattleStatus(battleState, true);
       }
 
+      // Spriglet: HP regen at the end of each combat turn
+      if (playerHp > 0) {
+        const _reg = Math.min(combatRegenAmount(char, playerHpMax), playerHpMax - playerHp);
+        if (_reg > 0) { playerHp += _reg; addBattleLog(`🌿 Spriglet restores ${_reg} HP.`); }
+      }
       updateBattleBars(monHp, monster.hp, playerHp, playerHpMax, playerMana, playerManaMax);
       // Keep live values accessible so _useBattlePotion can sync _charData before healing
       window._autoBattleLiveHp   = playerHp;
@@ -11431,7 +11327,7 @@ function _launchAutoBattleLoop(grade, zoneName) {
     killCount++;
     const drops   = _rollDrops(grade, zoneName);
     const _veilExpBonus2 = _charData?.deity === 'Veil' ? (1 + _getFaithBlessingPct(_charData)) : 1;
-    const expGain = Math.round(((zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData?.companion?.name) * _veilExpBonus2 * _getExpBuffMult(_charData));
+    const expGain = Math.round(((zoneName ? LEVEL_BAND_STATS[ZONE_LEVEL_BAND[zoneName]]?.exp : null) || MONSTER_EXP_LOCAL[grade] || 10) * _getRaceExpMult(_charData?.race) * _getCompanionExpMult(_charData) * _veilExpBonus2 * _getExpBuffMult(_charData));
     // Pay out FIRST, transactionally (see _commitKillReward). Quest hooks run
     // afterwards so any quest reward they trigger builds on the committed
     // inventory instead of racing ahead of it and getting overwritten.
@@ -11730,7 +11626,7 @@ function showBattleArena(monster, playerHp, playerMana) {
     set('monster-name',  monster.name);
     set('monster-grade', monster.levelBand ? `Lv. ${monster.levelBand}` : `Grade ${monster.grade}`);
     console.log('[BATTLE] Monster name/grade set');
-    updateBattleBars(monster.hp, monster.maxHp, playerHp, _charData?.hpMax||100, playerMana, _charData?.manaMax||50);
+    updateBattleBars(monster.hp, monster.maxHp, playerHp, effectiveMaxHp(_charData), playerMana, effectiveMaxMana(_charData));
     console.log('[BATTLE] Battle bars updated');
 
     set('battle-player-name', _charData?.name || '—');
@@ -11891,8 +11787,8 @@ window._battleTurn = async function(action, skillName) {
     if (d.status === 'ongoing') {
       updateBattleBars(
         d.monster.hp, d.monster.maxHp || _currentBattle?.monster?.maxHp || d.monster.hp,
-        d.playerHp,   _charData?.hpMax||100,
-        d.playerMana, _charData?.manaMax||50
+        d.playerHp,   effectiveMaxHp(_charData),
+        d.playerMana, effectiveMaxMana(_charData)
       );
       btns.forEach(b => b.disabled = false);
       // Update skill menu for new mana/buffs
@@ -12022,8 +11918,8 @@ window._useBattlePotion = async function(itemName, kind) {
       liveMana = _charData.mana || 0;
     }
   }
-  const hpMax   = _charData.hpMax   || 100;
-  const manaMax = _charData.manaMax || 50;
+  const hpMax   = effectiveMaxHp(_charData);
+  const manaMax = effectiveMaxMana(_charData);
 
   // ── Step 3: Compute healed values immediately (no async needed) ───────────
   const isHpPotion   = kind === 'hp'   || itemName.includes('HP Potion')   || itemName.includes('Health Potion');
@@ -12033,7 +11929,7 @@ window._useBattlePotion = async function(itemName, kind) {
 
   if (isHpPotion) {
     const pct  = itemName.includes('Minor') ? 0.20 : itemName.includes('Greater') ? 0.70 : 0.40;
-    const heal = Math.round(hpMax * pct);
+    const heal = Math.round(hpMax * pct * healingReceivedMult(_charData));   // Glimmer: +healing received
     newHp = Math.min(hpMax, liveHp + heal);   // cap strictly at hpMax — prevents immortality
     window.showToast(`💊 ${itemName}: +${heal} HP restored!`, 'success');
   } else if (isManaPotion) {
@@ -12184,8 +12080,8 @@ window.adminRevivePlayer = async function(targetUid) {
     if (!data.isDead) { window.showToast('Player is not dead.', 'info'); return; }
     await updateDoc(charRef, {
       isDead: false,
-      hp: data.hpMax || 100,
-      mana: data.manaMax || 50,
+      hp: effectiveMaxHp(data),
+      mana: effectiveMaxMana(data),
       resurrectAt: null
     });
     if (uid === _uid) {
@@ -12729,74 +12625,12 @@ let _pvpState = null;
 //  BOSS RAID — ARENA + TURN LOGIC
 // ═══════════════════════════════════════════════════
 
-function _calcEquipBonus(c) {
-  let bonus = { str:0, int:0, def:0, dex:0, hp:0 };
-  // Always use the raw Firestore inventory (c.inventory) for enchant lookup — NOT the filtered
-  // display array (_allInvItems excludes equipped items, so enchant level would read as 0).
-  const rawInv = c.inventory || window._allInvItems || [];
-  if (c.equipment?.weapon) {
-    const wBase = c.equipment.weapon.replace(/\s*\+\d+$/, '').trim();
-    const w = EQUIP_WEAPON_STATS[wBase];
-    if (w) {
-      const wItem = rawInv.find(i => (i.name||'').replace(/\s*\+\d+$/,'').trim() === wBase);
-      const wEnchant = wItem?.enchantLevel || parseInt((wItem?.name||'').match(/\+(\d+)$/)?.[1] || '0');
-      // Enchant adds +1 per level only to stats the weapon/armor actually contributes (consistent with duel.js)
-      for (const k in w) bonus[k] = (bonus[k]||0) + w[k] + (w[k] ? wEnchant : 0);
-    }
-  }
-  if (c.equipment?.armor) {
-    const aBase = c.equipment.armor.replace(/\s*\+\d+$/, '').trim();
-    const a = EQUIP_ARMOR_STATS[aBase];
-    if (a) {
-      const aItem = rawInv.find(i => (i.name||'').replace(/\s*\+\d+$/,'').trim() === aBase);
-      const aEnchant = aItem?.enchantLevel || parseInt((aItem?.name||'').match(/\+(\d+)$/)?.[1] || '0');
-      for (const k in a) bonus[k] = (bonus[k]||0) + a[k] + (a[k] ? aEnchant : 0);
-    }
-  }
-  const racePct = getRaceEquipBonus(c.race);
-  for (const k in bonus) bonus[k] = Math.round(bonus[k] * (1 + racePct));
-  return bonus;
-}
+function _calcEquipBonus(c) { return calcEquipBonus(c); }   // shared (combat-stats.js)
 
 function _buildFighter(c) {
-  const stats = c.stats || { str:10, int:10, def:10, dex:10 };
-  const bonus = _calcEquipBonus(c);
-
-  // ── Base stats + equipment ──────────────────────────────────────────
-  let str = (stats.str??10) + (bonus.str||0);
-  let int_ = (stats.int??10) + (bonus.int||0);
-  let def = (stats.def??10) + (bonus.def||0);
-  let dex = (stats.dex??10) + (bonus.dex||0);
-  let maxHp  = c.hpMax  ?? 100;
-  let maxMana = c.manaMax ?? 50;
-
-  // ── Active food buffs (timed, stored on charData.activeFoods) ──────
-  const now = Date.now();
-  const foods = c.activeFoods || {};
-  if (foods.str && foods.str.expiry > now) str  = Math.round(str  * (1 + foods.str.pct));
-  if (foods.int && foods.int.expiry > now) int_ = Math.round(int_ * (1 + foods.int.pct));
-  if (foods.def && foods.def.expiry > now) def  = Math.round(def  * (1 + foods.def.pct));
-  if (foods.dex && foods.dex.expiry > now) dex  = Math.round(dex  * (1 + foods.dex.pct));
-
-  // ── Race bonuses (spec) ─────────────────────────────────────────────
-  // Human: +10% EXP (applied at EXP award time, not here)
-  // Orc: +10% melee damage (applied in damage calc via companion/race flag)
-  // Undead: +10% melee resistance → effective DEF boost
-  // Dragonborn: +10% magic resistance → tracked separately
-  const race = (c.race || '').toLowerCase();
-  if (race.includes('orc') || race.includes('warlord'))     str  = Math.round(str  * 1.10);
-  if (race.includes('undead') || race.includes('lich'))     def  = Math.round(def  * 1.10);
-  if (race.includes('fairy') || race.includes('spirit'))    { /* luck applied in drop rolls */ }
-
-  // ── Companion bonuses (spec) ────────────────────────────────────────
-  const comp = (c.companion?.name || '').toLowerCase();
-  if (comp === 'emberling') str  = Math.round(str  * 1.10);   // +10% STR
-  if (comp === 'pebblin')   def  += 10;                        // +10 flat DEF
-  if (comp === 'zappit')    dex  = Math.round(dex  * 1.10);   // +10% DEX (Trackit +6% DEX)
-  if (comp === 'trackit')   dex  = Math.round(dex  * 1.06);
-  if (comp === 'bubbloon')  maxMana = Math.round(maxMana * 1.10); // +10% mana pool
-  if (comp === 'glimmer')   { /* +15% healing received — applied in heal skills */ }
-  if (comp === 'whispling') int_ = Math.round(int_ * 1.10);   // +10% INT during skills
+  // Same numbers as farming/auto-battle and duels: base + equipment (+Dwarf/Titan
+  // gear bonus) + food buffs + race + companion, max HP incl. armor HP.
+  const { str, int: int_, def, dex, maxHp, maxMana } = resolveCombatStats(c);
 
   return {
     uid:       c.uid || c.id || '?',
@@ -12807,6 +12641,7 @@ function _buildFighter(c) {
     avatarUrl: c.avatarUrl || c.avatar || '',
     race:      c.race || '',
     companion: c.companion?.name || '',
+    companionLevel: c.companionLevel || 1,
     hp:        c.hp   ?? maxHp,
     maxHp,
     mana:      c.mana ?? maxMana,
@@ -13218,8 +13053,8 @@ function _refreshRaidUI() {
       const av = p.avatarUrl?.startsWith('http')
         ? `<img src="${p.avatarUrl}" style="width:28px;height:28px;border-radius:50%;object-fit:cover"/>`
         : `<span style="font-size:1rem">${p.avatarUrl||'⚔️'}</span>`;
-      const manaPct = Math.max(0, ((p.mana ?? p.manaMax ?? 50) / (p.manaMax || 50)) * 100);
-      const manaVal  = p.mana ?? p.manaMax ?? 50;
+      const manaPct = Math.max(0, ((p.mana ?? p.maxMana ?? 50) / (p.maxMana || p.manaMax || 50)) * 100);
+      const manaVal  = p.mana ?? p.maxMana ?? 50;
       return `<div class="raid-combat-member${isDead?' raid-member-dead':''}${isTurn?' raid-member-turn':''}">
         <div class="raid-combat-avatar">${av}</div>
         <div style="flex:1">
@@ -13284,6 +13119,7 @@ window.doRaidTurn = function(action, skillName) {
   if (s.currentTurnIdx !== myIdx) return;
 
   const me = s.party[myIdx];
+  const _bossHpBeforeAction = s.boss.hp;   // for Nibblit: damage dealt by this action
   if (!me || me.status === 'defeated') return;
 
   const primary = _getPrimaryStat(me.charClass, me);
@@ -13307,12 +13143,8 @@ window.doRaidTurn = function(action, skillName) {
         if (_raidCrit1.isCrit) { playerDmg = Math.round(playerDmg * 1.5); s.log.push(`⚡ CRITICAL HIT!`); }
         s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
         s.log.push(`⚔️ ${me.name} strikes ${s.boss.name} for ${playerDmg} damage!${_raidCrit1.isCrit ? ' ⚡' : ''}`);
-        // Nibblit: 5% lifesteal on hit
-        if ((me.companion || '').toLowerCase() === 'nibblit' && Math.random() < 0.05) {
-          const steal = Math.max(1, Math.round(playerDmg * 0.05));
-          me.hp = Math.min(me.maxHp, me.hp + steal);
-          s.log.push(`🩸 Nibblit siphons ${steal} HP for ${me.name}!`);
-        }
+        // (Nibblit lifesteal + Spriglet regen are handled once per turn below, so every
+        //  kind of attack — melee, skill, silenced strike — gets them, not just this branch.)
         if (s.boss._reflect > 0) { const rDmg = Math.round(playerDmg * 0.4); me.hp = Math.max(0, me.hp - rDmg); if (me.hp <= 0) me.status = 'defeated'; s.boss._reflect = 0; s.log.push(`🪞 Reflected! ${me.name} takes ${rDmg} reflected damage!`); }
       }
     }
@@ -13382,7 +13214,7 @@ window.doRaidTurn = function(action, skillName) {
           s.log.push(`💫 ${me.name} uses ${skillName} for ${playerDmg} damage! ${s.boss.name} is stunned — will skip next attack!`);
         } else if (sk.type === 'heal' || sk.type === 'hot') {
           const _healPct = sk.healPct || 0.15;
-          const _glimmerRaid = (me.companion || '').toLowerCase() === 'glimmer' ? 1.15 : 1;
+          const _glimmerRaid = healingReceivedMult(me);
           const healAmt = Math.round(me.maxHp * _healPct * _glimmerRaid);
           me.hp = Math.min(me.maxHp, me.hp + healAmt);
           s.log.push(`💚 ${me.name} uses ${skillName} — heals ${healAmt} HP!`);
@@ -13456,6 +13288,16 @@ window.doRaidTurn = function(action, skillName) {
       s.log.push(`💢 ${s.boss.name} crosses the threshold — BERSERK! Attack permanently doubled!`);
     }
 
+    // ── Nibblit lifesteal / Spriglet regen (once per player turn) ──
+    if (me.status !== 'defeated') {
+      const _dealt = _bossHpBeforeAction - s.boss.hp;
+      if (_dealt > 0 && Math.random() < lifestealChance(me)) {
+        const steal = Math.min(_dealt, me.maxHp - me.hp);
+        if (steal > 0) { me.hp += steal; s.log.push(`🩸 Nibblit siphons ${steal} HP for ${me.name}!`); }
+      }
+      const _reg = Math.min(combatRegenAmount(me, me.maxHp), me.maxHp - me.hp);
+      if (_reg > 0 && me.hp > 0) { me.hp += _reg; s.log.push(`🌿 Spriglet restores ${_reg} HP for ${me.name}.`); }
+    }
     // ── Tick DoT on boss ──
     if (s.boss._dotActive && s.boss._dotTurns > 0) {
       const dotDmg = Math.round(s.boss.maxHp * (s.boss._dotPct || 0.10));
@@ -15075,8 +14917,8 @@ function _getActiveFoodDesc(c) {
 
 function _syncAllDisplays(c) {
   if (!c) return;
-  const hpMax   = c.hpMax   ?? 100;
-  const manaMax = c.manaMax ?? 50;
+  const hpMax   = effectiveMaxHp(c);   // incl. armor HP — raw hpMax made the sidebar flip between two maxima
+  const manaMax = effectiveMaxMana(c);
   // During auto-battle, the battle loop tracks live HP/mana separately from
   // _charData (which reflects the last Firestore write, not the current tick).
   // Using the stale _charData values here causes the stat bar to flicker back
@@ -15210,8 +15052,8 @@ async function _initPassiveRegen() {
     const elapsedMins  = elapsedMs / 60000;
 
     if (elapsedMins >= 1) {
-      const hpMax   = _charData.hpMax   ?? 100;
-      const manaMax = _charData.manaMax ?? 50;
+      const hpMax   = effectiveMaxHp(_charData);
+      const manaMax = effectiveMaxMana(_charData);
       const { hp: newHp, mana: newMana } = _calcPassiveRegen(
         _charData.hp   ?? hpMax,
         _charData.mana ?? manaMax,
@@ -15258,8 +15100,8 @@ async function _initPassiveRegen() {
 async function _regenTick() {
   if (!_uid || !_charData) return;
   if (_regenBlocked()) return; // skip ticks during battle or while dead
-  const hpMax   = _charData.hpMax   ?? 100;
-  const manaMax = _charData.manaMax ?? 50;
+  const hpMax   = effectiveMaxHp(_charData);
+  const manaMax = effectiveMaxMana(_charData);
   const curHp   = _charData.hp      ?? hpMax;
   const curMana = _charData.mana    ?? manaMax;
 
@@ -15528,30 +15370,51 @@ function renderWorldDevPanel() {
 
 // ── Companion roster ─────────────────────────────────────────────────────────
 const _ALL_COMPANIONS = [
-  { name: "Bubbloon",  icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fbubbloon.jpg?alt=media&token=b9e56702-2037-47b6-8ec8-6dcca63026a1",  type: "Aquatic",   bonus: "+12% HP regen after each fight" },
-  { name: "Duskit",    icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fduskit.jpg?alt=media&token=59da7b4e-5969-4292-a002-4569586d4d99",    type: "Shadow",    bonus: "+5% chance to inflict Poison on hit" },
-  { name: "Emberling", icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Femberling.jpg?alt=media&token=81df87ae-e95d-44bf-8599-78e16dfd0058", type: "Flame",     bonus: "+8% ATK bonus on melee strikes" },
-  { name: "Glimmer",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fglimmer.jpg?alt=media&token=b7ce2ceb-6520-4e35-847b-eff27e16d0e7",   type: "Fae",       bonus: "+10% mana regeneration per turn" },
-  { name: "Nibblit",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fnibblit.jpg?alt=media&token=47cd0def-ef58-4153-9f96-8b17dd1a88e7",   type: "Beast",     bonus: "+8% EXP gain from all sources" },
-  { name: "Pebblin",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fpebblin.jpg?alt=media&token=bbe2e024-f50e-4db1-9636-b006278321c0",   type: "Earth",     bonus: "+10 flat DEF in battle" },
-  { name: "Spriglet",  icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fspriglet.jpg?alt=media&token=96419618-7b63-4e5d-98aa-881738885d67",  type: "Nature",    bonus: "+5% gold drop from monsters" },
-  { name: "Trackit",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Ftrackit.jpg?alt=media&token=fa089337-1884-4a16-8f79-234ff211c007",   type: "Scout",     bonus: "+6% DEX in battle" },
-  { name: "Whispling", icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fwhispling.jpg?alt=media&token=932ab710-7eaa-4c5e-a2f6-e27d6867a618", type: "Wind",      bonus: "+10% INT during skill use" },
-  { name: "Zappit",    icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fzappit.jpg?alt=media&token=b39c8ca0-e5b7-4e0f-9280-61ecc66668fc",    type: "Electric",  bonus: "Revive once per day at 30% HP" },
+  { name: "Bubbloon",  icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fbubbloon.jpg?alt=media&token=b9e56702-2037-47b6-8ec8-6dcca63026a1",  type: "Water blob",   bonus: "" },
+  { name: "Duskit",    icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fduskit.jpg?alt=media&token=59da7b4e-5969-4292-a002-4569586d4d99",    type: "Shadow pet",    bonus: "" },
+  { name: "Emberling", icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Femberling.jpg?alt=media&token=81df87ae-e95d-44bf-8599-78e16dfd0058", type: "Fire sprite",     bonus: "" },
+  { name: "Glimmer",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fglimmer.jpg?alt=media&token=b7ce2ceb-6520-4e35-847b-eff27e16d0e7",   type: "Light fairy",       bonus: "" },
+  { name: "Nibblit",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fnibblit.jpg?alt=media&token=47cd0def-ef58-4153-9f96-8b17dd1a88e7",   type: "Mischievous creature",     bonus: "" },
+  { name: "Pebblin",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fpebblin.jpg?alt=media&token=bbe2e024-f50e-4db1-9636-b006278321c0",   type: "Rock creature",     bonus: "" },
+  { name: "Spriglet",  icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fspriglet.jpg?alt=media&token=96419618-7b63-4e5d-98aa-881738885d67",  type: "Nature spirit",    bonus: "" },
+  { name: "Trackit",   icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Ftrackit.jpg?alt=media&token=fa089337-1884-4a16-8f79-234ff211c007",   type: "Fox-like scout",     bonus: "" },
+  { name: "Whispling", icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fwhispling.jpg?alt=media&token=932ab710-7eaa-4c5e-a2f6-e27d6867a618", type: "Spirit eye",      bonus: "" },
+  { name: "Zappit",    icon: "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/companion-images%2Fzappit.jpg?alt=media&token=b39c8ca0-e5b7-4e0f-9280-61ecc66668fc",    type: "Lightning critter",  bonus: "" },
 ];
 window._ALL_COMPANIONS = _ALL_COMPANIONS;
+
+// Bonus text is generated from the SAME table combat uses (combat-stats.js
+// COMPANION_BASE_BONUS), so the roster can't drift from what the code does again.
+// Every companion level adds +5% of the base bonus, so the text depends on level.
+const _COMP_BONUS_FMT = {
+  Emberling: ['str',          p => `+${p}% STR`],
+  Bubbloon:  ['maxMana',      p => `+${p}% Mana pool`],
+  Spriglet:  ['combatRegen',  p => `+${p}% HP regen per turn (combat)`],
+  Pebblin:   ['def',          p => `+${p}% DEF`],
+  Zappit:    ['dex',          p => `+${p}% DEX`],
+  Duskit:    ['crit',         p => `+${p}% crit chance`],
+  Glimmer:   ['healing',      p => `+${p}% healing received`],
+  Trackit:   ['resourceFind', p => `+${p}% resource find rate`],
+  Whispling: ['exp',          p => `+${p}% EXP gain`],
+  Nibblit:   ['lifesteal',    p => `${p}% chance to lifesteal damage dealt on hit`],
+};
+function _companionBonusText(name, level = 1) {
+  const f = _COMP_BONUS_FMT[name]; if (!f) return '';
+  const v = companionBonus({ companion: { name }, companionLevel: level }, f[0]);
+  return f[1](Math.round(v * 1000) / 10);
+}
+_ALL_COMPANIONS.forEach(c => { c.bonus = _companionBonusText(c.name, 1); });
 
 window.renderCompanionPanel = function() {
   const container = document.getElementById('companion-panel-container') || document.getElementById('companion-grid');
   if (!container || !_charData) return;
   const c = _charData;
-  const rankOrder = ['Wanderer','Follower','Disciple','Ascendant','Exalted','Mythic'];
-  const hasUnlocked = (rankOrder.indexOf(c.rank) >= 1) || !!c.isDeity;
+  const hasUnlocked = (RANK_ORDER.indexOf(c.rank) >= 1) || !!c.isDeity;
   const active = c.companion?.name || null;
 
   let activeCardHtml = '';
   if (active) {
-    const COMPANION_EXP_TABLE = [0, 1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000];
+    const COMPANION_EXP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000] /* EXP needed to leave level N is [N-1]: 1→2 = 1000 … 9→10 = 15000 (was shifted one level) */;
     let compLevel = c.companionLevel || 1;
     let compExp   = c.companionExp   || 0;
     let compXpMax = COMPANION_EXP_TABLE[compLevel - 1] || 1000;
@@ -15567,7 +15430,7 @@ window.renderCompanionPanel = function() {
         <div style="height:100%;width:${expPct}%;background:var(--gold-dim);border-radius:6px;transition:width 0.4s;"></div>
       </div>
       <div style="font-size:0.78rem;color:var(--ash-light);margin-bottom:10px;">EXP: ${compExp} / ${compXpMax}</div>
-      <div style="font-size:0.92rem;color:var(--gold);">${comp.bonus || ''}</div>
+      <div style="font-size:0.92rem;color:var(--gold);">${_companionBonusText(active, compLevel) || comp.bonus || ''}</div>
     </div>`;
   }
 
@@ -15619,8 +15482,7 @@ window.chooseCompanion = async function(index) {
   const comp = _ALL_COMPANIONS[index];
   if (!comp) return;
   const { name, icon, bonus } = comp;
-  const rankOrder   = ["Wanderer","Follower","Disciple","Ascendant","Exalted","Mythic"];
-  const hasUnlocked = rankOrder.indexOf(window._charData.rank) >= 1 || !!window._charData.isDeity;
+  const hasUnlocked = RANK_ORDER.indexOf(window._charData.rank) >= 1 || !!window._charData.isDeity;
   if (!hasUnlocked) { window.showToast('Companions unlock at Follower rank.', 'error'); return; }
 
   // If player already has a companion, require a Companion Change Potion

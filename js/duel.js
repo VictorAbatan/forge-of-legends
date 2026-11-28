@@ -8,6 +8,12 @@ import {
   doc, getDoc, getDocFromServer, updateDoc, addDoc, collection,
   query, where, onSnapshot, serverTimestamp, getDocs, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+// Shared combat stat rules — the SAME resolver the dashboard uses (equipment, food,
+// race, companion, armor HP, crit, dodge). Duels used to keep their own copy.
+import {
+  resolveCombatStats, calcCritChance, calcDodgeChance,
+  healingReceivedMult, combatRegenAmount, lifestealChance,
+} from "./combat-stats.js";
 
 // ── Module state ───────────────────────────────────
 let _uid            = null;
@@ -512,6 +518,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
   // start-of-turn (it must bite before the player can respond).
 
   let dmg      = 0;
+  const _oppHpBeforeAttack = oppHp;   // so a dodged hit can be undone exactly
   let eventIcon = '⚔️';
   let eventText = '';
   let skillLockNote = '';
@@ -539,7 +546,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
     eventText = `<b>${meDisplayName}</b> strikes <b>${oppDisplayName}</b> for <span class="duel-dmg">${dmg}</span> damage!${critNote}${skillLockNote}`;
 
   } else if (action === 'defend') {
-    const hRegen = Math.round(me.maxHp * 0.10);
+    const hRegen = Math.round(me.maxHp * 0.10 * healingReceivedMult(me));
     const mRegen = Math.round((me.maxMana || 50) * 0.20);
     myHp   = Math.min(me.maxHp,         myHp   + hRegen);
     myMana = Math.min(me.maxMana || 50, myMana + mRegen);
@@ -625,7 +632,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
       applyDamage(total);
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — ${hits} hits for <span class="duel-dmg">${dmg}</span> total damage!`;
     } else if (sk.type === 'heal') {
-      const healed = Math.round(me.maxHp * (sk.healPct || 0.25));
+      const healed = Math.round(me.maxHp * (sk.healPct || 0.25) * healingReceivedMult(me));
       myHp = Math.min(me.maxHp, myHp + healed);
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — healed <span class="duel-heal">+${healed} HP</span>!`;
     } else if (sk.type === 'hot') {
@@ -725,7 +732,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
       if (!myState.summonActive && !myState.leviathanSummoned) {
         eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> but has no summon to sacrifice!`;
       } else {
-        const healed = Math.round(me.maxHp * (sk.healPct || 0.20));
+        const healed = Math.round(me.maxHp * (sk.healPct || 0.20) * healingReceivedMult(me));
         myHp = Math.min(me.maxHp, myHp + healed);
         if (!myState.leviathanSummoned) {
           const nextTurns = Math.max(0, (myState.summonTurns || 0) - 1);
@@ -782,26 +789,38 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
     const oppDex = opp.dex || 8;
     const myDex  = me.dex  || 8;
     if (oppDex > myDex) {
-      const dodgeChance = Math.min(0.35, Math.floor((oppDex - myDex) / 10) * 0.01);
+      const dodgeChance = calcDodgeChance(oppDex, myDex);
       if (Math.random() < dodgeChance) {
-        // Hit dodged — zero damage, update log
-        dmg    = 0;
-        oppHp  = Math.max(0, oppHp + (opp.hp - oppHp)); // restore (no change)
-        // We already subtracted dmg from oppHp inside applyDamage above,
-        // so add it back:
-        oppHp  = Math.min(opp.maxHp || 100, oppHp + dmg);
-        // Re-zero so the victory check doesn't trigger
-        dmg = 0;
+        // Hit dodged — put the opponent's HP back to exactly what it was before the hit.
+        // (This used to set oppHp to opp.hp, the HP snapshot from the START of the duel,
+        // so every dodge fully healed the dodger back to their opening HP.)
+        dmg   = 0;
+        oppHp = _oppHpBeforeAttack;
         eventText += ` 💨 <b>${oppDisplayName}</b> dodged the attack!`;
       }
     }
+  }
+
+  // ── Nibblit: chance to lifesteal the damage this action dealt ──
+  // (_oppHpBeforeAttack - oppHp is 0 on a dodge, so a dodged hit never lifesteals.)
+  {
+    const _dealt = _oppHpBeforeAttack - oppHp;
+    if (_dealt > 0 && Math.random() < lifestealChance(me)) {
+      const _ls = Math.min(_dealt, me.maxHp - myHp);
+      if (_ls > 0) { myHp += _ls; eventText += ` 🩸 Nibblit siphons <span class="duel-heal">${_ls} HP</span>!`; }
+    }
+  }
+  // ── Spriglet: HP regen at the end of each combat turn ──
+  if (myHp > 0) {
+    const _reg = Math.min(combatRegenAmount(me, me.maxHp), me.maxHp - myHp);
+    if (_reg > 0) { myHp += _reg; eventText += ` 🌿 Spriglet restores <span class="duel-heal">${_reg} HP</span>.`; }
   }
 
   // ── End-of-turn ticks (after action resolves, before state write) ──
 
   // HoT tick on acting player (spec: Regen ticks after all damage, Step 9)
   if (myState.hotActive && (myState.hotTurns || 0) > 0) {
-    const hotHeal = Math.round((me.maxHp || 100) * (myState.hotPct || 0.10));
+    const hotHeal = Math.round((me.maxHp || 100) * (myState.hotPct || 0.10) * healingReceivedMult(me));
     myHp = Math.min(me.maxHp || 100, myHp + hotHeal);
     const hotLeft = myState.hotTurns - 1;
     myStateUpd.hotTurns  = hotLeft;
@@ -1797,13 +1816,9 @@ function _calcDamage(me, opp, skillType = null, myState = null, announceRef = nu
 
   // ── Full crit system (matches spec Section 3) ──
   // Base 5% + companion bonuses + race bonuses + active crit buff
-  let critChance = 0.05;
-  const comp = (me.companion?.name || me.companionName || '').toLowerCase();
-  if (comp === 'duskit') critChance += 0.10;
-  const race = (me.race || '').toLowerCase();
-  if (race.includes('fairy')) critChance += 0.03;
-  if (myState?.critBoost) critChance += myState.critBoost;
-  critChance = Math.min(0.60, critChance);
+  // Shared formula (combat-stats.js). `me` now carries race + companionName — before,
+  // _buildCombatant dropped both, so the Duskit and Fairy crit bonuses never applied in duels.
+  const critChance = calcCritChance(me, myState);
   const isCrit   = Math.random() < critChance;
   const critMult = isCrit ? 1.5 : 1.0;
   if (isCrit && announceRef) announceRef.crit = true; // signal caller to add crit text
@@ -1821,68 +1836,7 @@ function _calcDamage(me, opp, skillType = null, myState = null, announceRef = nu
 
 // ── Build combatant objects ────────────────────────
 
-// ── Equipment stat tables (mirrors dashboard.js — must stay in sync) ─────────
-const EQUIP_WEAPON_STATS = {
-  // E-GRADE
-  "Rusted Greatsword":{str:7}, "Crude Bow":{dex:6}, "Iron Dagger":{dex:5}, "Apprentice Wand":{int:8},
-  "Shortblade":{str:6}, "Bone Mace":{str:7}, "Hunter Knife":{dex:6}, "Quartz Rod":{int:9},
-  "Tin Blade":{str:5}, "Feather Knife":{dex:6},
-  // D-GRADE
-  "Obsidian Greatsword":{str:14,dex:5}, "Silver Wand":{int:12,dex:6}, "Longbow":{dex:13,str:5},
-  "Twin Daggers":{dex:11,str:6}, "Warhammer":{str:15,def:4}, "Arc Rod":{int:14,str:5},
-  "Bronze Blade":{str:13,dex:6}, "Hunter Bow":{dex:12,int:5}, "Spiked Mace":{str:14,dex:5},
-  "Mystic Knife":{dex:13,int:6},
-  // C-GRADE
-  "Silver Greatsword":{str:25,dex:8}, "Arcane Staff":{int:28,dex:10}, "Composite Bow":{dex:26,str:9},
-  "Assassin Daggers":{dex:27,int:8}, "Mystic Blade":{str:24,int:11}, "Spellknife":{dex:23,int:12},
-  "Dagon Bow":{dex:25,str:9}, "Bronze Cleaver":{str:28,dex:7}, "Dark Rod":{int:29,str:6}, "War Maul":{str:30,dex:5},
-  // B-GRADE
-  "Myth-Blade":{str:48,dex:15}, "High-Scepter":{int:50,str:14}, "Draconic Bow":{dex:47,str:16},
-  "Shadow-Strike":{dex:46,int:18}, "Warbreaker":{str:52,dex:10}, "Mystic Jian":{str:45,int:20},
-  "Phantom Longbow":{dex:48,int:14}, "Spellhammer":{str:51,int:12}, "Venom Daggers":{dex:47,str:16},
-  "Ancient Wand":{int:53,dex:10},
-  // A-GRADE
-  "Eragon-blade":{str:70,dex:20}, "Void-Steel":{str:75,def:15}, "Star Lance":{int:78,dex:18},
-  "Crack":{dex:68,int:22}, "Divine Fall":{str:72,int:20}, "Nether-Bow":{dex:69,str:19},
-  "Holy Relic":{int:77,str:16}, "Realm Cleaver":{str:74,dex:18}, "BeastFang":{dex:71,str:20},
-  "Scion":{str:73,int:17},
-  // S-GRADE
-  "Abjuration":{str:100,dex:40,int:30}, "Genesis":{int:100,str:35,dex:35}, "Longinus":{dex:100,str:40,int:25},
-  "Jingu Bang":{dex:100,int:45,str:20}, "Ragnarok":{str:100,dex:30,int:30}, "Godslayer":{int:100,str:30,dex:30},
-  "Durandal":{str:100,dex:35,int:20}, "Excalibur":{str:100,int:25,dex:35}, "Bane":{dex:100,int:35,str:25},
-  "Judgment":{int:100,str:30,dex:30},
-};
-const EQUIP_ARMOR_STATS = {
-  // E-GRADE
-  "Leather Vest":{def:6}, "Iron Plate":{def:8}, "Bone Armor":{def:7}, "Fur Coat":{def:5},
-  "Hide Armor":{def:6}, "Feather Cloak":{def:5}, "Tin Armor":{def:7}, "Copper Plate":{def:6},
-  "Marble Guard":{def:8}, "Obsidian Layer":{def:9},
-  // D-GRADE
-  "Steel Armor":{def:15,hp:7}, "Reinforced Leather":{def:13,hp:6}, "Silver Guard":{def:14,hp:7},
-  "Bone Plate":{def:16,hp:8}, "Fur Armor":{def:12,hp:6}, "Horned Armor":{def:17,hp:9},
-  "Scale Vest":{def:15,hp:7}, "Bronze Armor":{def:16,hp:8}, "Obsidian Plate":{def:18,hp:9},
-  "Marble Armor":{def:14,hp:6},
-  // C-GRADE
-  "Shining Armor":{def:30,hp:15}, "Bronze Cuirass":{def:32,hp:18}, "Jagged Chainmail":{def:28,hp:14},
-  "Bone Fortress":{def:31,hp:16}, "Obsidian Vest":{def:33,hp:17}, "Reptilian Scale":{def:29,hp:14},
-  "Shadow Cloak":{def:27,hp:13}, "Golden Cape":{def:26,hp:12}, "Warlord Hide":{def:30,hp:15},
-  "Arcane Shell":{def:34,hp:19},
-  // B-GRADE
-  "Void-Spell Armor":{def:50,hp:30}, "Golden Scales":{def:48,hp:25}, "Night Cloak":{def:45,hp:28},
-  "Spirit-Ward":{def:52,hp:35}, "Paladin's Mantle":{def:44,hp:24}, "Draconic Robe":{def:49,hp:27},
-  "Titanic Hide":{def:54,hp:39}, "Golden Warplate":{def:53,hp:36}, "Mythic Cuirass":{def:46,hp:26},
-  "Quintessence Mantle":{def:51,hp:33},
-  // A-GRADE
-  "Heart Hide":{def:75,hp:55}, "Destroyer Mantle":{def:79,hp:59}, "Chaos-garb":{def:68,hp:47},
-  "Devastator Armor":{def:66,hp:45}, "Tectonic-Mail":{def:72,hp:50}, "Elemental Shroud":{def:74,hp:52},
-  "Colossal Veil":{def:78,hp:58}, "Realm-Bound Tunic":{def:70,hp:49}, "Serpentine-Robe":{def:65,hp:44},
-  "Vasto-Shell":{def:76,hp:54},
-  // S-GRADE
-  "Saturn":{def:100,hp:80}, "Unshadowed":{def:100,hp:70}, "Null":{def:100,hp:78},
-  "Dominion":{def:100,hp:80}, "Godshroud":{def:100,hp:68}, "Oblivion":{def:100,hp:75},
-  "Gungnir":{def:100,hp:76}, "Imperium":{def:100,hp:79}, "Worldshell":{def:100,hp:74},
-  "Eternity":{def:100,hp:77},
-};
+// (Equipment stat tables now live in ./combat-stats.js — shared with dashboard.js.)
 
 // ── Skill registry — canonical source of truth for mana costs and effects.
 // Defined here (not just in dashboard.js) so duel.js works correctly on
@@ -1983,63 +1937,21 @@ function _buildCombatant(d, uid) {
   // Firestore rejects undefined — every field must have a concrete fallback
   const resolvedName = d.name || d.charName || d.displayName || '';
 
-  // Player character docs store stats under d.stats; NPC docs may store them flat.
-  // Always prefer d.stats.<key> with fallback to flat d.<key>.
-  const baseStats = d.stats || {};
-  const baseStr = Number(baseStats.str ?? d.str ?? 10);
-  const baseDex = Number(baseStats.dex ?? d.dex ?? 8);
-  const baseInt = Number(baseStats.int ?? d.int ?? 8);
-  const baseDef = Number(baseStats.def ?? d.def ?? 5);
-
-  // Apply equipment bonuses from the character's equipped weapon/armor.
-  // EQUIP_WEAPON_STATS and EQUIP_ARMOR_STATS are defined below in duel.js.
-  let equipStr = 0, equipDex = 0, equipInt = 0, equipDef = 0;
-  // Helper: get enchant level from raw inventory (not filtered display array)
-  const rawInv = d.inventory || [];
-  const _enchantOf = (baseName) => {
-    const item = rawInv.find(i => (i.name||'').replace(/\s*\+\d+$/,'').trim() === baseName);
-    return item?.enchantLevel || parseInt((item?.name||'').match(/\+(\d+)$/)?.[1] || '0');
-  };
-  if (d.equipment?.weapon) {
-    const wBase = d.equipment.weapon.replace(/\s*\+\d+$/, '').trim();
-    const w = EQUIP_WEAPON_STATS[wBase];
-    if (w) {
-      const enchant = _enchantOf(wBase);
-      // Enchant adds +1 to each stat per level (matches dashboard.js behaviour)
-      equipStr += (w.str||0) + (w.str ? enchant : 0);
-      equipDex += (w.dex||0) + (w.dex ? enchant : 0);
-      equipInt += (w.int||0) + (w.int ? enchant : 0);
-      equipDef += (w.def||0) + (w.def ? enchant : 0);
-    }
+  let str, dex, int_, def, maxHp, maxMana;
+  if (d.stats) {
+    // Player character doc: SAME effective stats as the dashboard — base + equipment
+    // (+Dwarf/Titan gear bonus) + food buffs + race + companion, max HP incl. armor HP.
+    const r = resolveCombatStats(d);
+    ({ str, dex, int: int_, def, maxHp, maxMana } = r);
+  } else {
+    // NPC docs store their numbers flat (no equipment/companion).
+    str   = Number(d.str ?? 10);
+    dex   = Number(d.dex ?? 8);
+    int_  = Number(d.int ?? 8);
+    def   = Number(d.def ?? 5);
+    maxHp   = Number(d.hpMax   ?? d.hp   ?? 100);
+    maxMana = Number(d.manaMax ?? d.mana ?? 50);
   }
-  if (d.equipment?.armor) {
-    const aBase = d.equipment.armor.replace(/\s*\+\d+$/, '').trim();
-    const a = EQUIP_ARMOR_STATS[aBase];
-    if (a) {
-      const enchant = _enchantOf(aBase);
-      equipStr += (a.str||0) + (a.str ? enchant : 0);
-      equipDex += (a.dex||0) + (a.dex ? enchant : 0);
-      equipInt += (a.int||0) + (a.int ? enchant : 0);
-      equipDef += (a.def||0) + (a.def ? enchant : 0);
-    }
-  }
-  // Dwarf/Titan race bonus: +10%/+20% to gear stats
-  const racePct = _getDuelRaceEquipBonus(d.race);
-  if (racePct > 0) {
-    equipStr = Math.round(equipStr * (1 + racePct));
-    equipDex = Math.round(equipDex * (1 + racePct));
-    equipInt = Math.round(equipInt * (1 + racePct));
-    equipDef = Math.round(equipDef * (1 + racePct));
-  }
-
-  // Race stat bonuses (mirrors dashboard.js _resolveCombatStats)
-  const race = (d.race || '').toLowerCase();
-  let finalStr = baseStr + equipStr;
-  let finalDex = baseDex + equipDex;
-  let finalInt = baseInt + equipInt;
-  let finalDef = baseDef + equipDef;
-  if (race.includes('orc') || race.includes('warlord'))  finalStr = Math.round(finalStr * 1.10);
-  if (race.includes('undead') || race.includes('lich'))  finalDef = Math.round(finalDef * 1.10);
 
   return {
     uid:       uid       || '',
@@ -2049,26 +1961,20 @@ function _buildCombatant(d, uid) {
     charClass: d.charClass || 'Warrior',
     rank:      d.rank      || 'Wanderer',
     level:     Number(d.level)  || 1,
+    // race + companion are needed by _calcDamage (Fairy / Duskit crit bonuses)
+    race:          d.race || '',
+    companionName: d.companion?.name || d.companionName || '',
+    companionLevel: Number(d.companionLevel) || 1,
     hp:        Number(d.hp    ?? d.hpMax   ?? 100),
-    maxHp:     Number(d.hpMax  ?? d.hp     ?? 100),
+    maxHp,
     mana:      Number(d.mana   ?? d.manaMax ?? 50),
-    maxMana:   Number(d.manaMax ?? d.mana   ?? 50),
-    str:       finalStr,
-    dex:       finalDex,
-    int:       finalInt,
-    def:       finalDef,
+    maxMana,
+    str, dex, int: int_, def,
     // Carry stances so acceptNpcDuelChallenge stance fallback works correctly
     stances:   d.stances || [],
   };
 }
 
-function _getDuelRaceEquipBonus(race) {
-  if (!race) return 0;
-  const r = race.toLowerCase();
-  if (r.includes('titan')) return 0.20;
-  if (r.includes('dwarf')) return 0.10;
-  return 0;
-}
 function _buildFallbackCombatant(uid, name) {
   return { uid, name, avatarUrl: '', charClass: 'Warrior', rank: '?', level: 1,
            hp: 100, maxHp: 100, mana: 50, maxMana: 50, str: 10, dex: 8, int: 8, def: 5 };

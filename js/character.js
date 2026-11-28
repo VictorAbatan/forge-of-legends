@@ -125,7 +125,8 @@ const KINGDOM_DATA = {
 //   • Welcome bonus: 20 points on character creation
 //   • Level-up:      +3 points per level gained
 //   • Rank ascension: +25 points per rank
-// On Stat Reset Potion: all points refunded = 20 + (level-1)*3 + rankIdx*25
+// On Stat Reset Potion: all points refunded = 20 + (level-1-rankIdx)*3 + rankIdx*25
+//   (level is absolute; each ascension also bumps it by 1 but grants +25, not +3)
 // Stats: STR, INT, DEF, DEX (no MAG/SPD/LCK as separate stats)
 const BASE_STATS = { str: 10, int: 10, def: 10, dex: 10 };
 const WELCOME_STAT_POINTS = 20;
