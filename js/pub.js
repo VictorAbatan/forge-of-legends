@@ -26,6 +26,24 @@ const _fnJoinGame         = httpsCallable(_functions, "joinPubGame");
 const _fnRollGame         = httpsCallable(_functions, "rollPubGame");
 const _fnCreateDevilsHand = httpsCallable(_functions, "createDevilsHandGame");
 const _fnJoinDevilsHand   = httpsCallable(_functions, "joinDevilsHandGame");
+const _fnGameAction       = httpsCallable(_functions, "gameAction");
+
+// All gold changes that are NOT part of a table create/join go through the SERVER
+// (functions/gameActions.js: houseDice, pubLeave, pubCancel — and the dh* actions that run
+// Devil's Hand entirely on the server, functions/devilsHand.js).
+// A refusal such as "Not enough gold" comes back as an Error with userAbort = true.
+async function _gameAction(action, data = {}) {
+  try {
+    return (await _fnGameAction({ action, ...data })).data;
+  } catch (e) {
+    if (/failed-precondition|invalid-argument|not-found|permission-denied/.test(e?.code || '')) {
+      const err = new Error(e.message || 'Request refused.');
+      err.userAbort = true;
+      throw err;
+    }
+    throw e;
+  }
+}
 
 // ── Module state ───────────────────────────────────────────────
 let _uid      = null;
@@ -51,6 +69,7 @@ const STALE_MS       = 2 * 60 * 1000; // 2 minutes of no state change = stale
 function _startCancelCountdown(statusEl, createdMs, buildText, gameId) {
   const expiresMs = createdMs + 3 * 60 * 1000;
   let _cancelled = false;
+  let _cancelTries = 0;
   async function _doCancel() {
     if (_cancelled) return;
     _cancelled = true;
@@ -60,27 +79,16 @@ function _startCancelCountdown(statusEl, createdMs, buildText, gameId) {
       // Multiple connected clients all run this timer; without a transaction,
       // every client would refund every player, resulting in 2–4× over-refunds.
       // The transaction marks status='cancelled' first so only one client wins.
-      let playersToRefund = [];
-      const gameRef = doc(db, 'pubGames', gameId);
-      await runTransaction(db, async tx => {
-        const snap = await tx.get(gameRef);
-        if (!snap.exists()) { playersToRefund = null; return; } // already gone
-        const game = snap.data();
-        // Only cancel if still open/lobby — don't touch in-progress or complete games
-        if (game.status !== 'open' && game.status !== 'lobby') { playersToRefund = null; return; }
-        // Claim the cancel atomically — any other client's transaction will see 'cancelled' and abort
-        tx.update(gameRef, { status: 'cancelled' });
-        playersToRefund = game.players || [];
-      });
-      if (!playersToRefund) return; // another client already handled it
-      // Refund all players their bets (only this client does it, guaranteed by transaction above)
-      for (const p of playersToRefund) {
-        if (p.bet || p.totalBet) {
-          const refund = p.bet || p.totalBet || 0;
-          if (refund > 0) await _awardGold(p.uid, refund);
-        }
+      // The SERVER cancels an expired table and refunds every player's recorded stake, once.
+      let _cr;
+      try { _cr = await _gameAction('pubCancel', { gameId }); }
+      catch (e) {
+        if (e.userAbort && (_cancelTries++ < 6)) { _cancelled = false; setTimeout(_doCancel, 5000); }   // clock skew: not expired yet
+        else console.warn('[Pub] cancel refused:', e);
+        return;
       }
-      await deleteDoc(gameRef);
+      if (!_cr || _cr.skipped || _cr.gone) return;
+      await _syncGoldDisplay();
       if (statusEl && document.body.contains(statusEl)) {
         statusEl.textContent = '⌛ Table cancelled — no one joined in time.';
         statusEl.className = 'pub-status-bar loss';
@@ -115,24 +123,13 @@ function _resetStaleTimer(timerRef, setTimer, gameId, gameStatus) {
       // Use a transaction to atomically claim the stale-cancel.
       // All connected players run this watchdog; without a transaction every
       // client would independently refund every player (N-player × N-client gold).
-      let playersToRefund = [];
-      const gameRef = doc(db, 'pubGames', gameId);
-      await runTransaction(db, async tx => {
-        const snap = await tx.get(gameRef);
-        if (!snap.exists()) { playersToRefund = null; return; }
-        const game = snap.data();
-        if (terminalStatuses.includes(game.status)) { playersToRefund = null; return; }
-        // Mark as cancelled atomically so only one client proceeds
-        tx.update(gameRef, { status: 'cancelled' });
-        playersToRefund = game.players || [];
-      });
-      if (!playersToRefund) return;
-      console.warn(`[Pub] Stale game detected (${gameId.slice(0,8)}) — cancelling.`);
-      for (const p of playersToRefund) {
-        const refund = p.bet || p.totalBet || 0;
-        if (refund > 0) await _awardGold(p.uid, refund);
-      }
-      await deleteDoc(gameRef);
+      // The SERVER decides whether the table is really stale and refunds recorded stakes once.
+      let _sr;
+      try { _sr = await _gameAction('pubCancel', { gameId }); }
+      catch (e) { if (!e.userAbort) console.warn('[Pub] stale cancel error:', e); return; }   // "still active" → leave it
+      if (!_sr || _sr.skipped || _sr.gone) return;
+      console.warn(`[Pub] Stale game detected (${gameId.slice(0,8)}) — cancelled.`);
+      await _syncGoldDisplay();
       window.showToast?.('⌛ Game cancelled — no activity for 2 minutes.', '');
       setTimeout(() => _backToLobby(), 1500);
     } catch(e) { console.warn('[Pub] stale game cleanup error:', e); }
@@ -1227,37 +1224,11 @@ window._tdCallRoll = async function() {
 window._tdLeaveGame = async function() {
   if (!_activeGameId || !_uid) return;
   try {
-    const gameRef = doc(db,'pubGames',_activeGameId);
-    let refundAmount = 0;
-
-    // Use a transaction so the status check and player removal are atomic.
-    // Without this, a race between the initial getDoc and the updateDoc could
-    // let a player leave (and get refunded) after the game transitions to 'rolling'.
-    await runTransaction(db, async tx => {
-      const snap = await tx.get(gameRef);
-      if (!snap.exists()) return;
-      const game = snap.data();
-      if (game.status === 'complete' || game.status === 'rolling') {
-        refundAmount = 0; // game already decided — no refund
-        return;
-      }
-      const myEntry = game.players.find(p => p.uid === _uid);
-      if (!myEntry) return;
-      refundAmount = myEntry.bet || 0;
-      const newPlayers = game.players.filter(p => p.uid !== _uid);
-      if (newPlayers.length === 0) {
-        tx.delete(gameRef);
-      } else {
-        tx.update(gameRef, {
-          players: newPlayers,
-          pot:     (game.pot || 0) - refundAmount,
-          hostUid: newPlayers[0].uid,
-        });
-      }
-    });
-
+    // The SERVER removes me from the table and returns my recorded stake (once).
+    const _lr = await _gameAction('pubLeave', { gameId: _activeGameId });
+    const refundAmount = _lr?.refund || 0;
     if (refundAmount > 0) {
-      await _awardGold(_uid, refundAmount);
+      await _syncGoldDisplay();
       window.showToast?.('Left the table. Bet refunded.', '');
     } else {
       window.showToast?.('Game already ended — no refund.', '');
@@ -1386,31 +1357,27 @@ window._hmRoll = async function() {
   if (statusEl) { statusEl.textContent = '🎲 Rolling...'; statusEl.className = 'pub-status-bar roll'; }
 
   setTimeout(async () => {
-    const playerRoll = Math.floor(Math.random() * 6) + 1;
-    const houseRoll  = Math.floor(Math.random() * 6) + 1;
-    const won        = playerRoll === _hmPicked;
+    // The SERVER rolls both dice, checks the balance and settles the bet in one write.
+    let _hr;
+    try {
+      _hr = await _gameAction('houseDice', { bet, pick: _hmPicked });
+    } catch(writeErr) {
+      console.error('[HouseMode] Gold transaction failed:', writeErr);
+      yourDice.classList.remove('rolling'); houseDice.classList.remove('rolling');
+      yourDice.textContent = '?'; houseDice.textContent = '?';
+      window.showToast?.(writeErr.userAbort ? writeErr.message : 'Transaction failed — gold not changed. Try again.', 'error');
+      btn.disabled = false;
+      return;
+    }
+    const playerRoll = _hr.playerRoll;
+    const houseRoll  = _hr.houseRoll;
+    const won        = _hr.won;
 
     yourDice.classList.remove('rolling');  yourDice.textContent  = playerRoll; yourDice.classList.add('result-flash');
     houseDice.classList.remove('rolling'); houseDice.textContent = houseRoll;  houseDice.classList.add('result-flash');
 
-    // FIXED: one atomic write — deduct bet, and if won add prize on top.
-    // Previously: two separate calls (_deductGold then _awardGold) meant a
-    // disconnect between them left the player with lost gold but no prize.
-    const prize    = bet * HOUSE_MULTIPLIER;
-    const netChange = won ? (prize - bet) : -bet;  // win: net +400 on 100 bet; lose: net -100
-    try {
-      await updateDoc(doc(db, 'characters', _uid), { gold: increment(netChange) });
-      const newGold = (_charData?.gold || 0) + netChange;
-      if (_charData)        _charData.gold = newGold;
-      if (window._charData) window._charData.gold = newGold;
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = newGold);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = newGold);
-    } catch(writeErr) {
-      console.error('[HouseMode] Gold transaction failed:', writeErr);
-      window.showToast?.('Transaction failed — gold not changed. Try again.', 'error');
-      btn.disabled = false;
-      return;
-    }
+    const prize = _hr.prize;
+    _setGoldDisplay(_hr.gold);
 
     if (won) {
       if (statusEl) { statusEl.textContent = `🎉 You matched! Rowan pays out ${prize} 💰!`; statusEl.className = 'pub-status-bar win'; }
@@ -1773,34 +1740,11 @@ window._hrCallRoll = async function() {
 window._hrLeaveGame = async function() {
   if (!_activeGameId || !_uid) return;
   try {
-    const gameRef = doc(db,'pubGames',_activeGameId);
-    let refundAmount = 0;
-
-    await runTransaction(db, async tx => {
-      const snap = await tx.get(gameRef);
-      if (!snap.exists()) return;
-      const game = snap.data();
-      if (game.status === 'complete' || game.status === 'rolling') {
-        refundAmount = 0;
-        return;
-      }
-      const myEntry = game.players.find(p => p.uid === _uid);
-      if (!myEntry) return;
-      refundAmount = myEntry.bet || 0;
-      const newPlayers = game.players.filter(p => p.uid !== _uid);
-      if (newPlayers.length === 0) {
-        tx.delete(gameRef);
-      } else {
-        tx.update(gameRef, {
-          players: newPlayers,
-          pot:     (game.pot || 0) - refundAmount,
-          hostUid: newPlayers[0].uid,
-        });
-      }
-    });
-
+    // The SERVER removes me from the table and returns my recorded stake (once).
+    const _lr = await _gameAction('pubLeave', { gameId: _activeGameId });
+    const refundAmount = _lr?.refund || 0;
     if (refundAmount > 0) {
-      await _awardGold(_uid, refundAmount);
+      await _syncGoldDisplay();
       window.showToast?.('Left the table. Bet refunded.', '');
     } else {
       window.showToast?.('Game already ended — no refund.', '');
@@ -2207,38 +2151,14 @@ window._dhLeaveTable = async function() {
   const btn = document.getElementById('dh-leave-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Leaving…'; }
   try {
-    const snap = await getDoc(doc(db, 'pubGames', _activeGameId));
-    if (!snap.exists()) {
-      // Doc already gone — clean up locally
-      if (_activeGameUnsub) { _activeGameUnsub(); _activeGameUnsub = null; }
-      _activeGameId = null;
-      return;
-    }
-    const game = snap.data();
-    if (game.status !== 'lobby') {
-      window.showToast?.("Game has already started — you can't leave now.", '');
-      if (btn) { btn.disabled = false; btn.textContent = '🚪 Leave Table'; }
-      return;
-    }
-    const remaining = game.players.filter(p => p.uid !== _uid);
-    if (remaining.length === 0) {
-      // Last player — delete the whole doc
-      await deleteDoc(doc(db, 'pubGames', _activeGameId));
-    } else {
-      // Transfer host if needed
-      const newHostUid = game.hostUid === _uid ? remaining[0].uid : game.hostUid;
-      await updateDoc(doc(db, 'pubGames', _activeGameId), {
-        players:       remaining,
-        hostUid:       newHostUid,
-        notifications: [...(game.notifications || []), `${game.players.find(p => p.uid === _uid)?.name || 'A player'} left the table.`],
-      });
-    }
+    // The SERVER removes me from the lobby (and closes the table if I was the last one).
+    await _gameAction('dhLeave', { gameId: _activeGameId });
     window.showToast?.('Left the table.', '');
     if (_activeGameUnsub) { _activeGameUnsub(); _activeGameUnsub = null; }
     _activeGameId = null;
   } catch(e) {
     console.warn('[DH] leave error:', e);
-    window.showToast?.('Failed to leave. Try again.', 'error');
+    window.showToast?.(e.userAbort ? e.message : 'Failed to leave. Try again.', e.userAbort ? '' : 'error');
     if (btn) { btn.disabled = false; btn.textContent = '🚪 Leave Table'; }
   }
 };
@@ -2299,59 +2219,37 @@ window._dhStartGame = async function() {
   const btn = document.getElementById('dh-start-btn');
   if (btn) btn.disabled = true;
 
-  const snap = await getDoc(doc(db, 'pubGames', _activeGameId));
-  if (!snap.exists()) return;
-  const game = snap.data();
-
-  if (game.hostUid !== _uid) { window.showToast?.('Only the host can start.', ''); return; }
-  if (game.players.length < 3) { window.showToast?.('Need at least 3 players.', ''); if (btn) btn.disabled = false; return; }
-
-  await _dhDealRound(game, _activeGameId, 1);
+  // The SERVER checks I am the host with 3–4 players, shuffles and deals round 1.
+  try {
+    await _gameAction('dhStart', { gameId: _activeGameId });
+  } catch (e) {
+    window.showToast?.(e.userAbort ? e.message : 'Could not start the game. Try again.', e.userAbort ? '' : 'error');
+    if (btn) btn.disabled = false;
+  }
 };
 
-// ── Deal a new round ───────────────────────────────────────────────
-async function _dhDealRound(game, gameId, roundNum) {
-  const deck      = _dhShuffle(_dhBuildDeck());
-  const tableCards = deck.splice(0, 5);
-  const hands      = {};
-  for (const p of game.players) {
-    hands[p.uid] = deck.splice(0, 5);
-  }
-
-  const baseStake      = game.baseStake || 100;
-  const turnOrder      = game.players.map(p => p.uid);
-  // Players reset to 'waiting' each round — no upfront deduction here.
-  // Gold is deducted when each player acts: raise = full stake, fold = half stake.
-  const updatedPlayers = game.players.map(p => ({
-    ...p,
-    status: 'waiting',
-  }));
-
-  await updateDoc(doc(db, 'pubGames', gameId), {
-    status:        'betting',
-    round:         roundNum,
-    tableCards,
-    hands,
-    players:       updatedPlayers,
-    turnOrder,
-    participants:  turnOrder,
-    currentTurn:   0,
-    roundPot:      0,           // pot starts empty — filled by raises and folds
-    totalPot:      (game.totalPot || 0), // carry forward previous rounds' pot unchanged
-    notifications: [`📜 Round ${roundNum} begins. Stake: ${baseStake} 💰 to raise, ${Math.floor(baseStake/2)} 💰 to fold.`, `👁 ${updatedPlayers[0].name}'s turn to act.`],
-    roundWinner:   null,
-  });
-}
-
 // ── Subscribe to game state ────────────────────────────────────────
+let _dhMyHand = [];
+let _dhMyHandRound = null;
+let _dhLastGame = null;
 function _dhSubscribeGame(gameId) {
   if (_activeGameUnsub) { _activeGameUnsub(); _activeGameUnsub = null; }
-  _activeGameUnsub = onSnapshot(doc(db, 'pubGames', gameId), snap => {
+  _dhMyHand = []; _dhMyHandRound = null; _dhLastGame = null;
+  const me = _uid || window._uid;
+  // My own cards live in a private document only I can read (the server deals them).
+  const unsubHand = onSnapshot(doc(db, 'pubGames', gameId, 'privateHands', me), snap => {
+    _dhMyHand = snap.exists() ? (snap.data().cards || []) : [];
+    _dhMyHandRound = snap.exists() ? snap.data().round : null;
+    if (_dhLastGame) _dhRenderGameState(_dhLastGame, gameId);
+  }, () => {});
+  const unsubGame = onSnapshot(doc(db, 'pubGames', gameId), snap => {
     if (!snap.exists()) return;
     const game = snap.data();
+    _dhLastGame = game;
     _dhStaleTimer = _resetStaleTimer(_dhStaleTimer, v => { _dhStaleTimer = v; }, gameId, game.status);
     _dhRenderGameState(game, gameId);
   });
+  _activeGameUnsub = () => { unsubGame(); unsubHand(); };
 }
 
 // ── Render game state ──────────────────────────────────────────────
@@ -2393,7 +2291,7 @@ async function _dhRenderGameState(game, gameId) {
   }
 
   // My hand
-  const myHand = game.hands?.[myUid] || [];
+  const myHand = (_dhMyHandRound === game.round) ? _dhMyHand : [];
   const tableBaseIds = (game.tableCards || []).map(c => _dhBaseId(c));
   const myMatchCount = myHand.filter(c => tableBaseIds.includes(_dhBaseId(c))).length;
 
@@ -2515,41 +2413,26 @@ async function _dhRenderGameState(game, gameId) {
     }
   }
 
-  // Handle resolving — host is the single authority that calls _dhResolveRound.
-  // This avoids permission errors where a non-host player tries to write
-  // 'round_end' while Firestore still sees the old status ('betting') as resource.data.
-  if (game.status === 'resolving' && game.hostUid === myUid && !_dhResolvingRound) {
-    _dhResolvingRound = true;
-    _dhResolveRound(gameId).finally(() => { _dhResolvingRound = false; });
-  }
-
-  // Handle round_end — auto-advance after 4s (host only).
-  // _dhAdvancingRound stays true until the entire deal/finish work is done.
-  // Moving the reset to AFTER the await means any new snapshots during the
-  // 4-second window won't schedule a second _dhDealRound and double-deduct stakes.
-  if (game.status === 'round_end' && game.hostUid === myUid && !_dhAdvancingRound) {
+  // The server scores a round the moment the last player acts, so there is no 'resolving' step.
+  // Round over: after 4 s every seated player asks the SERVER to deal the next round (or finish
+  // the game and pay the winner). The server acts once and ignores the duplicates.
+  if (game.status === 'round_end' && !_dhAdvancingRound && game.players.some(p => p.uid === myUid)) {
     _dhAdvancingRound = true;
     setTimeout(async () => {
       try {
-        const latestSnap = await getDoc(doc(db, 'pubGames', gameId));
-        if (!latestSnap.exists() || latestSnap.data().status !== 'round_end') return;
-        const latestGame = latestSnap.data();
-        if (latestGame.round < 5) {
-          await _dhDealRound(latestGame, gameId, latestGame.round + 1);
-        } else {
-          await _dhFinishGame(latestGame, gameId);
+        for (let i = 0; i < 4; i++) {
+          const r = await _gameAction('dhAdvance', { gameId });
+          if (!r?.early) break;                       // "too early" → try again in a second
+          await new Promise(res => setTimeout(res, 1000));
         }
-      } finally {
-        // Only clear the flag AFTER all work is complete so concurrent snapshot
-        // fires during the 4s wait cannot trigger a second deal.
-        _dhAdvancingRound = false;
-      }
+      } catch (e) { console.warn('[DH] advance:', e); }
+      finally { _dhAdvancingRound = false; }
     }, 4000);
   }
 
   // Handle complete
   if (game.status === 'complete') {
-    // splitPayouts is always populated for every winner (solo or tie) by _dhFinishGame.
+    // splitPayouts is always populated for every winner (solo or tie) by the server (devilsHand.js).
     // Losers simply have no entry — result is undefined → 0. No fallback to totalPot needed.
     const myPayout = game.splitPayouts?.[myUid] ?? 0;
     const won      = myPayout > 0;
@@ -2559,13 +2442,8 @@ async function _dhRenderGameState(game, gameId) {
       const alreadySettled = game.clientSettled?.[myUid] === true;
       if (!alreadySettled) {
         _awardedGameIds.add(gameId);
-        // Write clientSettled BEFORE awarding — if _awardGold fails, flag is already set
-        try {
-          await updateDoc(doc(db, 'pubGames', gameId), {
-            [`clientSettled.${myUid}`]: true
-          });
-        } catch(e) { console.warn('[DH] clientSettled write failed, aborting award:', e); return; }
-        await _awardGold(myUid, myPayout);
+        // The SERVER already paid the winners from the table's escrow when round 5 ended.
+        await _syncGoldDisplay();
         _spawnCoinRain();
         const logMsg = game.isTie
           ? `<b>Pub Win!</b> Devil's Hand — Tied! Split pot: <b>${myPayout}</b> 💰.`
@@ -2580,15 +2458,11 @@ async function _dhRenderGameState(game, gameId) {
             document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
           } catch(e) { console.warn('[Pub] DH post-win gold sync failed:', e); }
         }, 2500);
-        // Clear any debt the winner had from loans during this game
-        const charDebt = (_charData?.debtGold || window._charData?.debtGold || 0);
-        if (charDebt > 0) {
-          try {
-            await updateDoc(doc(db, 'characters', myUid), { debtGold: 0, debtSource: null });
-            if (_charData) _charData.debtGold = 0;
-            if (window._charData) window._charData.debtGold = 0;
-            window.showToast?.('🎉 Debt cleared by your winnings!', 'success');
-          } catch(e) { console.warn('[DH] debt clear failed:', e); }
+        // The server clears a winner's debt together with the payout
+        if ((_charData?.debtGold || window._charData?.debtGold || 0) > 0) {
+          if (_charData) _charData.debtGold = 0;
+          if (window._charData) window._charData.debtGold = 0;
+          window.showToast?.('🎉 Debt cleared by your winnings!', 'success');
         }
       } // end if (!alreadySettled)
     } // end if (won && !_awardedGameIds)
@@ -2652,61 +2526,10 @@ window._dhFold = async function() {
       if (raiseBtn) raiseBtn.disabled = false;
       return;
     }
-    const existingDebt = (_charData?.debtGold || window._charData?.debtGold || 0);
-    const newDebt = existingDebt + shortfall;
-    try {
-      await updateDoc(doc(db, 'characters', _uid), { debtGold: newDebt, debtSource: "Devil's Hand" });
-      if (_charData) _charData.debtGold = newDebt;
-      if (window._charData) window._charData.debtGold = newDebt;
-    } catch(e) { console.warn('[DH] fold debt record failed:', e); }
-    window.showToast?.(`📜 Loan granted — you're ${shortfall} 💰 in debt. Gamble wisely.`, 'warning');
   }
 
-  // Fold costs half stake — deduct it now
-  await _deductGold(halfStake);
-
-  const updatedPlayers = game.players.map(p =>
-    p.uid === _uid ? { ...p, status: 'folded', totalBet: (p.totalBet || 0) + halfStake } : p
-  );
-
-  // Fold pays halfStake into the pot
-  const newRoundPot = (game.roundPot || 0) + halfStake;
-  const newTotalPot = (game.totalPot || 0) + halfStake;
-
-  const notif = `${myEntry?.name || 'Player'} folds. Pays ${halfStake} 💰 (half stake).`;
-  const nextTurn = _dhNextActiveTurn(game, game.currentTurn);
-
-  const updates = {
-    players:       updatedPlayers,
-    roundPot:      newRoundPot,
-    totalPot:      newTotalPot,
-    currentTurn:   nextTurn,
-    notifications: [...(game.notifications || []), notif],
-  };
-
-  // Check if round should resolve
-  const activePlayers = updatedPlayers.filter(p => p.status !== 'folded');
-  const allActed      = updatedPlayers.every(p => p.status === 'folded' || p.status === 'raised');
-
-  if (activePlayers.length <= 1 || allActed) {
-    updates.status = 'resolving';
-  } else {
-    // Add next player turn notification
-    const nextName = game.players[nextTurn]?.name || game.players.find(p => p.uid === game.turnOrder?.[nextTurn])?.name;
-    if (nextName) updates.notifications = [...updates.notifications, `👁 ${nextName}'s turn to act.`];
-  }
-
-  try {
-    await updateDoc(doc(db, 'pubGames', _activeGameId), updates);
-    // Resolution is triggered by the host's onSnapshot (see _dhRenderGameState).
-    // Do NOT call _dhResolveRound here — the acting player may not be the host,
-    // and calling updateDoc from a non-host client while status is still 'betting'
-    // in Firestore causes a security rule rejection.
-  } catch(e) {
-    console.warn('[DH] fold error:', e);
-    window.showToast?.('Action failed. Try again.', 'error');
-    // Refund the fold payment since the write failed
-    await _awardGold(_uid, halfStake);
+  // The SERVER takes the half stake, records any loan, advances the turn and scores the round.
+  if (!(await _dhPay('fold'))) {
     if (btn) btn.disabled = false;
     const raiseBtn = document.getElementById('dh-raise-btn');
     if (raiseBtn) raiseBtn.disabled = false;
@@ -2757,207 +2580,15 @@ window._dhRaise = async function() {
       if (foldBtn) foldBtn.disabled = false;
       return;
     }
-    // Record the debt on the character doc
-    const existingDebt = (_charData?.debtGold || window._charData?.debtGold || 0);
-    const newDebt = existingDebt + shortfall;
-    try {
-      await updateDoc(doc(db, 'characters', _uid), { debtGold: newDebt, debtSource: "Devil's Hand" });
-      if (_charData) _charData.debtGold = newDebt;
-      if (window._charData) window._charData.debtGold = newDebt;
-    } catch(e) { console.warn('[DH] debt record failed:', e); }
-    window.showToast?.(`📜 Loan granted — you're ${shortfall} 💰 in debt. Gamble wisely.`, 'warning');
   }
 
-  await _deductGold(raiseAmount);
-
-  const myEntry = game.players.find(p => p.uid === _uid);
-  const updatedPlayers = game.players.map(p =>
-    p.uid === _uid ? { ...p, status: 'raised', totalBet: (p.totalBet || 0) + raiseAmount } : p
-  );
-
-  const notif = `${myEntry?.name || 'Player'} raises! +${raiseAmount} 💰${willLoan ? ' (loan)' : ''}`;
-  const newRoundPot = (game.roundPot || 0) + raiseAmount;
-  const newTotalPot = (game.totalPot || 0) + raiseAmount;
-  const nextTurn    = _dhNextActiveTurn(game, game.currentTurn);
-
-  const updates = {
-    players:       updatedPlayers,
-    roundPot:      newRoundPot,
-    totalPot:      newTotalPot,
-    currentTurn:   nextTurn,
-    notifications: [...(game.notifications || []), notif],
-  };
-
-  const allActed = updatedPlayers.every(p => p.status === 'folded' || p.status === 'raised');
-  const activePlayers = updatedPlayers.filter(p => p.status !== 'folded');
-
-  if (activePlayers.length <= 1 || allActed) {
-    updates.status = 'resolving';
-  } else {
-    const nextName = game.players.find(p => p.uid === game.turnOrder?.[nextTurn])?.name;
-    if (nextName) updates.notifications = [...updates.notifications, `👁 ${nextName}'s turn to act.`];
-  }
-
-  try {
-    await updateDoc(doc(db, 'pubGames', _activeGameId), updates);
-    // Resolution is triggered by the host's onSnapshot (see _dhRenderGameState).
-    // Do NOT call _dhResolveRound here — see fold action comment for explanation.
-  } catch(e) {
-    console.warn('[DH] raise error:', e);
-    window.showToast?.('Action failed. Try again.', 'error');
-    // Refund the raise since the write failed
-    await _awardGold(_uid, raiseAmount);
+  // The SERVER takes the stake, records any loan, advances the turn and scores the round.
+  if (!(await _dhPay('raise'))) {
     if (btn) btn.disabled = false;
     const foldBtn = document.getElementById('dh-fold-btn');
     if (foldBtn) foldBtn.disabled = false;
   }
 };
-
-// Get next active (non-folded) turn index
-function _dhNextActiveTurn(game, currentTurn) {
-  const n = game.turnOrder.length;
-  for (let i = 1; i <= n; i++) {
-    const idx = (currentTurn + i) % n;
-    const uid = game.turnOrder[idx];
-    const p   = game.players.find(pl => pl.uid === uid);
-    if (p && p.status !== 'folded') return idx;
-  }
-  return (currentTurn + 1) % n;
-}
-
-// ── Resolve round ──────────────────────────────────────────────────
-async function _dhResolveRound(gameId) {
-  const snap = await getDoc(doc(db, 'pubGames', gameId));
-  if (!snap.exists()) return;
-  const game = snap.data();
-
-  const tableCards    = game.tableCards || [];
-  const activePlayers = game.players.filter(p => p.status !== 'folded');
-
-  // Count matches for each active player
-  const scored = activePlayers.map(p => ({
-    uid:     p.uid,
-    name:    p.name,
-    matches: _dhCountMatches(game.hands?.[p.uid] || [], tableCards),
-  }));
-
-  const maxMatches = Math.max(...scored.map(s => s.matches));
-  const winners    = scored.filter(s => s.matches === maxMatches);
-
-  let roundWinner  = null;
-  let notifs       = [...(game.notifications || [])];
-  const updatedPlayers = [...game.players];
-
-  // No gold moves mid-round. Rounds are purely a scoring mechanism.
-  // The entire accumulated pot stays locked until game end, when the player
-  // with the most roundsWon takes everything (or tied players split it).
-
-  notifs.push(`\u{1F0CF} Cards revealed!`);
-  scored.forEach(s => notifs.push(`  ${s.name}: ${s.matches} match${s.matches !== 1 ? 'es' : ''}`));
-
-  if (winners.length === 1) {
-    roundWinner = winners[0].uid;
-    notifs.push(`\u{1F3C6} ${winners[0].name} wins round ${game.round} with ${maxMatches} match${maxMatches !== 1 ? 'es' : ''}! (pot still accumulating)`);
-    const idx = updatedPlayers.findIndex(p => p.uid === roundWinner);
-    if (idx >= 0) updatedPlayers[idx] = { ...updatedPlayers[idx], roundsWon: (updatedPlayers[idx].roundsWon || 0) + 1 };
-  } else {
-    // Tie - raisers beat non-raisers; if still tied, all tied players earn a round win
-    const raisers    = winners.filter(w => game.players.find(p => p.uid === w.uid)?.status === 'raised');
-    const tiebreaker = raisers.length === 1 ? raisers : winners;
-    if (tiebreaker.length === 1) {
-      roundWinner = tiebreaker[0].uid;
-      notifs.push(`\u2694 Tiebreaker! ${tiebreaker[0].name} wins round ${game.round} (raised). (pot still accumulating)`);
-      const idx = updatedPlayers.findIndex(p => p.uid === roundWinner);
-      if (idx >= 0) updatedPlayers[idx] = { ...updatedPlayers[idx], roundsWon: (updatedPlayers[idx].roundsWon || 0) + 1 };
-    } else {
-      // True tie — all tied players each earn 1 roundsWon. Pot keeps building.
-      roundWinner = 'tie';
-      tiebreaker.forEach(w => {
-        const idx = updatedPlayers.findIndex(p => p.uid === w.uid);
-        if (idx >= 0) updatedPlayers[idx] = { ...updatedPlayers[idx], roundsWon: (updatedPlayers[idx].roundsWon || 0) + 1 };
-      });
-      notifs.push(`\u{1F91D} Tied round! ${tiebreaker.map(w=>w.name).join(' & ')} each earn 1 round win — pot keeps building.`);
-    }
-  }
-
-  await updateDoc(doc(db, 'pubGames', gameId), {
-    status:        'round_end',
-    roundWinner,
-    players:       updatedPlayers,
-    notifications: notifs,
-  });
-}
-
-// ── Finish game (after 5 rounds) ───────────────────────────────────
-async function _dhFinishGame(game, gameId) {
-  // Winner(s) = player(s) with most rounds won; ties split the pot evenly
-  const sorted     = [...game.players].sort((a, b) => (b.roundsWon || 0) - (a.roundsWon || 0));
-  const topWins    = sorted[0].roundsWon || 0;
-  const topPlayers = sorted.filter(p => (p.roundsWon || 0) === topWins);
-  // Game winner gets the ENTIRE accumulated pot — rounds are just scoring.
-  // No gold was paid out during rounds; everything sits in totalPot until now.
-  const totalPrize = game.totalPot || 0;
-  const isTie      = topPlayers.length > 1;
-
-  // Split pot evenly; remainder (floor division dust) goes to first winner so no gold disappears
-  const splitAmount  = Math.floor(totalPrize / topPlayers.length);
-  const remainder    = totalPrize - splitAmount * topPlayers.length;
-  const splitPayouts = {};
-  topPlayers.forEach((p, i) => {
-    splitPayouts[p.uid] = splitAmount + (i === 0 ? remainder : 0);
-  });
-
-  const primaryWinner = topPlayers[0];
-  const winnerNames   = topPlayers.map(p => p.name).join(', ');
-
-  const notifs = [...(game.notifications || [])];
-  if (isTie) {
-    notifs.push(`🤝 Tie! ${winnerNames} each won ${topWins} round${topWins !== 1 ? 's' : ''} — pot split!`);
-    topPlayers.forEach(p => notifs.push(`💰 ${p.name}: +${splitPayouts[p.uid].toLocaleString()} 💰`));
-  } else {
-    notifs.push(`🏆 ${primaryWinner.name} wins DEVIL'S HAND with ${topWins} round${topWins !== 1 ? 's' : ''} won!`);
-    notifs.push(`💰 Total prize: ${totalPrize.toLocaleString()} 💰`);
-  }
-
-  // Always populate splitPayouts for every winner (solo OR tie) so the 'complete'
-  // handler uses one clean code path: game.splitPayouts[myUid] → my payout or 0.
-  if (!isTie) {
-    splitPayouts[primaryWinner.uid] = totalPrize;
-  }
-
-  // No _awardGold here — each winner awards themselves when they see status='complete'.
-  // splitPayouts[uid] tells each client their exact payout. Losers have no entry (undefined → 0).
-  await updateDoc(doc(db, 'pubGames', gameId), {
-    status:       'complete',
-    winnerUid:    isTie ? 'tie' : primaryWinner.uid,
-    winnerName:   isTie ? winnerNames : primaryWinner.name,
-    prize:        isTie ? splitAmount : totalPrize,
-    splitPayouts,
-    splitWinners: topPlayers.map(p => ({ uid: p.uid, name: p.name })),
-    isTie,
-    notifications: notifs,
-    completedAt:  serverTimestamp(),
-    goldSettled:  true,
-  });
-
-  // Log to results feed
-  try {
-    await addDoc(collection(db, 'pubGames'), {
-      gameType:    'devils-hand',
-      status:      'complete',
-      pubLocation: game.pubLocation || 'unknown',
-      hostUid:     game.hostUid,
-      winnerUid:   isTie ? 'tie' : primaryWinner.uid,
-      winnerName:  isTie ? winnerNames : primaryWinner.name,
-      prize:       totalPrize,
-      pot:         totalPrize,
-      players:     game.players,
-      completedAt: serverTimestamp(),
-      createdAt:   serverTimestamp(),
-      goldSettled: true,
-    });
-  } catch(_) {}
-}
 
 // ═══════════════════════════════════════════════════════════════
 //  SHARED HELPERS
@@ -3052,32 +2683,39 @@ function _spawnCoinRain() {
 }
 
 // ── Gold helpers ───────────────────────────────────────────────
-async function _deductGold(amount) {
-  _uid      = _uid || window._uid;
-  _charData = _charData || window._charData;
-  if (!_uid || amount <= 0) return;
-  try {
-    await updateDoc(doc(db, 'characters', _uid), { gold: increment(-amount) });
-    const newGold = (_charData?.gold || 0) - amount;
-    if (_charData)        { _charData.gold = newGold; }
-    if (window._charData) { window._charData.gold = newGold; }
-    document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = newGold);
-    document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = newGold);
-  } catch(e) { console.warn('[Pub] _deductGold error:', e); }
+function _setGoldDisplay(newGold) {
+  if (_charData)        { _charData.gold = newGold; }
+  if (window._charData) { window._charData.gold = newGold; }
+  document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = newGold);
+  document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = newGold);
 }
 
-async function _awardGold(uid, amount) {
-  if (!uid || amount <= 0) return;
+// Re-read my gold from the server (used after refunds, which the server pays)
+async function _syncGoldDisplay() {
   try {
-    await updateDoc(doc(db, 'characters', uid), { gold: increment(amount) });
-    if (uid === (_uid || window._uid)) {
-      const newGold = ((_charData || window._charData)?.gold || 0) + amount;
-      if (_charData)        { _charData.gold = newGold; }
-      if (window._charData) { window._charData.gold = newGold; }
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = newGold);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = newGold);
+    await window.refreshCharData?.();
+    const g = window._charData?.gold;
+    if (typeof g === 'number') _setGoldDisplay(g);
+  } catch(e) { console.warn('[Pub] gold sync failed:', e); }
+}
+
+// Pays this player's stake for a Devil's Hand fold / raise on the SERVER.
+// Returns the server result, or null (after showing a message) if it was refused.
+async function _dhPay(kind) {
+  try {
+    const r = await _gameAction('dhAct', { gameId: _activeGameId, kind });
+    _setGoldDisplay(r.gold);
+    if (r.debt !== undefined) {
+      if (_charData) _charData.debtGold = r.debt;
+      if (window._charData) window._charData.debtGold = r.debt;
     }
-  } catch(e) { console.warn('[Pub] _awardGold error:', e); }
+    if (r.loan > 0) window.showToast?.(`📜 Loan granted — you're ${r.loan} 💰 in debt. Gamble wisely.`, 'warning');
+    return r;
+  } catch(e) {
+    console.warn('[DH] bet failed:', e);
+    window.showToast?.(e.userAbort ? e.message : 'Payment failed. Try again.', 'error');
+    return null;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════

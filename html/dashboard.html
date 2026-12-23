@@ -2586,6 +2586,10 @@ button,
   }
 
   function openBuyModal(name, icon, price, type, maxQty = 99) {
+    // Always start from the NPC-shop handler. _buyListing (player market) swaps
+    // window._buyItem for its own handler AFTER calling this function, and it was never
+    // swapped back, so a vendor purchase after a player-market purchase ran the old listing's handler.
+    if (window._npcBuyItem) window._buyItem = window._npcBuyItem;
     // Weapons/armour: single-purchase only; consumables/materials: allow stacking
     const stackable = ['consumable','material','food'].includes(type);
     // BUG FIX: was Math.max(maxQty, 99) which ignored the real listing quantity and
@@ -2896,11 +2900,12 @@ document.addEventListener('DOMContentLoaded', function() {
 </script>
 
 <script type="module">
-  import { initDashboard } from '../js/dashboard.js';
-  import '../js/map.js';
-  import '../js/duel.js';
-  import '../js/trade.js';
-  import '../js/pub.js';
+  // Bump the ?v= number on EVERY deploy so browsers fetch the new files instead of cached copies
+  import { initDashboard } from '../js/dashboard.js?v=3';
+  import '../js/map.js?v=2';
+  import '../js/duel.js?v=2';
+  import '../js/trade.js?v=2';
+  import '../js/pub.js?v=2';
   // Small delay ensures the regular <script> block above has fully executed
   // and window.showToast / window.renderInventory are defined before dashboard.js runs
   setTimeout(() => initDashboard(), 0);

@@ -13,7 +13,7 @@ import {
 import {
   resolveCombatStats, calcCritChance, calcDodgeChance,
   healingReceivedMult, combatRegenAmount, lifestealChance,
-} from "./combat-stats.js";
+} from "./combat-stats.js?v=1";
 
 // ── Module state ───────────────────────────────────
 let _uid            = null;

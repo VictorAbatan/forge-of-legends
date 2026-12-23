@@ -13,6 +13,17 @@ const { initializeApp }             = require("firebase-admin/app");
 initializeApp();
 const db = getFirestore();
 
+// Server-authoritative player-to-player trades (escrow engine in ./trades.js)
+const { createTradeHandlers } = require("./trades");
+
+// Server-side gold / death / travel / party / PvP-wager actions (./gameActions.js)
+const { createGameHandlers } = require("./gameActions");
+const { createItemHandlers } = require("./itemActions");
+
+// Server-side kill reward rules (generated from the game's own tables) used by claimKill
+const { computeKillReward, VALID_GRADES, VALID_ZONES, ZONE_LEVEL_SLACK, zoneMinLevel,
+        getItemType: rewardItemType, processExp: rewardProcessExp, randInt: rewardRandInt } = require("./rewardTables");
+
 // ═══════════════════════════════════════════════════════════════
 //  STATIC DATA (mirrors docs)
 // ═══════════════════════════════════════════════════════════════
@@ -223,7 +234,8 @@ function makeIid() {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 function isEquipmentType(type) {
-  return type === "weapon" || type === "armor";
+  // The client stores gear as "equipment" (older paths used "weapon"/"armor") — accept all three
+  return type === "weapon" || type === "armor" || type === "equipment";
 }
 function mergeInventory(inventory, newItems) {
   const inv = [...inventory];
@@ -520,222 +532,22 @@ exports.cleanupOldActivityEvents = onSchedule({
 //  COMBAT FUNCTIONS
 // ═══════════════════════════════════════════════════════════════
 
-exports.startBattle = onCall(CALL_OPTS, async (request) => {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const { grade } = request.data;
-  if (!grade || !MONSTER_STATS[grade]) throw new HttpsError("invalid-argument", "Invalid monster grade.");
-
-  const char    = await getCharacter(uid);
-  const rankIdx = getRankIdx(char.rank);
-  const monster = generateMonster(grade, rankIdx);
-
-  await db.collection("battles").doc(uid).set({
-    uid,
-    monster,
-    playerHp:   char.hp   || 100,
-    playerMana: char.mana  || 50,
-    turn:       1,
-    status:     "active",
-    log:        [`⚔️ You encountered a ${monster.name}! (Grade ${grade})`],
-    startedAt:  FieldValue.serverTimestamp(),
-  });
-
-  return { monster, playerHp: char.hp, playerMana: char.mana };
+exports.startBattle = onCall(CALL_OPTS, async () => {
+  // RETIRED: this legacy function paid rewards using old formulas and trusted the browser
+  // for the monster grade. All kill rewards now go through claimKill.
+  throw new HttpsError("unimplemented", "This function was retired. Kills are paid through claimKill.");
 });
 
-exports.battleTurn = onCall(CALL_OPTS, async (request) => {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const { action, skillName } = request.data;
-
-  // Read battle doc (no transaction needed — only this client writes it)
-  const battleSnap = await db.collection("battles").doc(uid).get();
-  if (!battleSnap.exists) throw new HttpsError("not-found", "No active battle.");
-  const battle = battleSnap.data();
-  if (battle.status !== "active") throw new HttpsError("failed-precondition", "Battle is not active.");
-
-  // Read char for stats/class — used for damage calc only, NOT for gold/inventory.
-  // Gold and inventory are always re-read inside the transaction below so concurrent
-  // bestow/market/gather writes are never overwritten by a stale snapshot.
-  const charSnap = await db.collection("characters").doc(uid).get();
-  const char     = charSnap.data();
-
-  let { monster, playerHp, playerMana, turn, log } = battle;
-  const stats = char.stats || { str:10, int:10, def:10, dex:10 };
-
-  if (action === "run") {
-    // Use increment so a concurrent bestow gold write isn't overwritten
-    const runCost = 10;
-    await Promise.all([
-      db.collection("battles").doc(uid).update({ status: "fled" }),
-      db.collection("characters").doc(uid).update({ gold: FieldValue.increment(-runCost) }),
-    ]);
-    return { status: "fled", message: `You fled! Lost ${runCost} coins.`, gold: Math.max(0, (char.gold||0) - runCost) };
-  }
-
-  let playerDmg = 0;
-  let manaCost  = 0;
-
-  if (action === "melee") {
-    const primaryStat = getPrimaryStat(char.charClass, stats);
-    playerDmg = Math.max(1, primaryStat - Math.floor(monster.def * 0.5));
-    log.push(`⚔️ You attack with melee for ${playerDmg} damage.`);
-  } else if (action === "skill" && skillName) {
-    const skillResult = calcSkillDamage(skillName, stats, playerMana, char.charClass);
-    if (skillResult.error) throw new HttpsError("failed-precondition", skillResult.error);
-    playerDmg  = Math.max(1, skillResult.damage - Math.floor(monster.def * 0.3));
-    manaCost   = skillResult.manaCost;
-    playerMana = Math.max(0, playerMana - manaCost);
-    log.push(`✨ You use ${skillName} for ${playerDmg} damage! (${manaCost} mana used)`);
-    if (skillResult.effect) log.push(`💫 ${skillResult.effect}`);
-  }
-
-  monster.hp = Math.max(0, monster.hp - playerDmg);
-
-  if (monster.hp <= 0) {
-    const drops   = rollDrops(monster.grade, char.profession);
-    const expGain = MONSTER_EXP[monster.grade] || 20;
-
-    // ── Transactional character update ──────────────────────────────────────
-    // Re-read gold and inventory fresh inside the transaction so concurrent writes
-    // (bestow, market purchase, gather loot) are merged rather than overwritten.
-    let updates;
-    await withCharTransaction(uid, async (freshChar) => {
-      const inv     = mergeInventory(freshChar.inventory || [], drops.items);
-      const newGold = (freshChar.gold || 0) + drops.gold;
-      const { newXp, newLevel, newRank, leveledUp, xpMax } = processExp(
-        freshChar.xp||0, freshChar.xpMax||100, freshChar.level||1, freshChar.rank||"Wanderer", expGain
-      );
-      updates = { hp:playerHp, mana:playerMana, gold:newGold, inventory:inv, xp:newXp, xpMax, level:newLevel, rank:newRank };
-      if (leveledUp) {
-        updates.statPoints = (freshChar.statPoints||0) + 3;
-        updates.hpMax      = (freshChar.hpMax||100) + 10;
-        updates.manaMax    = (freshChar.manaMax||50) + 5;
-        updates.hp         = updates.hpMax;
-        updates.mana       = updates.manaMax;
-      }
-      return updates;
-    });
-
-    await db.collection("battles").doc(uid).update({ status:"victory", monster });
-    const leveledUp = updates.hpMax !== undefined; // was set only on level-up
-    log.push(`💀 ${monster.name} defeated!`);
-    log.push(`💰 Gained ${drops.gold} gold!`);
-    log.push(`⭐ Gained ${expGain} EXP!`);
-    if (drops.items.length) log.push(`🎁 Dropped: ${drops.items.map(i=>i.name).join(", ")}`);
-    if (leveledUp) log.push(`🎉 LEVEL UP! Now Level ${updates.level} ${updates.rank}!`);
-    return { status:"victory", log, drops, expGain, leveledUp, newLevel:updates.level, newRank:updates.rank, updates };
-  }
-
-  const monsterDmg = Math.max(1, monster.atk - Math.floor((stats.def||10) * 0.5));
-  playerHp = Math.max(0, playerHp - monsterDmg);
-  log.push(`👹 ${monster.name} attacks for ${monsterDmg} damage!`);
-
-  if (playerHp <= 0) {
-    const resurrectAt = new Date(Date.now() + 5 * 60 * 60 * 1000);
-    // ── Transactional death write ────────────────────────────────────────────
-    // Re-read inventory inside a transaction so a concurrent bestow doesn't get
-    // overwritten — the half-inventory penalty is applied to the CURRENT server
-    // state, not the stale snapshot read at the top of this request.
-    await withCharTransaction(uid, async (freshChar) => {
-      const freshInv = freshChar.inventory || [];
-      const halfInv  = freshInv.slice(0, Math.floor(freshInv.length / 2));
-      return { hp:0, mana:playerMana, inventory:halfInv, resurrectAt, isDead:true };
-    });
-    await db.collection("battles").doc(uid).update({ status:"defeat" });
-    log.push(`💀 You have been defeated! Resurrect in 5 hours.`);
-    log.push(`⚠️ Half your inventory was lost.`);
-    return { status:"defeat", log, resurrectAt: resurrectAt.toISOString() };
-  }
-
-  await db.collection("battles").doc(uid).update({ monster, playerHp, playerMana, turn: turn+1, log });
-  return { status:"ongoing", log, monster, playerHp, playerMana, turn: turn+1 };
+exports.battleTurn = onCall(CALL_OPTS, async () => {
+  // RETIRED: this legacy function paid rewards using old formulas and trusted the browser
+  // for the monster grade. All kill rewards now go through claimKill.
+  throw new HttpsError("unimplemented", "This function was retired. Kills are paid through claimKill.");
 });
 
-exports.autoBattle = onCall(CALL_OPTS, async (request) => {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const { grade, turns } = request.data;
-  const maxTurns = Math.min(turns || 10, 20);
-
-  const char     = await getCharacter(uid);
-  const rankIdx  = getRankIdx(char.rank);
-  const monster  = generateMonster(grade, rankIdx);
-  const stats    = char.stats || { str:10, int:10, def:10, dex:10 };
-  let playerHp   = char.hp   || 100;
-  let playerMana = char.mana  || 50;
-  let monsterHp  = monster.hp;
-  const log      = [`⚔️ Auto-battle started vs ${monster.name}!`];
-  let turnCount  = 0;
-  let status     = "ongoing";
-
-  while (turnCount < maxTurns && monsterHp > 0 && playerHp > 0) {
-    const primaryStat = getPrimaryStat(char.charClass, stats);
-    const playerDmg   = Math.max(1, primaryStat - Math.floor(monster.def * 0.5));
-    monsterHp = Math.max(0, monsterHp - playerDmg);
-    log.push(`⚔️ Turn ${turnCount+1}: You deal ${playerDmg} damage. Monster HP: ${monsterHp}`);
-    if (monsterHp <= 0) { status = "victory"; break; }
-    const monsterDmg = Math.max(1, monster.atk - Math.floor((stats.def||10) * 0.5));
-    playerHp = Math.max(0, playerHp - monsterDmg);
-    log.push(`👹 Monster deals ${monsterDmg} damage. Your HP: ${playerHp}`);
-    if (playerHp <= 0) { status = "defeat"; break; }
-    turnCount++;
-  }
-
-  const updates = { hp: playerHp, mana: playerMana };
-
-  if (status === "victory") {
-    const drops   = rollDrops(grade, char.profession);
-    const expGain = MONSTER_EXP[grade] || 20;
-    log.push(`💀 ${monster.name} defeated!`);
-    log.push(`💰 +${drops.gold} gold · ⭐ +${expGain} EXP`);
-
-    // Use withCharTransaction so we read the LATEST xp/gold/inventory from
-    // Firestore before writing. This prevents the race condition where a
-    // concurrent gather or manual battle clobbers the XP that was earned here.
-    let finalUpdates;
-    await withCharTransaction(uid, async (freshChar) => {
-      const inv = mergeInventory(freshChar.inventory||[], drops.items);
-      const { newXp, newLevel, newRank, leveledUp, xpMax } = processExp(
-        freshChar.xp||0, freshChar.xpMax||100, freshChar.level||1, freshChar.rank||"Wanderer", expGain
-      );
-      finalUpdates = {
-        hp:        playerHp,
-        mana:      playerMana,
-        gold:      (freshChar.gold||0) + drops.gold,
-        inventory: inv,
-        xp:        newXp,
-        xpMax,
-        level:     newLevel,
-        rank:      newRank,
-      };
-      if (leveledUp) {
-        finalUpdates.statPoints = (freshChar.statPoints||0) + 3;
-        finalUpdates.hpMax      = (freshChar.hpMax||100) + 10;
-        finalUpdates.manaMax    = (freshChar.manaMax||50) + 5;
-        log.push(`🎉 LEVEL UP! Level ${newLevel}!`);
-      }
-      return finalUpdates;
-    });
-    return { status:"victory", log, updates: finalUpdates, drops, expGain, leveledUp: finalUpdates?.statPoints !== undefined };
-  } else if (status === "defeat") {
-    const halfInv     = (char.inventory||[]).slice(0, Math.floor((char.inventory||[]).length/2));
-    const resurrectAt = new Date(Date.now() + 5*60*60*1000);
-    updates.hp          = 0;
-    updates.inventory   = halfInv;
-    updates.resurrectAt = resurrectAt;
-    updates.isDead      = true;
-    log.push("💀 You were defeated in auto-battle!");
-    await db.collection("characters").doc(uid).update(updates);
-    return { status:"defeat", log, resurrectAt: resurrectAt.toISOString() };
-  } else {
-    await db.collection("characters").doc(uid).update(updates);
-    return { status:"ongoing", log, playerHp, playerMana };
-  }
+exports.autoBattle = onCall(CALL_OPTS, async () => {
+  // RETIRED: this legacy function paid rewards using old formulas and trusted the browser
+  // for the monster grade. All kill rewards now go through claimKill.
+  throw new HttpsError("unimplemented", "This function was retired. Kills are paid through claimKill.");
 });
 
 exports.resurrect = onCall(CALL_OPTS, async (request) => {
@@ -878,63 +690,10 @@ exports.enchantItem = onCall(CALL_OPTS, async (request) => {
 //  RANK ASCENSION
 // ═══════════════════════════════════════════════════════════════
 
-exports.ascendRank = onCall(CALL_OPTS, async (request) => {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const INGREDIENTS = {
-    "Sah'run":   ["Heart of the Red Phoenix","Gem of Luminance"],
-    "Alistor":   ["The Void-Eye","Orb of Silence"],
-    "Elionidas": ["Crown of Fortune","Tears of The Endless Goldfish"],
-    "Mah'run":   ["Core of a Fallen Star","Fruit of World Tree"],
-    "Freyja":    ["Divine Heart Essence","Forgotten Desire Seed"],
-    "Arion":     ["Scales of Equilibrium","Adonai Sword"],
-    "Veil":      ["Ink of Time","Eye of All-knowing"],
-  };
-
-  // FIXED: was getCharacter (plain read) + raw .update() — a concurrent bestow or battle-drop
-  // arriving between those two calls would be silently overwritten because the whole inventory
-  // array was written from a stale snapshot. Now uses withCharTransaction so the ingredient
-  // check, consumption, and stat update are all atomic against the live Firestore data.
-  let result;
-  await withCharTransaction(uid, async (char) => {
-    const rankIdx = getRankIdx(char.rank);
-
-    if (rankIdx >= RANK_ORDER.length - 1) throw new HttpsError("failed-precondition", "Already at maximum rank.");
-    if ((char.level||1) < 100) throw new HttpsError("failed-precondition", `Must reach Level 100 before ascending. Currently Level ${char.level||1}.`);
-
-    const required = INGREDIENTS[char.deity];
-    if (!required) throw new HttpsError("failed-precondition", "Unknown deity.");
-
-    const qtyNeeded = Math.pow(2, rankIdx);
-    const inv = [...(char.inventory||[])];
-
-    for (const ing of required) {
-      const owned = inv.find(i => i.name === ing);
-      if (!owned || owned.qty < qtyNeeded)
-        throw new HttpsError("failed-precondition", `Need ${qtyNeeded}x ${ing}. Have ${owned?.qty||0}.`);
-    }
-    for (const ing of required) {
-      const item = inv.find(i => i.name === ing);
-      item.qty -= qtyNeeded;
-      if (item.qty <= 0) inv.splice(inv.indexOf(item), 1);
-    }
-
-    const newRank    = RANK_ORDER[rankIdx + 1];
-    const newHpMax   = (char.hpMax||100)  + 150;
-    const newManaMax = (char.manaMax||50) + 75;
-    const newBaseXp  = RANK_BASE_EXP[rankIdx + 1] || 150;
-
-    result = { success:true, newRank, message:`🎉 You have ascended to ${newRank}!`, newHpMax, newManaMax };
-
-    return {
-      rank: newRank, level:1, xp:0, xpMax:newBaseXp,
-      hpMax:newHpMax, hp:newHpMax, manaMax:newManaMax, mana:newManaMax,
-      statPoints:(char.statPoints||0)+25, inventory:inv,
-    };
-  });
-
-  return result;
+exports.ascendRank = onCall(CALL_OPTS, async () => {
+  // RETIRED: rank ascension now runs in itemAction ("ascend"), which the game uses. This older
+  // copy used different formulas, so it is switched off rather than left callable.
+  throw new HttpsError("unimplemented", "This function was retired. Ascension is handled by itemAction.");
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -1237,51 +996,195 @@ exports.updateFaithLevel = onCall(CALL_OPTS, async (request) => {
   return { success:true, newFaith, message:`Faith level updated to ${newFaith}.` };
 });
 
-// ═══════════════════════════════════════════════════════════════
-//  DAILY QUEST REWARD CLAIM
-// ═══════════════════════════════════════════════════════════════
+// ── Market helpers (shared by createListing / cancelListing / buyListing) ──
+const MARKET_CLASSES = ["Resources", "Weapons", "Armor", "Food"];
 
-exports.claimQuestReward = onCall(CALL_OPTS, async (request) => {
+function _baseName(name) {
+  return String(name || "").replace(/\s*\+\d+$/, "").trim();
+}
+
+// Give items to an inventory WITHOUT regenerating iids (mergeInventory re-stamps them,
+// which would lose the identity/enchant of a unique piece of gear).
+function _giveItemsKeepIids(inv, items) {
+  const out = inv.map(i => ({ ...i }));
+  items.forEach(it => {
+    if (isEquipmentType(it.type)) {
+      out.push({ ...it, qty: 1, iid: it.iid || makeIid() });
+    } else {
+      const ex = out.find(i => i.name === it.name);
+      if (ex) ex.qty = (ex.qty || 0) + (it.qty || 1);
+      else out.push({ ...it, qty: it.qty || 1 });
+    }
+  });
+  return out;
+}
+
+// What a buyer / cancelling seller receives for `n` units of a listing.
+// New listings carry the full item objects (listing.stock for gear, listing.itemData for
+// stackables); legacy listings fall back to a rebuilt item.
+function _takeFromListing(listing, n) {
+  const type = listing.itemType || "material";
+  if (isEquipmentType(type)) {
+    const stock = Array.isArray(listing.stock) ? listing.stock : [];
+    const items = [];
+    for (let i = 0; i < n; i++) {
+      const s = stock[i];
+      items.push(s
+        ? { ...s, qty: 1, iid: s.iid || makeIid() }
+        : { name: listing.itemName, icon: listing.itemIcon || "📦", type, qty: 1, iid: makeIid() });
+    }
+    return { items, stock: stock.slice(n) };
+  }
+  const base = listing.itemData
+    ? { ...listing.itemData }
+    : { name: listing.itemName, icon: listing.itemIcon || "📦", type };
+  return { items: [{ ...base, name: listing.itemName, qty: n }], stock: null };
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  PLAYER MARKET — Create Listing(s)
+//  Atomically removes the items from the seller's REAL inventory and creates the
+//  listing(s) with the full item objects. Clients can no longer write marketListings.
+//  Accepts { listings: [{ name, iid?, qty, pricePerUnit, marketClass, itemIcon }] } (1-20),
+//  all-or-nothing in one transaction.
+// ═══════════════════════════════════════════════════════════════
+exports.createListing = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { questKey } = request.data;
-  const QUEST_REWARDS = {
-    hunter:   { exp:10, gold:50,  items:[{ name:"Common Resource", icon:"📦", type:"material",  qty:1 }] },
-    gatherer: { exp:10, gold:50,  items:[{ name:"Minor HP Potion",  icon:"🧪", type:"consumable", qty:1 }] },
-    market:   { exp:10, gold:60,  items:[{ name:"Common Food",      icon:"🍖", type:"consumable", qty:1 }] },
-    potions:  { exp:10, gold:50,  items:[{ name:"Common Resource",  icon:"📦", type:"material",   qty:1 }] },
-    food:     { exp:10, gold:50,  items:[{ name:"Minor HP Potion",  icon:"🧪", type:"consumable", qty:1 }] },
-    explorer: { exp:20, gold:80,  items:[{ name:"Common Resource",  icon:"📦", type:"material",   qty:2 }] },
-    elite:    { exp:20, gold:100, items:[{ name:"Common Resource",  icon:"📦", type:"material",   qty:2 }] },
-    bonus:    { exp:0,  gold:200, items:[] },
-  };
+  const raw = Array.isArray(request.data?.listings) ? request.data.listings : [];
+  if (raw.length < 1 || raw.length > 20) throw new HttpsError("invalid-argument", "Invalid listing request.");
 
-  const reward = QUEST_REWARDS[questKey];
-  if (!reward) throw new HttpsError("invalid-argument", "Invalid quest key.");
-
-  const questSnap = await db.collection("dailyQuests").doc(uid).get();
-  if (!questSnap.exists) throw new HttpsError("not-found", "Quest data not found.");
-
-  const questData = questSnap.data();
-  const today     = new Date().toDateString();
-  if (questData.date !== today) throw new HttpsError("failed-precondition", "Quests have reset.");
-
-  const claimed = questData.claimed || [];
-  if (claimed.includes(questKey)) throw new HttpsError("already-exists", "Reward already claimed.");
-
-  let claimResult;
-  await withCharTransaction(uid, async (char) => {
-    const inv = mergeInventory(char.inventory||[], reward.items);
-    const { newXp, newLevel, newRank, leveledUp, xpMax } = processExp(
-      char.xp||0, char.xpMax||100, char.level||1, char.rank||"Wanderer", reward.exp
-    );
-    claimResult = { success:true, reward, newGold:(char.gold||0)+reward.gold, leveledUp, newLevel, newRank };
-    return { gold:(char.gold||0)+reward.gold, inventory:inv, xp:newXp, xpMax, level:newLevel, rank:newRank };
+  const reqs = raw.map(r => {
+    const qty   = r?.qty;
+    const price = r?.pricePerUnit;
+    const name  = typeof r?.name === "string" ? r.name.trim() : "";
+    const iid   = typeof r?.iid  === "string" ? r.iid : "";
+    if (!Number.isInteger(qty)   || qty < 1   || qty > 100000)    throw new HttpsError("invalid-argument", "Invalid quantity.");
+    if (!Number.isInteger(price) || price < 1 || price > 1000000000) throw new HttpsError("invalid-argument", "Invalid price.");
+    if (!name && !iid) throw new HttpsError("invalid-argument", "No item specified.");
+    return {
+      name, iid, qty, price,
+      marketClass: MARKET_CLASSES.includes(r.marketClass) ? r.marketClass : "Resources",
+      icon: typeof r.itemIcon === "string" ? r.itemIcon.slice(0, 16) : "",
+    };
   });
-  // Mark quest as claimed outside the char transaction (different collection, no race risk)
-  await db.collection("dailyQuests").doc(uid).update({ claimed: FieldValue.arrayUnion(questKey) });
-  return claimResult;
+
+  const charRef     = db.collection("characters").doc(uid);
+  const listingRefs = reqs.map(() => db.collection("marketListings").doc());
+
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(charRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Character not found.");
+    const c   = snap.data();
+    const inv = (c.inventory || []).map(i => ({ ...i }));
+    const eq  = c.equipment || {};
+    const unequip = {};          // dotted-field updates for any slot whose item leaves
+    const docs = [];
+
+    reqs.forEach((r, n) => {
+      // ── locate the item in the SERVER inventory ──
+      let idx = -1;
+      if (r.iid) {
+        idx = inv.findIndex(i => i.iid === r.iid);
+      } else {
+        const cands = inv.map((it, k) => ({ it, k })).filter(x => x.it.name === r.name);
+        // for gear, prefer a copy that is not currently equipped
+        const free = cands.find(x => !(x.it.iid && (x.it.iid === eq.weaponIid || x.it.iid === eq.armorIid)));
+        idx = (free || cands[0] || { k: -1 }).k;
+      }
+      if (idx === -1) throw new HttpsError("failed-precondition", "You no longer have that item.");
+      const entry = inv[idx];
+      const have  = entry.qty || 1;
+      if (have < r.qty) throw new HttpsError("failed-precondition", `You only have ${have} of ${entry.name}.`);
+
+      const isEquip = isEquipmentType(entry.type);
+      if (isEquip && (/\+\d+$/.test(String(entry.name || "").trim()) || (entry.enchantLevel || 0) > 0)) {
+        throw new HttpsError("failed-precondition", "Enchanted equipment cannot be listed.");
+      }
+
+      // ── take the items out ──
+      let stock = null, itemData = null;
+      if (isEquip) {
+        stock = [];
+        for (let k = 0; k < r.qty; k++) {
+          stock.push({ ...entry, qty: 1, iid: (have === 1 && k === 0 && entry.iid) ? entry.iid : makeIid() });
+        }
+      } else {
+        const { qty: _q, ...rest } = entry;
+        itemData = rest;
+      }
+      entry.qty = have - r.qty;
+      if (entry.qty <= 0) inv.splice(idx, 1);
+
+      // ── if equipped gear is leaving, clear the slot ──
+      if (isEquip) {
+        ["weapon", "armor"].forEach(slot => {
+          const slotIid = eq[slot + "Iid"];
+          if (slotIid && stock.some(s => s.iid === slotIid)) {
+            unequip["equipment." + slot] = "";
+            unequip["equipment." + slot + "Iid"] = "";
+          } else if (!slotIid && eq[slot] && _baseName(eq[slot]) === _baseName(entry.name)
+                     && !inv.some(i => _baseName(i.name) === _baseName(entry.name))) {
+            // legacy name-only equip and that was the last copy
+            unequip["equipment." + slot] = "";
+          }
+        });
+      }
+
+      const listing = {
+        sellerUid:    uid,
+        sellerName:   c.name || "Unknown",
+        itemName:     entry.name,
+        itemIcon:     entry.icon || r.icon || "📦",
+        itemType:     entry.type || "material",
+        marketClass:  r.marketClass,
+        qty:          r.qty,
+        pricePerUnit: r.price,
+        totalPrice:   r.price * r.qty,
+        listedAt:     FieldValue.serverTimestamp(),
+      };
+      if (stock)    listing.stock    = stock;
+      if (itemData) listing.itemData = itemData;
+      docs.push({ ref: listingRefs[n], data: listing });
+    });
+
+    tx.update(charRef, { inventory: inv, ...unequip });
+    docs.forEach(d => tx.set(d.ref, d.data));
+    return { success: true, listingIds: listingRefs.map(r => r.id) };
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  PLAYER MARKET — Cancel Listing (seller only): returns the unsold stock
+// ═══════════════════════════════════════════════════════════════
+exports.cancelListing = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  const { listingId } = request.data || {};
+  if (!listingId || typeof listingId !== "string") throw new HttpsError("invalid-argument", "Invalid listing.");
+
+  const listingRef = db.collection("marketListings").doc(listingId);
+  const charRef    = db.collection("characters").doc(uid);
+
+  return await db.runTransaction(async (tx) => {
+    const [lSnap, cSnap] = await Promise.all([tx.get(listingRef), tx.get(charRef)]);
+    if (!lSnap.exists) throw new HttpsError("not-found", "Listing no longer exists.");
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const listing = lSnap.data();
+    if (listing.sellerUid !== uid) throw new HttpsError("permission-denied", "That is not your listing.");
+    if (!(listing.qty > 0)) throw new HttpsError("failed-precondition", "Nothing left to cancel.");
+
+    const { items } = _takeFromListing(listing, listing.qty);
+    const inv = _giveItemsKeepIids(cSnap.data().inventory || [], items);
+
+    tx.update(charRef, { inventory: inv });
+    tx.update(listingRef, {
+      qty: 0, totalPrice: 0, stock: [], cancelled: true,
+      cancelledAt: FieldValue.serverTimestamp(),
+    });
+    return { success: true, itemName: listing.itemName, returned: listing.qty };
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -1292,8 +1195,10 @@ exports.buyListing = onCall(CALL_OPTS, async (request) => {
   const buyerUid = request.auth?.uid;
   if (!buyerUid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { listingId, qty } = request.data;
-  if (!listingId || !qty || qty < 1) throw new HttpsError("invalid-argument", "Invalid listing or quantity.");
+  const { listingId, qty } = request.data || {};
+  if (!listingId || typeof listingId !== "string" || !Number.isInteger(qty) || qty < 1) {
+    throw new HttpsError("invalid-argument", "Invalid listing or quantity.");
+  }
 
   const listingRef = db.collection("marketListings").doc(listingId);
   const buyerRef   = db.collection("characters").doc(buyerUid);
@@ -1305,37 +1210,28 @@ exports.buyListing = onCall(CALL_OPTS, async (request) => {
     ]);
 
     if (!listingSnap.exists) throw new HttpsError("not-found", "Listing no longer exists.");
+    if (!buyerSnap.exists)   throw new HttpsError("not-found", "Character not found.");
 
     const listing = listingSnap.data();
     const buyer   = buyerSnap.data();
 
     if (listing.sellerUid === buyerUid) throw new HttpsError("failed-precondition", "Cannot buy your own listing.");
-    if (listing.qty < qty) throw new HttpsError("failed-precondition", `Only ${listing.qty} left in stock.`);
+    if (!(listing.qty >= qty)) throw new HttpsError("failed-precondition", `Only ${Math.max(0, listing.qty || 0)} left in stock.`);
 
     const totalPrice = listing.pricePerUnit * qty;
-    if ((buyer.gold||0) < totalPrice) throw new HttpsError("failed-precondition", "Not enough gold.");
+    if ((buyer.gold || 0) < totalPrice) throw new HttpsError("failed-precondition", "Not enough gold.");
 
     const sellerRef = db.collection("characters").doc(listing.sellerUid);
 
-    const buyerInv = [...(buyer.inventory||[])];
-    const listingType = listing.itemType || "material";
-    if (isEquipmentType(listingType)) {
-      // Each equipment piece is unique — push qty individual entries each with their own iid
-      for (let i = 0; i < qty; i++) {
-        buyerInv.push({ name:listing.itemName, icon:listing.itemIcon||"📦", type:listingType, qty:1, iid:makeIid() });
-      }
-    } else {
-      const existing = buyerInv.find(i => i.name === listing.itemName);
-      if (existing) {
-        existing.qty += qty;
-      } else {
-        buyerInv.push({ name:listing.itemName, icon:listing.itemIcon||"📦", type:listingType, qty });
-      }
-    }
+    // Buyer receives the ORIGINAL item objects (iid / grade / enchant preserved)
+    const { items, stock } = _takeFromListing(listing, qty);
+    const buyerInv = _giveItemsKeepIids(buyer.inventory || [], items);
 
     tx.update(buyerRef,   { gold: FieldValue.increment(-totalPrice), inventory: buyerInv });
-    tx.update(sellerRef,  { gold: FieldValue.increment(totalPrice)  });
-    tx.update(listingRef, { qty:  FieldValue.increment(-qty)         });
+    tx.update(sellerRef,  { gold: FieldValue.increment(totalPrice) });
+    const listingUpdate = { qty: FieldValue.increment(-qty) };
+    if (stock) listingUpdate.stock = stock;
+    tx.update(listingRef, listingUpdate);
 
     tx.set(db.collection("notifications").doc(), {
       uid:       listing.sellerUid,
@@ -1346,8 +1242,541 @@ exports.buyListing = onCall(CALL_OPTS, async (request) => {
       read:      false,
     });
 
-    return { success:true, totalPrice, itemName:listing.itemName, qty };
+    return { success: true, totalPrice, itemName: listing.itemName, qty };
   });
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  NPC SHOP — server-authoritative purchases
+//  The price list lives HERE, not in the browser. The client only says which
+//  item and how many; the server looks up the price, checks the real gold
+//  balance and adds the item in one transaction. (Previously the browser sent
+//  the price, so a tampered client could buy anything for 1 gold.)
+//  If you change a price, change it here AND in the vendor cards in
+//  dashboard.html (the HTML is only for display now).
+// ═══════════════════════════════════════════════════════════════
+const SHOP_CATALOG = {
+  // Blacksmith
+  "Rusted Greatsword":   { icon: "⚔️", price: 4550,  type: "weapon" },
+  "Iron Dagger":         { icon: "🗡️", price: 4550,  type: "weapon" },
+  "Crude Bow":           { icon: "🏹", price: 4550,  type: "weapon" },
+  "Leather Vest":        { icon: "🥋", price: 4550,  type: "armor" },
+  "Iron Plate":          { icon: "🛡️", price: 4550,  type: "armor" },
+  // Alchemist
+  "Minor HP Potion":     { icon: "🧪", price: 500,   type: "consumable" },
+  "Minor Mana Potion":   { icon: "💧", price: 500,   type: "consumable" },
+  "Minor Luck Potion":   { icon: "🍀", price: 500,   type: "consumable" },
+  "Minor EXP Potion":    { icon: "✨", price: 500,   type: "consumable" },
+  // Cook
+  "Grilled Meat Skewer": { icon: "🍖", price: 1560,  type: "consumable" },
+  "Herb Fish Soup":      { icon: "🍲", price: 1560,  type: "consumable" },
+  "Roasted Carp":        { icon: "🐟", price: 1560,  type: "consumable" },
+  "Fried Sardine":       { icon: "🐟", price: 1560,  type: "consumable" },
+  // Mystic Vendor
+  "Stat Reset Potion":   { icon: "🔄", price: 2000,  type: "consumable" },
+  "Class Reset Potion":  { icon: "⚗️", price: 5000,  type: "consumable" },
+  "Race Rebirth Potion": { icon: "🌀", price: 10000, type: "consumable" },
+  "Divine Shift Potion": { icon: "✨", price: 20000, type: "consumable" },
+  "Companion Change Potion": { icon: "🐾", price: 6000,  type: "consumable" },
+  "Resurrection Potion":     { icon: "💀", price: 20000, type: "consumable" },
+};
+
+exports.buyFromShop = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+
+  const { itemName, qty } = request.data || {};
+  if (typeof itemName !== "string" || !Object.prototype.hasOwnProperty.call(SHOP_CATALOG, itemName)) {
+    throw new HttpsError("invalid-argument", "That item is not sold in the shop.");
+  }
+  const entry   = SHOP_CATALOG[itemName];
+  const isEquip = isEquipmentType(entry.type);
+  if (!Number.isInteger(qty) || qty < 1 || qty > (isEquip ? 1 : 99)) {
+    throw new HttpsError("invalid-argument", "Invalid quantity.");
+  }
+  const totalPrice = entry.price * qty;
+
+  const charRef = db.collection("characters").doc(uid);
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(charRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Character not found.");
+    const char = snap.data();
+    const gold = Number(char.gold) || 0;
+    if (gold < totalPrice) {
+      throw new HttpsError("failed-precondition", `Not enough gold. You have ${gold} coins.`);
+    }
+
+    const inv = (char.inventory || []).map(i => ({ ...i }));
+    let given;
+    if (isEquip) {
+      // Gear is always unique: its own iid, never stacked.
+      given = { name: itemName, icon: entry.icon, type: entry.type, qty: 1, iid: makeIid() };
+      inv.push(given);
+    } else {
+      const existing = inv.find(i => i.name === itemName);
+      if (existing) existing.qty = (existing.qty || 0) + qty;
+      else inv.push({ name: itemName, icon: entry.icon, type: entry.type, qty });
+      given = { name: itemName, icon: entry.icon, type: entry.type, qty };
+    }
+
+    tx.update(charRef, { gold: gold - totalPrice, inventory: inv });
+    return { success: true, totalPrice, gold: gold - totalPrice, item: given };
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  KILL REWARDS — claimKill  (server decides every reward)
+//  The browser sends ONLY: grade, zoneName, source ('manual' | 'auto' | 'dot') and its
+//  current hp/mana. It never sends gold, XP or items. Gold, EXP, drops, level-ups and
+//  companion EXP are computed here from rewardTables.js and written in ONE transaction.
+//  Limits a real player never hits: a minimum gap between claims, an hourly cap, a zone
+//  the player's level could plausibly be fighting in, and no claims while dead.
+//  Rate-limit state lives in killClaims/{uid} (no client rule = admin SDK only).
+// ═══════════════════════════════════════════════════════════════
+// KILL-REWARDS-BEGIN
+const KILL_MIN_GAP_MS  = 800;                // auto-battle's fastest real loop is ~1.0 s per kill
+const KILL_WINDOW_MS   = 60 * 60 * 1000;
+const KILL_HOURLY_CAP  = 2500;               // real play is bounded by zone pools (10 min respawn)
+
+function mergeKillDrops(inv, items) {
+  const out = (inv || []).map(i => ({ ...i }));
+  const given = [];
+  for (const item of items || []) {
+    const isEquip = rewardItemType(item.name) === "equipment";
+    const existing = out.find(i => i.name === item.name);
+    if (existing && !isEquip) {
+      existing.qty = (existing.qty ?? 1) + (item.qty ?? 1);
+      given.push({ ...item });
+    } else {
+      const ni = { ...item };
+      if (isEquip) ni.iid = makeIid();     // gear is always unique
+      out.push(ni);
+      given.push({ ...ni });
+    }
+  }
+  return { inv: out, given };
+}
+
+function clampVital(v, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(0, Math.min(Math.round(n), max));
+}
+
+// ONE place that turns "gold + EXP + items" into a character update, used by every
+// server-paid reward (kills, raids, and later quests). Level-ups pay +10 max HP,
+// +5 max mana and +3 stat points, exactly as the game always did. `px` is the result of
+// processExp for this character. Returns { upd, given, hpMax, manaMax } where `upd` is
+// ready for tx.update (it includes the new inventory).
+function applyPayout(char, { gold, px, items }) {
+  const { inv, given } = mergeKillDrops(char.inventory, items);
+  const upd = {
+    gold: (Number(char.gold) || 0) + (Number(gold) || 0),
+    xp: px.newXp, xpMax: px.newXpMax, level: px.newLevel, rank: px.newRank,
+    inventory: inv,
+  };
+  let hpMax   = Number(char.hpMax)   || 100;
+  let manaMax = Number(char.manaMax) || 50;
+  if (px.leveledUp) {
+    hpMax += 10; manaMax += 5;
+    upd.hpMax = hpMax; upd.manaMax = manaMax;
+    upd.statPoints = (Number(char.statPoints) || 0) + 3;
+  }
+  return { upd, given, hpMax, manaMax };
+}
+
+// ── Zone pools (FARMING) ─────────────────────────────────────────
+// Each zone holds a limited number of monsters; the kill that empties it starts a 10-minute
+// respawn. Counted HERE, on the server's own copy of the character, so it cannot be reset from
+// the browser. Sizes are the game's own (copied from dashboard.js).
+const ZONE_POOL_SIZE = { E: 80, D: 60, C: 40, B: 25, A: 15, S: 10 };
+const ZONE_POOL_SIZE_BY_NAME = {
+  "Gremlin Hollows": 60, "Serpent Mire": 80, "Burrowdeep Basin": 100, "Root Grove": 100, "Crimson Fang": 120,
+};
+const ZONE_RESPAWN_MS = 10 * 60 * 1000;
+const zonePoolKey = (zone) => String(zone).replace(/\s+/g, "_");
+
+exports.claimKill = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+
+  const { grade, zoneName, source, hp, mana } = request.data || {};
+  if (typeof grade !== "string" || !VALID_GRADES.includes(grade)) {
+    throw new HttpsError("invalid-argument", "Invalid monster grade.");
+  }
+  let zone = null;
+  if (zoneName !== undefined && zoneName !== null && zoneName !== "") {
+    if (typeof zoneName !== "string" || !VALID_ZONES.has(zoneName)) {
+      throw new HttpsError("invalid-argument", "Unknown zone.");
+    }
+    zone = zoneName;
+  }
+  if (!["manual", "auto", "dot"].includes(source)) {
+    throw new HttpsError("invalid-argument", "Invalid kill source.");
+  }
+
+  const charRef  = db.collection("characters").doc(uid);
+  const limitRef = db.collection("killClaims").doc(uid);
+
+  return await db.runTransaction(async (tx) => {
+    const [cSnap, lSnap] = await tx.getAll(charRef, limitRef);
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const char = cSnap.data();
+
+    if (char.isDead) throw new HttpsError("failed-precondition", "You are dead and cannot claim kills.");
+    if (zone && zoneMinLevel(zone) > (Number(char.level) || 1) + ZONE_LEVEL_SLACK) {
+      throw new HttpsError("permission-denied", "You are far too low level for that zone.");
+    }
+
+    // ── rate limits ──
+    const now = Date.now();
+    const lim = lSnap.exists ? lSnap.data() : {};
+    if (lim.lastAt && now - lim.lastAt < KILL_MIN_GAP_MS) {
+      throw new HttpsError("resource-exhausted", "Too fast: that kill came in quicker than a fight can last.");
+    }
+    let windowStart = lim.windowStart || 0;
+    let count = lim.count || 0;
+    if (!windowStart || now - windowStart >= KILL_WINDOW_MS) { windowStart = now; count = 0; }
+    if (count >= KILL_HOURLY_CAP) {
+      throw new HttpsError("resource-exhausted", "Hourly kill limit reached. Take a break and try again later.");
+    }
+
+    // ── zone pool: refuse when the zone is empty, otherwise count this kill ──
+    let zoneState = null, zoneKillsNext = null;
+    if (zone) {
+      const key = zonePoolKey(zone);
+      const poolSize = ZONE_POOL_SIZE_BY_NAME[zone] || ZONE_POOL_SIZE[grade] || 40;
+      const zk = (char.zoneKills && char.zoneKills[key]) || {};
+      let zCount = Number(zk.count) || 0, zReset = Number(zk.resetAt) || 0;
+      if (zReset > 0 && now >= zReset) { zCount = 0; zReset = 0; }      // the pool has respawned
+      if (zReset > 0 && now < zReset) {
+        const mins = Math.max(1, Math.ceil((zReset - now) / 60000));
+        throw new HttpsError("resource-exhausted",
+          `The monsters in this zone are all slain. They respawn in ${mins} min.`,
+          { zone, count: poolSize, resetAt: zReset, poolSize });
+      }
+      if (zCount >= poolSize) zCount = 0;                                // old data: full pool but no timer
+      zCount += 1;
+      if (zCount >= poolSize) zReset = now + ZONE_RESPAWN_MS;            // this kill empties the zone
+      zoneState = { zone, count: zCount, resetAt: zReset, poolSize };
+      zoneKillsNext = { ...(char.zoneKills || {}), [key]: { count: zCount, resetAt: zReset } };
+    }
+
+    // ── the payout, from the server's own tables ──
+    const r  = computeKillReward(char, { grade, zoneName: zone, source });
+    const px = r.px;
+    const { upd, given, hpMax, manaMax } = applyPayout(char, { gold: r.drops.gold, px, items: r.drops.items });
+    // hp/mana are not rewards; accept the client's value but never above a generous ceiling
+    // (max HP + armor HP, mana pool + Bubbloon).
+    const hpOk   = clampVital(hp,   hpMax + 500);
+    const manaOk = clampVital(mana, Math.ceil(manaMax * 1.5));
+    if (hpOk   !== undefined) upd.hp   = hpOk;
+    if (manaOk !== undefined) upd.mana = manaOk;
+    // Companions gain EXP from gathering only (design doc), so nothing is saved for kills.
+    if (zoneKillsNext) upd.zoneKills = zoneKillsNext;
+
+    tx.update(charRef, upd);
+    tx.set(limitRef, { lastAt: now, windowStart, count: count + 1 });
+
+    const { inventory, zoneKills: _zk, ...local } = upd;
+    return {
+      success: true,
+      drops: { gold: r.drops.gold, items: given },
+      expGain: r.expGain,
+      px,
+      companion: null,
+      zone: zoneState,
+      local,
+    };
+  });
+});
+// KILL-REWARDS-END
+
+// ═══════════════════════════════════════════════════════════════
+//  RAID REWARDS — claimRaidReward  (server decides amounts, once per raid, with a cooldown)
+//  The raid itself is played in the browsers and its state is synced through the party
+//  document, which any signed-in user can write the 'raid' field of. So the server cannot
+//  PROVE a raid happened. What it does instead:
+//    - the caller must be a member of that party AND a fighter in the raid state,
+//    - the party's raid state must show a victory with the boss at 0 HP,
+//    - the same raid (runId) can only be claimed once per player,
+//    - and a player can claim at most one raid every RAID_MIN_GAP_MS, which caps what a
+//      forged "victory" can ever earn.
+//  Amounts are the game's own: 200-500 gold and 300-600 EXP, chosen here, never by the browser.
+// ═══════════════════════════════════════════════════════════════
+// RAID-REWARDS-BEGIN
+const RAID_MIN_GAP_MS = 3 * 60 * 1000;
+
+exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+
+  const { partyId } = request.data || {};
+  if (typeof partyId !== "string" || !partyId || partyId.length > 128 || partyId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Invalid party.");
+  }
+
+  const partyRef = db.collection("parties").doc(partyId);
+  const charRef  = db.collection("characters").doc(uid);
+  const limitRef = db.collection("raidClaims").doc(uid);
+
+  return await db.runTransaction(async (tx) => {
+    const [pSnap, cSnap, lSnap] = await tx.getAll(partyRef, charRef, limitRef);
+    if (!pSnap.exists) throw new HttpsError("not-found", "Party not found.");
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const party = pSnap.data();
+    const state = party.raid?.state;
+
+    const members = Array.isArray(party.members) ? party.members : [];
+    if (!members.some(m => m && m.uid === uid)) {
+      throw new HttpsError("permission-denied", "You are not in that party.");
+    }
+    if (!state || state.status !== "victory") {
+      throw new HttpsError("failed-precondition", "There is no completed raid to claim.");
+    }
+    const runId = state.runId;
+    if (typeof runId !== "string" || !runId || runId.length > 80) {
+      throw new HttpsError("failed-precondition", "That raid cannot be claimed.");
+    }
+    if (!Array.isArray(state.party) || !state.party.some(f => f && f.uid === uid)) {
+      throw new HttpsError("permission-denied", "You were not a fighter in this raid.");
+    }
+    if (!(Number(state.boss?.hp) <= 0)) {
+      throw new HttpsError("failed-precondition", "The boss is still standing.");
+    }
+
+    const now = Date.now();
+    const lim = lSnap.exists ? lSnap.data() : {};
+    if (lim.lastRunId === runId) {
+      throw new HttpsError("already-exists", "You already claimed this raid's reward.");
+    }
+    if (lim.lastAt && now - lim.lastAt < RAID_MIN_GAP_MS) {
+      throw new HttpsError("resource-exhausted", "Raid rewards are limited to one every few minutes.");
+    }
+
+    const char    = cSnap.data();
+    const gold    = rewardRandInt(200, 500);
+    const expGain = rewardRandInt(300, 600);
+    const px = rewardProcessExp(char.xp || 0, char.xpMax || 100, char.level || 1,
+                                char.rank || "Wanderer", expGain, char.charClass);
+    const { upd } = applyPayout(char, { gold, px, items: [] });
+
+    tx.update(charRef, upd);
+    tx.set(limitRef, { lastAt: now, lastRunId: runId });
+
+    const { inventory, ...local } = upd;
+    return { success: true, gold, expGain, px, local };
+  });
+});
+// RAID-REWARDS-END
+
+// ═══════════════════════════════════════════════════════════════
+//  QUEST REWARDS — claimDailyQuest / claimQuestSubmissionReward  (server decides every reward)
+//  Daily quests: the browser sends only the quest key. The server holds the reward table,
+//  checks the saved progress reached the target, and records the claim in questClaims/{uid}
+//  (no client rule = admin SDK only) in the SAME transaction that pays. The 200-gold bonus is
+//  paid by the claim that completes all seven.
+//  Story / faction quests: the browser sends only { kind, questId }. The server finds the
+//  caller's submission, requires status 'approved' and not yet rewarded, pays the reward
+//  written on the quest document, and flips `rewarded` in the same transaction.
+//  Day handling: the browser saves its own local date string (toDateString) in dailyQuests.
+//  The server cannot know the player's time zone, so it accepts that date if it is close to
+//  now and NEVER lets it move backwards for a player, so a forged date can gain at most a
+//  couple of days of claims, not unlimited ones.
+// ═══════════════════════════════════════════════════════════════
+// QUEST-REWARDS-BEGIN
+const DAILY_QUEST_TABLE = {
+  hunter:   { target: 20, xp: 10, gold: 50,  items: [{ name: "Iron",            qty: 1 }] },
+  gatherer: { target: 20, xp: 10, gold: 50,  items: [{ name: "Minor HP Potion", qty: 1 }] },
+  market:   { target: 5,  xp: 10, gold: 60,  items: [{ name: "Herb Fish Soup",  qty: 1 }] },
+  potions:  { target: 2,  xp: 10, gold: 50,  items: [{ name: "Iron",            qty: 1 }] },
+  food:     { target: 2,  xp: 10, gold: 50,  items: [{ name: "Minor HP Potion", qty: 1 }] },
+  explorer: { target: 3,  xp: 20, gold: 80,  items: [{ name: "Iron",            qty: 2 }] },
+  slayer:   { target: 5,  xp: 20, gold: 100, items: [{ name: "Dragon Scales",   qty: 2 }] },
+};
+const DAILY_QUEST_KEYS = Object.keys(DAILY_QUEST_TABLE);
+const DAILY_QUEST_BONUS_GOLD = 200;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function _dailyProgressOf(progress, key) {
+  const p = progress ? progress[key] : 0;
+  if (key === "explorer") {
+    return Array.isArray(p) ? new Set(p.filter(x => typeof x === "string" || typeof x === "number")).size : 0;
+  }
+  const n = Number(p);
+  return Number.isFinite(n) ? n : 0;
+}
+
+exports.claimDailyQuest = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+
+  const { questKey } = request.data || {};
+  const def = (typeof questKey === "string" && Object.prototype.hasOwnProperty.call(DAILY_QUEST_TABLE, questKey))
+    ? DAILY_QUEST_TABLE[questKey] : null;
+  if (!def) throw new HttpsError("invalid-argument", "Invalid quest key.");
+
+  const dailyRef = db.collection("dailyQuests").doc(uid);
+  const charRef  = db.collection("characters").doc(uid);
+  const claimRef = db.collection("questClaims").doc(uid);
+
+  return await db.runTransaction(async (tx) => {
+    const [dSnap, cSnap, kSnap] = await tx.getAll(dailyRef, charRef, claimRef);
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    if (!dSnap.exists) throw new HttpsError("failed-precondition", "No quest progress saved yet.");
+    const char = cSnap.data();
+    const dq   = dSnap.data();
+
+    const dateStr = typeof dq.date === "string" ? dq.date : "";
+    const dateMs  = Date.parse(dateStr);
+    const now     = Date.now();
+    if (!Number.isFinite(dateMs) || dateMs < now - 2 * DAY_MS || dateMs > now + DAY_MS) {
+      throw new HttpsError("failed-precondition", "Your quest day is out of sync. Reload the game.");
+    }
+
+    const rec = kSnap.exists ? kSnap.data() : {};
+    const recMs = Number(rec.dateMs) || 0;
+    if (recMs && dateMs < recMs) {
+      throw new HttpsError("failed-precondition", "That quest day has already passed.");
+    }
+    let claimed = Array.isArray(rec.claimed) ? rec.claimed.filter(k => DAILY_QUEST_KEYS.includes(k)) : [];
+    let bonus   = !!rec.bonus;
+    if (!recMs || dateMs > recMs) { claimed = []; bonus = false; }   // a new day
+
+    if (claimed.includes(questKey)) throw new HttpsError("already-exists", "Reward already claimed.");
+    if (_dailyProgressOf(dq.progress, questKey) < def.target) {
+      throw new HttpsError("failed-precondition", "That quest is not complete yet.");
+    }
+
+    claimed.push(questKey);
+    let gold = def.gold;
+    let bonusGold = 0;
+    if (!bonus && DAILY_QUEST_KEYS.every(k => claimed.includes(k))) {
+      bonus = true; bonusGold = DAILY_QUEST_BONUS_GOLD; gold += bonusGold;
+    }
+
+    const items = def.items.map(i => ({ name: i.name, qty: i.qty, type: rewardItemType(i.name) }));
+    const px = rewardProcessExp(char.xp || 0, char.xpMax || 100, char.level || 1,
+                                char.rank || "Wanderer", def.xp, char.charClass);
+    const { upd, given } = applyPayout(char, { gold, px, items });
+
+    tx.update(charRef, upd);
+    tx.set(claimRef, { date: dateStr, dateMs, claimed, bonus, updatedAt: now });
+
+    const { inventory, ...local } = upd;
+    return { success: true, gold: def.gold, bonusGold, expGain: def.xp, px, given, claimed, bonus, local };
+  });
+});
+
+const QUEST_SUBMISSION_KINDS = {
+  story:   { subs: "questSubmissions",        quests: "storyQuests" },
+  faction: { subs: "factionQuestSubmissions", quests: "factionMissions" },
+};
+
+// Reward as written on a quest document: { gold, exp|xp, items:[{name,qty,icon?}] }.
+// Clamped so a typo on a quest document can never pay out something absurd.
+function _cleanQuestReward(r) {
+  const num = (v, max) => { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.max(0, Math.min(n, max)) : 0; };
+  const out = { gold: num(r?.gold, 10000000), exp: num(r?.exp ?? r?.xp, 10000000), items: [] };
+  for (const it of (Array.isArray(r?.items) ? r.items : []).slice(0, 10)) {
+    if (!it || typeof it.name !== "string" || !it.name.trim() || it.name.length > 80) continue;
+    const qty  = Math.max(1, num(it.qty ?? 1, 1000));
+    const type = rewardItemType(it.name);
+    const base = { name: it.name.trim(), type };
+    if (typeof it.icon === "string" && it.icon.length <= 8) base.icon = it.icon;
+    if (type === "equipment") {                      // gear is always one unique item per copy
+      for (let i = 0; i < Math.min(qty, 10); i++) out.items.push({ ...base, qty: 1 });
+    } else {
+      out.items.push({ ...base, qty });
+    }
+  }
+  return out;
+}
+
+exports.claimQuestSubmissionReward = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+
+  const { kind, questId } = request.data || {};
+  const cfg = (typeof kind === "string" && Object.prototype.hasOwnProperty.call(QUEST_SUBMISSION_KINDS, kind))
+    ? QUEST_SUBMISSION_KINDS[kind] : null;
+  if (!cfg) throw new HttpsError("invalid-argument", "Invalid quest type.");
+  if (typeof questId !== "string" || !questId || questId.length > 128 || questId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Invalid quest.");
+  }
+
+  const subQuery = db.collection(cfg.subs).where("uid", "==", uid).where("questId", "==", questId);
+  const questRef = db.collection(cfg.quests).doc(questId);
+  const charRef  = db.collection("characters").doc(uid);
+
+  return await db.runTransaction(async (tx) => {
+    const subSnap = await tx.get(subQuery);
+    const [qSnap, cSnap] = await tx.getAll(questRef, charRef);
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+
+    const approved = subSnap.docs.filter(d => d.data().status === "approved");
+    const waiting  = approved.find(d => d.data().rewarded !== true);
+    if (!waiting) {
+      if (approved.length) throw new HttpsError("already-exists", "That quest's reward was already claimed.");
+      throw new HttpsError("failed-precondition", "That quest has not been approved.");
+    }
+    if (!qSnap.exists) throw new HttpsError("not-found", "Quest not found.");
+
+    const quest = qSnap.data();
+    const char  = cSnap.data();
+    const rw    = _cleanQuestReward(quest.reward);
+    const px = rewardProcessExp(char.xp || 0, char.xpMax || 100, char.level || 1,
+                                char.rank || "Wanderer", rw.exp, char.charClass);
+    const { upd, given } = applyPayout(char, { gold: rw.gold, px, items: rw.items });
+
+    tx.update(charRef, upd);
+    tx.update(waiting.ref, { rewarded: true, rewardedAt: Date.now() });
+    // Completion log shown to the deity (and used by one-time quests)
+    const doneBy = Array.isArray(quest.completedBy) ? quest.completedBy : [];
+    if (!doneBy.some(c => c && c.uid === uid)) {
+      tx.update(questRef, {
+        completedBy: FieldValue.arrayUnion({ uid, playerName: char.name || "?", completedAt: new Date() }),
+      });
+    }
+
+    const { inventory, ...local } = upd;
+    return { success: true, gold: rw.gold, expGain: rw.exp, px, given, local, title: quest.title || "" };
+  });
+});
+// QUEST-REWARDS-END
+
+
+// ═══════════════════════════════════════════════════════════════
+//  PLAYER TRADES — server-authoritative escrow
+//  Every trade change (create, accept, edit offer, lock/confirm, unlock, cancel,
+//  settle) goes through this ONE callable. Firestore rules deny direct client
+//  writes to /trades, so a tampered browser cannot forge escrow, confirmations
+//  or completion. Identity comes from the auth token, never the request body.
+// ═══════════════════════════════════════════════════════════════
+const tradeHandlers = createTradeHandlers({ db, FieldValue, HttpsError });
+
+exports.tradeAction = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  return tradeHandlers.handle(uid, request.data || {});
+});
+
+// gameAction — fee, changeName, partyCreate, die, travelStart, travelArrive, pvpSettle.
+// Identity = request.auth.uid. See functions/gameActions.js.
+const gameHandlers = createGameHandlers({ db, FieldValue, HttpsError, getItemType: rewardItemType });
+exports.gameAction = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  return gameHandlers.handle(uid, request.data || {});
+});
+
+// itemAction — gather, sell, use items, equip, shrine, companion, identity, stats, factions...
+// See functions/itemActions.js. (Must stay at the TOP LEVEL, not inside gameAction.)
+const itemHandlers = createItemHandlers({ db, FieldValue, HttpsError, getItemType: rewardItemType });
+exports.itemAction = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  return itemHandlers.handle(uid, request.data || {});
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -1375,8 +1804,11 @@ exports.settlePubGame = onDocumentUpdated(
     // Devil's Hand settles gold round-by-round on the client; skip trigger
     if (after.gameType === "devils-hand") return;
 
-    const { winnerUid, pot, goldSettled } = after;
-    if (!winnerUid || !pot || goldSettled) return;
+    // `prize` is written only by rollPubGame (admin) from the pubEscrow ledger; the
+    // `pot` field on the document can be edited by players, so it is NOT used here.
+    const { winnerUid, prize, goldSettled } = after;
+    const pot = Math.floor(Number(prize) || 0);
+    if (!winnerUid || !(pot > 0) || goldSettled) return;
 
     await db.runTransaction(async (tx) => {
       const gameRef  = event.data.after.ref;
@@ -1439,11 +1871,20 @@ exports.cancelStalePubGames = onSchedule({
         // Only proceed if still open/lobby — client cancel sets 'cancelled' first
         if (freshStatus !== "open" && freshStatus !== "lobby") return;
 
-        tx.delete(docSnap.ref);
+        // Refund the stake recorded in the pubEscrow ledger, NOT game.tableStake
+        // (players can edit that field on the table document).
+        const escRef  = db.collection("pubEscrow").doc(docSnap.id);
+        const escSnap = await tx.get(escRef);
+        const stake   = escSnap.exists
+          ? Math.floor(Number(escSnap.data().stakes?.[game.hostUid]) || 0)
+          : 0;
 
-        if (isRegularGame) {
+        tx.delete(docSnap.ref);
+        if (escSnap.exists) tx.delete(escRef);
+
+        if (isRegularGame && stake > 0) {
           const charRef = db.collection("characters").doc(game.hostUid);
-          tx.update(charRef, { gold: FieldValue.increment(game.tableStake) });
+          tx.update(charRef, { gold: FieldValue.increment(stake) });
         }
       });
       cancelled++;
@@ -1463,7 +1904,7 @@ exports.createPubGame = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
   const { gameType, pick: playerPick, bet, pubLocation, playerName } = request.data;
-  if (!gameType || !bet || bet < 1 || !pubLocation)
+  if (!gameType || !bet || bet < 1 || !pubLocation || !Number.isInteger(bet))
     throw new HttpsError("invalid-argument", "Missing required fields.");
 
   const charRef = db.collection("characters").doc(uid);
@@ -1507,6 +1948,10 @@ exports.createPubGame = onCall(CALL_OPTS, async (request) => {
       completedAt: null,
     });
     tx.update(charRef, { gold: FieldValue.increment(-bet) });
+    // Server-only money ledger for this table (refunds / pot are read from here)
+    tx.set(db.collection("pubEscrow").doc(gameRef.id), {
+      kind: "regular", tableStake: bet, stakes: { [uid]: bet }, createdAt: FieldValue.serverTimestamp(),
+    });
 
     return { success: true, gameId: gameRef.id, tableStake: bet };
   });
@@ -1524,12 +1969,14 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
 
   const gameRef = db.collection("pubGames").doc(gameId);
   const charRef = db.collection("characters").doc(uid);
+  const escRef  = db.collection("pubEscrow").doc(gameId);
 
   return await db.runTransaction(async (tx) => {
-    const [gameSnap, charSnap] = await Promise.all([tx.get(gameRef), tx.get(charRef)]);
+    const [gameSnap, charSnap, escSnap] = await Promise.all([tx.get(gameRef), tx.get(charRef), tx.get(escRef)]);
 
     if (!gameSnap.exists) throw new HttpsError("not-found", "Game not found.");
     if (!charSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    if (!escSnap.exists) throw new HttpsError("failed-precondition", "This table predates an update — please open a new one.");
 
     const game = gameSnap.data();
     const char = charSnap.data();
@@ -1537,7 +1984,9 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
     if (game.status !== "open")
       throw new HttpsError("failed-precondition", "Table is no longer open.");
 
-    const bet = game.tableStake || game.players?.[0]?.bet || 100;
+    // The stake is the one recorded by the server when the table was created
+    // (game.tableStake on the document can be edited by the host).
+    const bet = escSnap.data().tableStake || 100;
 
     if ((char.gold || 0) < bet)
       throw new HttpsError("failed-precondition", "Not enough gold for this table's stake (" + bet + ").");
@@ -1557,6 +2006,7 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
       pot:     FieldValue.increment(bet),
     });
     tx.update(charRef, { gold: FieldValue.increment(-bet) });
+    tx.set(escRef, { ...escSnap.data(), stakes: { ...(escSnap.data().stakes || {}), [uid]: bet } });
 
     return { success: true, gameId, bet, tableStake: bet };
   });
@@ -1579,10 +2029,16 @@ exports.rollPubGame = onCall(CALL_OPTS, async (request) => {
   const gameRef = db.collection("pubGames").doc(gameId);
 
   return await db.runTransaction(async (tx) => {
-    const gameSnap = await tx.get(gameRef);
+    const [gameSnap, escSnap] = await Promise.all([tx.get(gameRef), tx.get(db.collection("pubEscrow").doc(gameId))]);
     if (!gameSnap.exists) throw new HttpsError("not-found", "Game not found.");
+    if (!escSnap.exists) throw new HttpsError("failed-precondition", "This table predates an update — please open a new one.");
 
     const game = gameSnap.data();
+    // Only players who really staked (pubEscrow) can win, and the prize is the real
+    // total of their stakes — not the editable `pot` / `players` fields on the document.
+    const stakes = escSnap.data().stakes || {};
+    game.players = (game.players || []).filter(p => Number(stakes[p.uid]) > 0);
+    game.pot = Object.values(stakes).reduce((a, b) => a + (Number(b) || 0), 0);
 
     if (game.hostUid !== uid)
       throw new HttpsError("permission-denied", "Only the host can roll.");
@@ -1648,7 +2104,7 @@ exports.createDevilsHandGame = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
   const { baseStake, pubLocation, playerName } = request.data;
-  if (!baseStake || baseStake < 1 || !pubLocation)
+  if (!baseStake || baseStake < 1 || !pubLocation || !Number.isInteger(baseStake))
     throw new HttpsError("invalid-argument", "Missing required fields.");
 
   const charRef = db.collection("characters").doc(uid);
@@ -1695,8 +2151,13 @@ exports.createDevilsHandGame = onCall(CALL_OPTS, async (request) => {
       winnerUid:     null,
       winnerName:    null,
       prize:         0,
-      goldSettled:   true,   // DH settles per-round client-side; block the trigger
+      goldSettled:   true,   // DH money is tracked in pubEscrow; block the trigger
       createdAt:     FieldValue.serverTimestamp(),
+    });
+    // Server-only money ledger: stake size, seated players, what each paid in, what was paid out.
+    tx.set(db.collection("pubEscrow").doc(gameRef.id), {
+      kind: "dh", baseStake, players: [uid], contributions: {}, bets: {}, paidOut: {},
+      lastActivity: Date.now(), createdAt: FieldValue.serverTimestamp(),
     });
 
     return { success: true, gameId: gameRef.id };
@@ -1732,7 +2193,10 @@ exports.joinDevilsHandGame = onCall(CALL_OPTS, async (request) => {
 
     const gameRef  = lobbySnap.docs[0].ref;
     const game     = lobbySnap.docs[0].data();
-    const baseStake = game.baseStake || 100;
+    const escRef   = db.collection("pubEscrow").doc(lobbySnap.docs[0].id);
+    const escSnap  = await tx.get(escRef);
+    if (!escSnap.exists) throw new HttpsError("failed-precondition", "This table predates an update — please open a new one.");
+    const baseStake = escSnap.data().baseStake || 100;   // the server-recorded stake
     const minGold   = baseStake * 5;
 
     if ((char.gold || 0) < minGold)
@@ -1751,6 +2215,7 @@ exports.joinDevilsHandGame = onCall(CALL_OPTS, async (request) => {
       players:       FieldValue.arrayUnion(newPlayer),
       notifications: FieldValue.arrayUnion(`${playerName || char.name} joined the table!`),
     });
+    tx.set(escRef, { ...escSnap.data(), players: [...(escSnap.data().players || []), uid], lastActivity: Date.now() });
 
     return { success: true, gameId: lobbySnap.docs[0].id, baseStake };
   });

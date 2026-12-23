@@ -717,6 +717,13 @@ const ITEMS = [
   { name:"Ancient Scroll Fragments",icon:"📜", type:"material", rarity:"Deity" },
   { name:"White Mystic Woods",      icon:"🪵", type:"material", rarity:"Deity" },
   { name:"Truths",                  icon:"💡", type:"material", rarity:"Deity" },
+  // ── RUNESTONES (used by the Enchanter; the item name must stay exactly "<grade>-grade Runestone") ──
+  { name:"E-grade Runestone",       icon:"🔸", type:"material", grade:"E" },
+  { name:"D-grade Runestone",       icon:"🔶", type:"material", grade:"D" },
+  { name:"C-grade Runestone",       icon:"🟠", type:"material", grade:"C" },
+  { name:"B-grade Runestone",       icon:"🔴", type:"material", grade:"B" },
+  { name:"A-grade Runestone",       icon:"🟣", type:"material", grade:"A" },
+  { name:"S-grade Runestone",       icon:"⬛", type:"material", grade:"S" },
   // ── ADVANCEMENT INGREDIENTS ──────────────────────────────
   // Sah'run — God of Flames
   { name:"Heart of the Red Phoenix", icon:"🔥", type:"ingredient", rarity:"Sacred" },

@@ -1,16 +1,31 @@
 // ═══════════════════════════════════════════════════
 //  CHAT TRADE SYSTEM — trade.js
-//  Trades are public, atomic, and cheat-proof.
-//  Items are locked into escrow on offer; only
-//  released when BOTH players confirm. Cancel at
-//  any time returns everything to its owner.
+//
+//  Trades use REAL escrow and are SERVER-AUTHORITATIVE. This file only draws the
+//  UI and asks the `tradeAction` Cloud Function (functions/trades.js) to do things;
+//  it never writes a trade or moves items/gold itself, and Firestore rules deny
+//  direct client writes to /trades. Flow:
+//
+//   1. LOCK   — confirming moves your offered items + gold into escrow on the trade
+//               doc; if the other side is already locked, that same server
+//               transaction completes the trade (so it can only complete once).
+//   2. CLAIM  — after completion each side claims the OTHER side's escrow exactly
+//               once. Offline? You settle on your next login (_recoverTrades).
+//   3. CANCEL / EDIT — your locked escrow is returned the same way.
+//
+//  Whole item objects move (id, enchant level, grade…), and an equipped slot is
+//  cleared if its item leaves. The old design stored both players' final inventories
+//  on the trade doc and each client overwrote its own character with that stale
+//  snapshot (on every modal render and every completed card mount) — that path is gone.
 // ═══════════════════════════════════════════════════
 
-import { db } from "../firebase/firebase.js";
+import { db, app } from "../firebase/firebase.js";
 import {
-  doc, getDoc, getDocFromServer, updateDoc, addDoc, deleteDoc,
-  collection, onSnapshot, serverTimestamp
+  doc, getDoc, getDocFromServer, addDoc,
+  collection, onSnapshot, serverTimestamp,
+  query, where, getDocs
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 
 // ── Module state ───────────────────────────────────
 let _uid            = null;
@@ -52,17 +67,6 @@ async function _getNpcDocData(npcId, locationId) {
 }
 
 // Writes inventory/gold back to an NPC doc
-async function _writeNpcDoc(npcId, locationId, fields) {
-  try {
-    await updateDoc(doc(db, 'npcs', locationId, 'list', npcId), fields);
-    // Update local deity cache
-    const cache = window._deityNpcs || [];
-    const cached = cache.find(n => n.id === npcId);
-    if (cached) Object.assign(cached, fields);
-  } catch (e) {
-    console.warn('[Trade] Could not write NPC doc:', e);
-  }
-}
 
 // ── NPC helpers (mirror duel.js) ─────────────────
 function _npcLocId(chatTab, chatLocationId) {
@@ -82,6 +86,9 @@ export function initTradeSystem(uid, charData) {
   if (charData?.isDeity) _isDeity = true;
   _listenForIncomingTradeRequests();
   if (_isDeity) _listenForNpcTrades();
+  // Finish any trade settlement that was interrupted (closed tab, went offline):
+  // return cancelled-trade escrow / claim completed-trade goods.
+  _recoverTrades().catch(e => console.warn('[Trade] recovery sweep failed:', e));
 }
 
 export function updateTradeCharData(charData) {
@@ -107,33 +114,24 @@ export async function initiateTrade(targetUid, targetName) {
     throw new Error('Open the chat panel first before trading.');
   }
 
-  // Resolve NPC context — if deity is speaking as NPC, store npcId on trade doc
-  // so _executeTrade can read/write the NPC's doc instead of characters/{uid}
+  // Resolve NPC context — if a deity is speaking as an NPC, the server stamps the NPC's
+  // identity on the trade so it reads/writes the NPC's doc instead of characters/{uid}
   const npcCtx = _getNpcContext();
 
-  // Create the trade doc — items start empty, both sides unconfirmed
-  const tradeRef = await addDoc(collection(db, 'trades'), {
-    initiatorId:       uid,
-    initiatorName:     charData.name,
-    initiatorItems:    [],   // { name, qty, icon } — offered items locked in escrow
-    initiatorGold:     0,
-    initiatorConfirmed: false,
-    ...(npcCtx ? { initiatorNpcId: npcCtx.npcId, initiatorNpcLoc: npcCtx.locationId } : {}),
-    targetId:          targetUid,
-    targetName,
-    targetItems:       [],
-    targetGold:        0,
-    targetConfirmed:   false,
-    status:            'pending',  // pending → active → complete | cancelled
-    chatTab:           tab,
-    chatLocationId:    locId,
-    createdAt:         serverTimestamp(),
+  // The SERVER creates the trade doc (items start empty, both sides unconfirmed) and
+  // takes the player's name from the character doc, not from this request.
+  const created = await _tradeCall('create', {
+    targetUid, targetName,
+    chatTab: tab, chatLocationId: locId,
+    ...(npcCtx ? { initiatorNpc: { npcId: npcCtx.npcId, locationId: npcCtx.locationId } } : {}),
   });
+  const tradeRef = { id: created.tradeId };
+  targetName = created.targetName || targetName;
 
   // Post trade card in chat so everyone can spectate
   await _postTradeCard(tradeRef.id, tab, locId, charData.name, targetName, {
     initiatorId:       uid,
-    initiatorName:     charData.name,
+    initiatorName:     created.initiatorName || charData.name,
     initiatorItems:    [],
     initiatorGold:     0,
     initiatorConfirmed: false,
@@ -182,7 +180,7 @@ export async function acceptTradeRequest(tradeId) {
   if (trade.targetId !== uid)      { window.showToast?.('This trade is not for you.', 'error'); return; }
   if (trade.status !== 'pending')  { window.showToast?.('Trade already handled.', 'error'); return; }
 
-  await updateDoc(tradeRef, { status: 'active' });
+  await _tradeCall('accept', { tradeId });
   document.getElementById('trade-request-toast')?.remove();
 
   _openTradeModal(tradeId);
@@ -199,7 +197,7 @@ export async function declineTradeRequest(tradeId) {
   if (!snap.exists()) return;
   const trade = snap.data();
 
-  await updateDoc(tradeRef, { status: 'cancelled', cancelledBy: uid, cancelReason: 'declined' });
+  await _tradeCall('cancel', { tradeId, reason: 'declined' });
   document.getElementById('trade-request-toast')?.remove();
 
   const tab   = trade.chatTab        || _chatTab   || 'rp';
@@ -217,7 +215,7 @@ export async function cancelTrade(tradeId) {
   if (!uid) return;
 
   const tradeRef = doc(db, 'trades', tradeId);
-  const snap     = await getDocFromServer(tradeRef);
+  const snap = await getDocFromServer(tradeRef);
   if (!snap.exists()) return;
   const trade = snap.data();
 
@@ -227,19 +225,22 @@ export async function cancelTrade(tradeId) {
     window.showToast?.('Not your trade.', 'error'); return;
   }
 
-  // Return any locked items and gold back to their owners via Firestore
-  await _returnEscrowedItems(trade);
+  // Mark cancelled (atomically, only if still open), then take back OUR escrow.
+  // The other side's client returns theirs the moment it sees the cancellation
+  // (or on its next login).
+  const didCancel = (await _tradeCall('cancel', { tradeId, reason: 'cancelled' })).cancelled;
+  await _settleMyShare(tradeId);
 
-  const cancellerName = uid === trade.initiatorId ? trade.initiatorName : trade.targetName;
-  await updateDoc(tradeRef, { status: 'cancelled', cancelledBy: uid });
-
-  const tab   = trade.chatTab        || _chatTab        || 'rp';
-  const locId = trade.chatLocationId || _chatLocationId || '';
-  await _postSystemMsg(tab, locId, `❌ ${cancellerName} cancelled the trade.`, 'cancelled');
+  if (didCancel) {
+    const cancellerName = uid === trade.initiatorId ? trade.initiatorName : trade.targetName;
+    const tab   = trade.chatTab        || _chatTab        || 'rp';
+    const locId = trade.chatLocationId || _chatLocationId || '';
+    await _postSystemMsg(tab, locId, `❌ ${cancellerName} cancelled the trade.`, 'cancelled');
+  }
   // Live mountTradeCard onSnapshot handles updating the card to cancelled state
 
   _closeTradeModal();
-  window.showToast?.('Trade cancelled. Your items have been returned.', '');
+  window.showToast?.('Trade cancelled. Any items and gold you had locked were returned.', '');
 }
 
 // ── Add an item to your trade offer ───────────────
@@ -290,48 +291,16 @@ export async function addTradeItem(tradeId, itemName, qty) {
     window.showToast?.(`You don't have ${qty}× ${itemName}.`, 'error'); return;
   }
 
-  // Check what's already offered
-  const myItems = isInitiator ? [...(trade.initiatorItems || [])] : [...(trade.targetItems || [])];
-  const alreadyOffered = myItems.reduce((sum, i) => i.name === itemName ? sum + i.qty : sum, 0);
-  const totalNeeded    = alreadyOffered + qty;
-  if (totalNeeded > owned.qty) {
-    window.showToast?.(`You only have ${owned.qty}× ${itemName} total.`, 'error'); return;
-  }
-
-  // Merge into offer list
-  const existing = myItems.find(i => i.name === itemName);
-  if (existing) { existing.qty += qty; }
-  else { myItems.push({ name: itemName, qty, icon: _getIcon(itemName) }); }
-
-  // Reset own confirmation when offer changes — prevents bait-and-switch
-  const field = isInitiator ? 'initiatorItems' : 'targetItems';
-  const confField = isInitiator ? 'initiatorConfirmed' : 'targetConfirmed';
-  await updateDoc(tradeRef, { [field]: myItems, [confField]: false });
+  // The server re-checks ownership against the real inventory and refuses changes
+  // once either side has locked (no bait-and-switch).
+  await _tradeCall('offerAdd', { tradeId, name: itemName, qty });
 }
 
 // ── Remove an item from your trade offer ──────────
 export async function removeTradeItem(tradeId, itemName) {
   const uid = _getUid();
   if (!uid) return;
-
-  const tradeRef = doc(db, 'trades', tradeId);
-  const snap     = await getDocFromServer(tradeRef);
-  if (!snap.exists()) return;
-  const trade = snap.data();
-
-  const isInitiator = trade.initiatorId === uid;
-  if (isInitiator && trade.initiatorConfirmed) {
-    window.showToast?.('Unconfirm first to change your offer.', 'error'); return;
-  }
-  if (!isInitiator && trade.targetConfirmed) {
-    window.showToast?.('Unconfirm first to change your offer.', 'error'); return;
-  }
-
-  const myItems = (isInitiator ? trade.initiatorItems : trade.targetItems) || [];
-  const updated = myItems.filter(i => i.name !== itemName);
-  const field   = isInitiator ? 'initiatorItems' : 'targetItems';
-  const confField = isInitiator ? 'initiatorConfirmed' : 'targetConfirmed';
-  await updateDoc(tradeRef, { [field]: updated, [confField]: false });
+  await _tradeCall('offerRemove', { tradeId, name: itemName });
 }
 
 // ── Add/remove gold from your offer ───────────────
@@ -346,308 +315,131 @@ export async function setTradeGold(tradeId, amount) {
     window.showToast?.(`You only have ${liveData.gold || 0} gold.`, 'error'); return;
   }
 
-  const tradeRef = doc(db, 'trades', tradeId);
-  const snap     = await getDocFromServer(tradeRef);
-  if (!snap.exists()) return;
-  const trade = snap.data();
-
-  const isInitiator = trade.initiatorId === uid;
-  if (isInitiator && trade.initiatorConfirmed) {
-    window.showToast?.('Unconfirm first to change your offer.', 'error'); return;
-  }
-  if (!isInitiator && trade.targetConfirmed) {
-    window.showToast?.('Unconfirm first to change your offer.', 'error'); return;
-  }
-
-  const field    = isInitiator ? 'initiatorGold'      : 'targetGold';
-  const confField = isInitiator ? 'initiatorConfirmed' : 'targetConfirmed';
-  await updateDoc(tradeRef, { [field]: amount, [confField]: false });
+  await _tradeCall('offerGold', { tradeId, amount });
 }
 
-// ── Confirm your side of the trade ────────────────
-export async function confirmTrade(tradeId) {
-  const uid      = _getUid();
-  const charData = _getCharData();
-  if (!uid || !charData) return;
+// ═══════════════════════════════════════════════════
+//  SERVER CALLS  (all trade logic lives in functions/trades.js)
+// ═══════════════════════════════════════════════════
+const _tradeFn = httpsCallable(getFunctions(app, "europe-west1"), "tradeAction");
 
-  const tradeRef = doc(db, 'trades', tradeId);
-  const snap     = await getDocFromServer(tradeRef);
-  if (!snap.exists()) return;
-  const trade = snap.data();
-
-  if (trade.status !== 'active') { window.showToast?.('Trade is not active.', 'error'); return; }
-
-  const isInitiator = trade.initiatorId === uid;
-  const myItems     = isInitiator ? trade.initiatorItems : trade.targetItems;
-  const myGold      = isInitiator ? trade.initiatorGold  : trade.targetGold;
-
-  // Verify player still has all offered items (prevent bait-and-switch)
-  // For NPC side, read from the NPC's Firestore doc
-  let verifyInv;
-  let verifyGold;
-  if (isInitiator && trade.initiatorNpcId) {
-    const npcDoc = await _getNpcDocData(trade.initiatorNpcId, trade.initiatorNpcLoc);
-    verifyInv  = npcDoc?.inventory || [];
-    verifyGold = npcDoc?.gold ?? 0;
-  } else if (!isInitiator && trade.targetNpcId) {
-    const npcDoc = await _getNpcDocData(trade.targetNpcId, trade.targetNpcLoc);
-    verifyInv  = npcDoc?.inventory || [];
-    verifyGold = npcDoc?.gold ?? 0;
-  } else {
-    // Always use the freshest available charData — window._charData is kept live by
-    // dashboard.js and updated on every inventory change; the module-level charData
-    // is only a snapshot from initTradeSystem time and may be stale.
-    const liveData = window._charData || charData;
-    verifyInv  = liveData.inventory || [];
-    verifyGold = liveData.gold || 0;
-  }
-  // Name-matching is flexible: strip +N enchant suffix so "Abjuration +3" matches "Abjuration"
-  function _invQty(inv, itemName) {
-    const baseName = (itemName || '').replace(/\s*\+\d+$/, '').trim().toLowerCase();
-    return inv.reduce((sum, i) => {
-      const iBase = (i.name || '').replace(/\s*\+\d+$/, '').trim().toLowerCase();
-      return (iBase === baseName || i.name === itemName) ? sum + (i.qty ?? 1) : sum;
-    }, 0);
-  }
-  for (const offered of (myItems || [])) {
-    const qty = _invQty(verifyInv, offered.name);
-    if (qty < offered.qty) {
-      window.showToast?.(`You no longer have ${offered.qty}× ${offered.name}.`, 'error'); return;
+async function _tradeCall(action, data = {}) {
+  try {
+    const res = await _tradeFn({ action, ...data });
+    return res.data;
+  } catch (e) {
+    const code = String(e?.code || '');
+    let msg = e?.message || 'Trade failed.';
+    // Server-side rule violations arrive as readable messages. Anything that looks like a
+    // transport/platform failure (function not deployed, unreachable) gets a friendly text.
+    if (/internal|unavailable|deadline|unknown/.test(code) || /^(NOT_FOUND|INTERNAL|UNAVAILABLE|internal)$/.test(msg)) {
+      msg = 'Trading is temporarily unavailable. Please try again shortly.';
     }
-  }
-  if (verifyGold < (myGold || 0)) {
-    window.showToast?.(`Not enough gold.`, 'error'); return;
-  }
-
-  const confField = isInitiator ? 'initiatorConfirmed' : 'targetConfirmed';
-
-  // Write our confirmation first
-  await updateDoc(tradeRef, { [confField]: true });
-
-  // Re-read fresh from server AFTER our write to get the definitive state
-  const freshSnap = await getDocFromServer(tradeRef);
-  if (!freshSnap.exists()) return;
-  const freshTrade = freshSnap.data();
-
-  const otherConf = isInitiator ? freshTrade.targetConfirmed : freshTrade.initiatorConfirmed;
-
-  // If the other side was already confirmed (or just confirmed concurrently), execute now
-  if (otherConf) {
-    await _executeTrade(tradeRef.id, freshTrade, uid);
-  } else {
-    window.showToast?.('✅ Confirmed! Waiting for the other player...', '');
+    const err = new Error(msg);
+    err.tradeAbort = true;
+    throw err;
   }
 }
 
-// ── Unconfirm your side (to change offer) ─────────
-export async function unconfirmTrade(tradeId) {
+// Which side of this trade is THIS client acting for? Used only to decide, from the
+// trade snapshot, whether there is anything left to settle — the server decides for real.
+function _mySide(trade) {
+  const uid   = _getUid();
+  const deity = _isDeity || _getCharData()?.isDeity;
+  if (trade.initiatorId === uid) return 'initiator';
+  if (trade.targetId === uid)    return 'target';
+  if (String(trade.targetId || '').startsWith('npc_') && deity) return 'target';
+  return null;
+}
+function _settleKey(trade, side) {
+  return trade[side + 'NpcId'] ? 'npc' : trade[side + 'Id'];
+}
+
+// Pull the freshly written numbers back into the UI (character doc or NPC cache).
+async function _refreshLocal(trade, side) {
+  try {
+    if (trade && side && trade[side + 'NpcId']) {
+      const npc    = await _getNpcDocData(trade[side + 'NpcId'], trade[side + 'NpcLoc']);
+      const cached = _findNpcInCache(trade[side + 'NpcId']);
+      if (npc && cached) Object.assign(cached, npc);
+    } else {
+      await window.refreshCharData?.();
+      window._refreshInvDisplay?.();
+    }
+  } catch (e) { console.warn('[Trade] local refresh failed:', e); }
+}
+
+// ── Confirm your side of the trade (LOCK) ─────────
+export async function confirmTrade(tradeId) {
   const uid = _getUid();
   if (!uid) return;
 
-  const tradeRef = doc(db, 'trades', tradeId);
-  const snap     = await getDocFromServer(tradeRef);
-  if (!snap.exists()) return;
-  const trade = snap.data();
-  if (trade.status !== 'active') return;
+  const out = await _tradeCall('lock', { tradeId });   // throws a user-facing error if invalid
+  await _refreshLocal(out.trade, out.side);
 
-  const isInitiator = trade.initiatorId === uid;
-  const confField   = isInitiator ? 'initiatorConfirmed' : 'targetConfirmed';
-  await updateDoc(tradeRef, { [confField]: false });
+  if (out.completed) {
+    // This call completed the trade, so this client announces it.
+    const trade = out.trade;
+    const tab   = trade.chatTab        || _chatTab        || 'rp';
+    const locId = trade.chatLocationId || _chatLocationId || '';
+    const initSummary = _buildTradeSummary(trade.initiatorItems, trade.initiatorGold);
+    const targSummary = _buildTradeSummary(trade.targetItems,    trade.targetGold);
+    await _postSystemMsg(tab, locId,
+      `🤝 Trade complete! ${trade.initiatorName} gave ${initSummary} — ${trade.targetName} gave ${targSummary}.`, 'complete');
+    await _settleMyShare(tradeId);               // claim what the other side locked
+    _closeTradeModal();
+    window.showToast?.('🤝 Trade complete!', '');
+  } else {
+    window.showToast?.('✅ Confirmed! Your items are locked until the trade completes or you edit your offer.', '');
+  }
 }
 
-// ── Execute the trade atomically ───────────────────
-// Called when the second player confirms. Uses a Firestore
-// batch so the entire swap is atomic — no partial transfers.
-async function _executeTrade(tradeId, trade, confirmingUid) {
-  const tradeRef = doc(db, 'trades', tradeId);
-
-  // Guard: re-read trade doc to abort if another client already completed it
-  const guardSnap = await getDocFromServer(tradeRef);
-  if (!guardSnap.exists() || guardSnap.data().status !== 'active') {
-    // Already completed or cancelled by the other client — nothing to do
-    return;
-  }
-
-  // Re-read both character docs fresh from server
-  // For NPC participants, read from npcs/{loc}/list/{npcId} instead of characters/{uid}
-  let initData, targData;
-  if (trade.initiatorNpcId) {
-    initData = await _getNpcDocData(trade.initiatorNpcId, trade.initiatorNpcLoc);
-    if (!initData) { window.showToast?.('Could not read NPC initiator data.', 'error'); return; }
-  } else {
-    const snap = await getDocFromServer(doc(db, 'characters', trade.initiatorId));
-    if (!snap.exists()) { window.showToast?.('Could not verify initiator inventory.', 'error'); return; }
-    initData = snap.data();
-  }
-  if (trade.targetNpcId) {
-    targData = await _getNpcDocData(trade.targetNpcId, trade.targetNpcLoc);
-    if (!targData) { window.showToast?.('Could not read NPC target data.', 'error'); return; }
-  } else {
-    const snap = await getDocFromServer(doc(db, 'characters', trade.targetId));
-    if (!snap.exists()) { window.showToast?.('Could not verify target inventory.', 'error'); return; }
-    targData = snap.data();
-  }
-
-  // Deep clone inventories
-  let initInv  = [...(initData.inventory  || [])];
-  let targInv  = [...(targData.inventory  || [])];
-  let initGold = initData.gold || 0;
-  let targGold = targData.gold || 0;
-
-  // Helper: get effective qty for an item (inventory + equipped)
-  function effectiveQty(inv, equip, name) {
-    const inInv = (inv.find(i => i.name === name)?.qty ?? 0);
-    const inEquip = (equip?.weapon === name ? 1 : 0) + (equip?.armor === name ? 1 : 0);
-    return inInv + inEquip;
-  }
-
-  // Verify initiator still has everything they offered
-  for (const offered of (trade.initiatorItems || [])) {
-    const qty = effectiveQty(initInv, initData.equipment, offered.name);
-    if (qty < offered.qty) {
-      window.showToast?.(`${trade.initiatorName} no longer has ${offered.name}. Trade cancelled.`, 'error');
-      await updateDoc(tradeRef, { status: 'cancelled', cancelReason: 'item_missing' });
-      return;
-    }
-  }
-  if (initGold < (trade.initiatorGold || 0)) {
-    window.showToast?.(`${trade.initiatorName} doesn't have enough gold. Trade cancelled.`, 'error');
-    await updateDoc(tradeRef, { status: 'cancelled', cancelReason: 'gold_missing' });
-    return;
-  }
-
-  // Verify target still has everything they offered
-  for (const offered of (trade.targetItems || [])) {
-    const qty = effectiveQty(targInv, targData.equipment, offered.name);
-    if (qty < offered.qty) {
-      window.showToast?.(`${trade.targetName} no longer has ${offered.name}. Trade cancelled.`, 'error');
-      await updateDoc(tradeRef, { status: 'cancelled', cancelReason: 'item_missing' });
-      return;
-    }
-  }
-  if (targGold < (trade.targetGold || 0)) {
-    window.showToast?.(`${trade.targetName} doesn't have enough gold. Trade cancelled.`, 'error');
-    await updateDoc(tradeRef, { status: 'cancelled', cancelReason: 'gold_missing' });
-    return;
-  }
-
-  // ── Compute new inventories ──────────────────────
-  // Initiator loses their offered items, gains target's items
-  for (const item of (trade.initiatorItems || [])) {
-    initInv = _removeFromInv(initInv, item.name, item.qty);
-    targInv = _addToInv(targInv, item.name, item.qty, item.icon);
-  }
-  // Target loses their offered items, gains initiator's items
-  for (const item of (trade.targetItems || [])) {
-    targInv = _removeFromInv(targInv, item.name, item.qty);
-    initInv = _addToInv(initInv, item.name, item.qty, item.icon);
-  }
-  // Gold swap
-  initGold = initGold - (trade.initiatorGold || 0) + (trade.targetGold || 0);
-  targGold = targGold - (trade.targetGold   || 0) + (trade.initiatorGold || 0);
-
-  // ── Write completion to the trades doc only ──────
-  // We cannot batch-write both character docs because Firestore rules only allow
-  // isOwner(uid) — each client can only write their own character.
-  // Instead we store the resolved inventories in the trades doc, and each
-  // client's onSnapshot applies the update to their own character doc individually.
-  await updateDoc(tradeRef, {
-    status:                  'complete',
-    initiatorConfirmed:      true,
-    targetConfirmed:         true,
-    completedAt:             serverTimestamp(),
-    resolvedInitiatorInv:    initInv,
-    resolvedInitiatorGold:   initGold,
-    resolvedTargetInv:       targInv,
-    resolvedTargetGold:      targGold,
-  });
-  // Each client's onSnapshot (modal + mountTradeCard) will see status:'complete'
-  // and call _applyTradeResolution() to write their own character doc.
-
-  // Post completion system message in chat.
-  const tab   = trade.chatTab        || _chatTab        || 'rp';
-  const locId = trade.chatLocationId || _chatLocationId || '';
-
-  const initSummary = _buildTradeSummary(trade.initiatorItems, trade.initiatorGold);
-  const targSummary = _buildTradeSummary(trade.targetItems,    trade.targetGold);
-  await _postSystemMsg(tab, locId,
-    `🤝 Trade complete! ${trade.initiatorName} gave ${initSummary} — ${trade.targetName} gave ${targSummary}.`, 'complete');
-
-  // Apply this client's own inventory update immediately (don't wait for onSnapshot)
+// ── Unconfirm your side (Edit Offer): unlock = take my escrow back ─────
+export async function unconfirmTrade(tradeId) {
   const uid = _getUid();
-  await _applyTradeResolution(trade, uid, initInv, initGold, targInv, targGold);
-
-  // Close this client's modal
-  _closeTradeModal();
-  window.showToast?.('🤝 Trade complete!', '');
+  if (!uid) return;
+  const out = await _tradeCall('unlock', { tradeId });
+  if (out.unlocked) await _refreshLocal(out.trade, out.side);
 }
 
-// ── Apply this client's side of a completed trade ─
-// Called from both _executeTrade (immediate) and onSnapshot handlers (other client).
-// Each client only writes their own characters/{uid} — always permitted by rules.
-// Uses the pre-resolved inventories stored in the trade doc.
-async function _applyTradeResolution(trade, uid, initInv, initGold, targInv, targGold) {
-  try {
-    if (uid === trade.initiatorId) {
-      if (trade.initiatorNpcId) {
-        await _writeNpcDoc(trade.initiatorNpcId, trade.initiatorNpcLoc, { inventory: initInv, gold: initGold });
-      } else {
-        await updateDoc(doc(db, 'characters', uid), { inventory: initInv, gold: initGold });
-      }
-      if (window._charData && !trade.initiatorNpcId) {
-        window._charData.inventory = initInv;
-        window._charData.gold      = initGold;
-        window._allInvItems        = initInv;
-        _charData = window._charData;
-      }
-      if (!trade.initiatorNpcId) {
-        window._refreshInvDisplay?.();
-      }
-    } else if (uid === trade.targetId) {
-      if (trade.targetNpcId) {
-        await _writeNpcDoc(trade.targetNpcId, trade.targetNpcLoc, { inventory: targInv, gold: targGold });
-      } else {
-        await updateDoc(doc(db, 'characters', uid), { inventory: targInv, gold: targGold });
-      }
-      if (window._charData && !trade.targetNpcId) {
-        window._charData.inventory = targInv;
-        window._charData.gold      = targGold;
-        window._allInvItems        = targInv;
-        _charData = window._charData;
-      }
-      if (!trade.targetNpcId) {
-        window._refreshInvDisplay?.();
-      }
+// ── SETTLE: claim the goods that belong to me, exactly once ──────────────
+//   complete → the OTHER side's escrow;  cancelled → my OWN escrow back
+// Safe to call any number of times: the server only acts while my key is still in
+// trade.settleFor, and removes it in the same transaction.
+async function _settleMyShare(tradeId) {
+  const out = await _tradeCall('settle', { tradeId });
+  if (out.settled) await _refreshLocal(out.trade, out.side);
+  return !!out.settled;
+}
+
+// Called from the modal/card snapshot handlers: only calls the server when this client
+// genuinely has unsettled goods (so old completed cards cost nothing).
+const _settling = new Set();
+function _maybeSettle(trade, tradeId) {
+  if (!trade?.escrow) return;
+  if (trade.status !== 'complete' && trade.status !== 'cancelled') return;
+  const side = _mySide(trade);
+  if (!side) return;
+  if (!(trade.settleFor || []).includes(_settleKey(trade, side))) return;
+  if (_settling.has(tradeId)) return;
+  _settling.add(tradeId);
+  _settleMyShare(tradeId)
+    .catch(e => console.warn('[Trade] settlement failed (will retry on next load):', e))
+    .finally(() => _settling.delete(tradeId));
+}
+
+// Login sweep: settle anything still pending for this player (or, for a deity, their NPCs).
+async function _recoverTrades() {
+  const uid = _getUid();
+  if (!uid) return;
+  const keys = [uid];
+  if (_isDeity || _getCharData()?.isDeity) keys.push('npc');
+  for (const k of keys) {
+    const snap = await getDocs(query(collection(db, 'trades'), where('settleFor', 'array-contains', k)));
+    for (const d of snap.docs) {
+      await _settleMyShare(d.id).catch(e => console.warn('[Trade] recovery failed for', d.id, e));
     }
-  } catch (e) {
-    console.warn('[Trade] _applyTradeResolution failed:', e);
   }
-}
-
-// ── Return escrowed items (cancel) ────────────────
-// Nothing actually moved yet — items are still in player inventories,
-// just tracked on the doc. So cancel just resets the doc status.
-async function _returnEscrowedItems(trade) {
-  // In this design items aren't physically moved to escrow —
-  // they're validated at execution time. So cancel just marks cancelled.
-  // This is safe because addTradeItem always checks live inventory.
-}
-
-// ── Inventory helpers ─────────────────────────────
-function _removeFromInv(inv, name, qty) {
-  const arr = inv.map(i => ({ ...i }));
-  const item = arr.find(i => i.name === name);
-  if (!item) return arr;
-  item.qty = (item.qty ?? 1) - qty;
-  return arr.filter(i => (i.qty ?? 1) > 0);
-}
-
-function _addToInv(inv, name, qty, icon) {
-  const arr = inv.map(i => ({ ...i }));
-  const existing = arr.find(i => i.name === name);
-  if (existing) { existing.qty = (existing.qty ?? 1) + qty; }
-  else { arr.push({ name, qty, icon: icon || _getIcon(name) }); }
-  return arr;
 }
 
 function _getIcon(name) {
@@ -735,8 +527,10 @@ function _listenForIncomingTradeRequests() {
   _tradeRequestListenerUid = uid;
 
   const listenStartMs = Date.now();
+  // Only MY pending requests — this used to listen to the whole trades collection,
+  // so every player downloaded every trade ever made (reads + privacy + slowness).
   _tradeRequestListenerUnsub = onSnapshot(
-    collection(db, 'trades'),
+    query(collection(db, 'trades'), where('targetId', '==', uid), where('status', '==', 'pending')),
     (snap) => {
       snap.docChanges().forEach(ch => {
         if (ch.type !== 'added') return;
@@ -759,7 +553,7 @@ function _listenForNpcTrades() {
   if (_npcTradeListenerUnsub) { _npcTradeListenerUnsub(); _npcTradeListenerUnsub = null; }
   const listenStartMs = Date.now();
   _npcTradeListenerUnsub = onSnapshot(
-    collection(db, 'trades'),
+    query(collection(db, 'trades'), where('targetIsNpc', '==', true), where('status', '==', 'pending')),
     (snap) => {
       snap.docChanges().forEach(ch => {
         if (ch.type !== 'added') return;
@@ -825,11 +619,7 @@ export async function acceptNpcTrade(tradeId, npcUid) {
   const npcLocId = npcData?.locationId || _npcLocId(trade.chatTab, trade.chatLocationId || _chatLocationId || '');
 
   // Stamp the NPC's identity onto the trade doc and mark active so both sides can add items
-  await updateDoc(tradeRef, {
-    status:        'active',
-    targetNpcId:   resolvedNpcId,
-    targetNpcLoc:  npcLocId,
-  });
+  await _tradeCall('accept', { tradeId, npcId: resolvedNpcId, npcLoc: npcLocId });
 
   // Remove the toast
   document.getElementById(`trade-npc-toast-${tradeId}`)?.remove();
@@ -1011,13 +801,13 @@ function _renderTradeModal(trade, tradeId) {
   if (labelMine) {
     labelMine.textContent = isSpectator
       ? trade.initiatorName
-      : (myConfirmed ? '✅ Your Offer (Confirmed)' : 'Your Offer');
+      : (myConfirmed ? '🔒 Your Offer (Confirmed — items locked)' : 'Your Offer');
   }
   const labelTheirs = document.getElementById('trade-label-theirs');
   if (labelTheirs) {
     labelTheirs.textContent = isSpectator
       ? trade.targetName
-      : (theirConf ? `✅ ${theirName}'s Offer (Confirmed)` : `${theirName}'s Offer`);
+      : (theirConf ? `🔒 ${theirName}'s Offer (Confirmed)` : `${theirName}'s Offer`);
   }
 
   // Confirm / unconfirm buttons
@@ -1064,18 +854,10 @@ function _renderTradeModal(trade, tradeId) {
   const spectNote = document.getElementById('trade-spectator-note');
   if (spectNote) spectNote.style.display = isSpectator ? '' : 'none';
 
-  // When trade completes, apply this client's inventory update from the resolved data
-  // stored in the trade doc. Each client writes only their own character — permitted.
-  if (trade.status === 'complete' && trade.resolvedInitiatorInv) {
-    const uid = _getUid();
-    if (uid === trade.initiatorId || uid === trade.targetId) {
-      _applyTradeResolution(
-        trade, uid,
-        trade.resolvedInitiatorInv,  trade.resolvedInitiatorGold,
-        trade.resolvedTargetInv,     trade.resolvedTargetGold
-      );
-    }
-  }
+  // Complete or cancelled: claim / get back my escrowed goods. Idempotent — it only
+  // acts while this client still has unsettled goods on the trade doc. (This used to
+  // overwrite the character's inventory and gold with a stale snapshot on EVERY render.)
+  _maybeSettle(trade, tradeId);
 
   // Auto-close modal after complete/cancel with a short delay
   if (trade.status === 'complete' || trade.status === 'cancelled') {
@@ -1284,21 +1066,14 @@ window.mountTradeCard = (tradeId, el, snapshot) => {
     const trade = snap.data();
     renderTradeCard(trade, tradeId, el);
     if (trade.status === 'complete') {
-      // Apply this client's inventory from the resolved data in the trade doc.
-      // Safe even if already applied — updateDoc is idempotent here.
-      if (trade.resolvedInitiatorInv) {
-        const uid = _getUid();
-        if (uid === trade.initiatorId || uid === trade.targetId) {
-          _applyTradeResolution(
-            trade, uid,
-            trade.resolvedInitiatorInv,  trade.resolvedInitiatorGold,
-            trade.resolvedTargetInv,     trade.resolvedTargetGold
-          );
-        }
-      }
+      // Settle only if this client still has unclaimed goods. Completed cards from old
+      // chat history mount constantly; the old code re-applied each trade's stored
+      // inventory snapshot to the player's character every time one mounted.
+      _maybeSettle(trade, tradeId);
       unsub();
       _tradeCardUnsubs.delete(tradeId);
     } else if (trade.status === 'cancelled') {
+      _maybeSettle(trade, tradeId);
       unsub();
       _tradeCardUnsubs.delete(tradeId);
     }
