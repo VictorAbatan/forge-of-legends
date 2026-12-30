@@ -22,6 +22,7 @@
 "use strict";
 
 const { createDhHandlers } = require("./devilsHand");
+const { createDailyQuestProgress } = require("./dailyQuestProgress");
 
 const FEES = { soloRaid: 20000, flee: 10 };      // flee is clamped at 0, soloRaid must be affordable
 const PARTY_FEE = 5000;
@@ -91,6 +92,7 @@ function pickIndex(weights, rng) {
 }
 
 function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Math.random, now = () => Date.now() }) {
+  const bumpDailyProgress = createDailyQuestProgress({ db });
   const charRef = (uid) => db.collection("characters").doc(uid);
   const fail = (code, msg) => new HttpsError(code, msg);
   const gold = (c) => Math.max(0, Math.floor(Number(c?.gold) || 0));
@@ -197,7 +199,7 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
 
   // ── travelArrive: land + (30%) roll an exploring event, all on the server ─────
   async function travelArrive(uid) {
-    return withChar(uid, (tx, c, ref) => {
+    return withChar(uid, async (tx, c, ref) => {
       const tu = c.travelingUntil?.toDate?.();
       if (!tu || !c.travelDest) throw fail("failed-precondition", "You are not traveling.");
       if (tu.getTime() > now() + 3000) throw fail("failed-precondition", "You have not arrived yet.");
@@ -231,6 +233,7 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
         }
         if (event && event.gold) upd.gold = g;
       }
+      await bumpDailyProgress(tx, uid, { explorer: c.travelDest }, now());
       tx.update(ref, upd);
       return { location: c.travelDest, continent: upd.continent, gold: g, inventory, event };
     });

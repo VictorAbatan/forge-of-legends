@@ -1,0 +1,8 @@
+{
+  "name": "fol-local-browser-tests",
+  "private": true,
+  "dependencies": {
+    "firebase": "10.12.2",
+    "esbuild": "0.28.2"
+  }
+}

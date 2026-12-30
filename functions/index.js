@@ -9,6 +9,7 @@ const { onSchedule }                = require("firebase-functions/v2/scheduler")
 const { onDocumentUpdated }         = require("firebase-functions/v2/firestore");
 const { getFirestore, FieldValue }  = require("firebase-admin/firestore");
 const { initializeApp }             = require("firebase-admin/app");
+const crypto                         = require("node:crypto");
 
 initializeApp();
 const db = getFirestore();
@@ -19,10 +20,16 @@ const { createTradeHandlers } = require("./trades");
 // Server-side gold / death / travel / party / PvP-wager actions (./gameActions.js)
 const { createGameHandlers } = require("./gameActions");
 const { createItemHandlers } = require("./itemActions");
+const { levelBonuses, RANK_ORDER: progressionRanks } = require("./progression");
+const { createDailyQuestProgress, dailyDateKey } = require("./dailyQuestProgress");
+const bumpDailyProgress = createDailyQuestProgress({ db });
 
 // Server-side kill reward rules (generated from the game's own tables) used by claimKill
 const { computeKillReward, VALID_GRADES, VALID_ZONES, ZONE_LEVEL_SLACK, zoneMinLevel,
-        getItemType: rewardItemType, processExp: rewardProcessExp, randInt: rewardRandInt } = require("./rewardTables");
+        getItemType: rewardItemType, processExp: rewardProcessExp, randInt: rewardRandInt,
+        LEVEL_BAND_STATS, ZONE_LEVEL_BAND, ZONE_MONSTER_POOLS, ZONE_GRADE } = require("./rewardTables");
+const { resolveTurn: resolveServerBattleTurn, createMonster: createServerMonster } = require("./battleEngine");
+const { effectiveMaxHp, effectiveMaxMana } = require("./combatStats");
 
 // ═══════════════════════════════════════════════════════════════
 //  STATIC DATA (mirrors docs)
@@ -532,16 +539,185 @@ exports.cleanupOldActivityEvents = onSchedule({
 //  COMBAT FUNCTIONS
 // ═══════════════════════════════════════════════════════════════
 
-exports.startBattle = onCall(CALL_OPTS, async () => {
-  // RETIRED: this legacy function paid rewards using old formulas and trusted the browser
-  // for the monster grade. All kill rewards now go through claimKill.
-  throw new HttpsError("unimplemented", "This function was retired. Kills are paid through claimKill.");
+exports.startBattle = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  const { grade, zoneName = null, mode = "manual" } = request.data || {};
+  if (!VALID_GRADES.includes(grade)) throw new HttpsError("invalid-argument", "Invalid monster grade.");
+  if (!['manual','auto'].includes(mode)) throw new HttpsError("invalid-argument", "Invalid battle mode.");
+  if (typeof zoneName !== "string" || !VALID_ZONES.has(zoneName)) throw new HttpsError("invalid-argument", "Choose a valid battle zone.");
+  if (ZONE_GRADE[zoneName] !== grade) throw new HttpsError("invalid-argument", "That monster grade is not available in this zone.");
+
+  const charRef = db.collection("characters").doc(uid);
+  const battleRef = db.collection("battles").doc(uid);
+  const now = Date.now();
+  const band = zoneName ? ZONE_LEVEL_BAND[zoneName] : null;
+  const monster = createServerMonster({
+    grade, zoneName, levelBand: band, stats: band ? LEVEL_BAND_STATS[band] : null,
+    names: zoneName ? (ZONE_MONSTER_POOLS[zoneName] || []) : [],
+  });
+  return db.runTransaction(async (tx) => {
+    const [cSnap, bSnap] = await Promise.all([tx.get(charRef), tx.get(battleRef)]);
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const char = cSnap.data();
+    if (char.isDead) throw new HttpsError("failed-precondition", "You are dead and cannot battle.");
+    if (Number.isFinite(Number(char.hp)) && Number(char.hp) <= 0) {
+      throw new HttpsError("failed-precondition", "Your HP is depleted. You cannot start another battle.");
+    }
+    if (zoneName && zoneMinLevel(zoneName) > (Number(char.level) || 1) + ZONE_LEVEL_SLACK) {
+      throw new HttpsError("permission-denied", "You are far too low level for that zone.");
+    }
+    if (zoneName) {
+      const key = zonePoolKey(zoneName);
+      const saved = (char.zoneKills && char.zoneKills[key]) || {};
+      const resetAt = Number(saved.resetAt) || 0;
+      if (resetAt > now) {
+        const mins = Math.max(1, Math.ceil((resetAt - now) / 60000));
+        throw new HttpsError("resource-exhausted", `The monsters in this zone are all slain. They respawn in ${mins} min.`);
+      }
+    }
+    if (bSnap.exists && bSnap.data().serverOwned && bSnap.data().status === "active") {
+      const active = bSnap.data();
+      return { grade:active.grade, zoneName:active.zoneName || null, monster:active.monster,
+        playerHp:active.playerHp, playerMana:active.playerMana, turn:active.turn || 1, status:active.status,
+        log:active.log || [], resumed:true };
+    }
+    const hpMax = effectiveMaxHp(char), manaMax = effectiveMaxMana(char);
+    const hp = Math.min(hpMax, Math.max(1, Number(char.hp) || hpMax));
+    const mana = Math.min(manaMax, Math.max(0, Number(char.mana) || 0));
+    const battle = {
+      serverOwned:true, uid, grade, zoneName, mode, monster, playerHp:hp, playerMana:mana,
+      turn:1, status:"active", log:[`⚔️ You encountered a ${monster.name}! ${band ? `(Lv.${band})` : `(Grade ${grade})`}`],
+      startedAt:now, lastActionAt:now,
+    };
+    tx.set(battleRef, battle);
+    return { grade, zoneName, monster, playerHp:hp, playerMana:mana, turn:1, status:"active", log:battle.log };
+  });
 });
 
-exports.battleTurn = onCall(CALL_OPTS, async () => {
-  // RETIRED: this legacy function paid rewards using old formulas and trusted the browser
-  // for the monster grade. All kill rewards now go through claimKill.
-  throw new HttpsError("unimplemented", "This function was retired. Kills are paid through claimKill.");
+exports.battleTurn = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  const { action, skillName = null, stanceIndex = null } = request.data || {};
+  if (!['melee','skill','flee'].includes(action)) throw new HttpsError("invalid-argument", "Invalid battle action.");
+  const charRef = db.collection("characters").doc(uid);
+  const battleRef = db.collection("battles").doc(uid);
+  const limitRef = db.collection("killClaims").doc(uid);
+  const now = Date.now();
+  const result = await db.runTransaction(async (tx) => {
+    const [cSnap, bSnap, limitSnap] = await Promise.all([tx.get(charRef), tx.get(battleRef), tx.get(limitRef)]);
+    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    if (!bSnap.exists || !bSnap.data().serverOwned || bSnap.data().status !== "active") {
+      throw new HttpsError("failed-precondition", "No active server battle.");
+    }
+    const char = cSnap.data(), battle = bSnap.data();
+    if (char.isDead) throw new HttpsError("failed-precondition", "You are dead and cannot battle.");
+    let resolved;
+    try { resolved = resolveServerBattleTurn({ char, battle, action, skillName, stanceIndex }); }
+    catch (err) { throw new HttpsError("failed-precondition", err.message || "Invalid battle action."); }
+
+    const savedBattle = { ...resolved.battle, lastActionAt:now, log:resolved.log };
+    if (resolved.status === "victory") {
+      const limit = limitSnap.exists ? limitSnap.data() : {};
+      if (limit.lastAt && now - Number(limit.lastAt) < KILL_MIN_GAP_MS) {
+        throw new HttpsError("resource-exhausted", "Too fast: that kill came in quicker than a fight can last.");
+      }
+      let windowStart = Number(limit.windowStart) || 0;
+      let count = Number(limit.count) || 0;
+      if (!windowStart || now - windowStart >= KILL_WINDOW_MS) { windowStart = now; count = 0; }
+      if (count >= KILL_HOURLY_CAP) throw new HttpsError("resource-exhausted", "Hourly kill limit reached. Try again later.");
+      const reward = computeKillReward(char, { grade:battle.grade, zoneName:battle.zoneName || null, source:battle.mode || "manual" });
+      const payout = applyPayout(char, { gold:reward.drops.gold, px:reward.px, items:reward.drops.items });
+      const update = { ...payout.upd, hp:resolved.hp, mana:resolved.mana, lastActive:now };
+      if (reward.companion) {
+        update.companionLevel = reward.companion.level;
+        update.companionExp = reward.companion.exp;
+      }
+      if (battle.zoneName) {
+        const key = zonePoolKey(battle.zoneName);
+        const poolSize = ZONE_POOL_SIZE_BY_NAME[battle.zoneName] || ZONE_POOL_SIZE[battle.grade] || 40;
+        const saved = (char.zoneKills && char.zoneKills[key]) || {};
+        let count = Number(saved.count) || 0, resetAt = Number(saved.resetAt) || 0;
+        if (resetAt && now >= resetAt) { count = 0; resetAt = 0; }
+        if (resetAt && now < resetAt) throw new HttpsError("resource-exhausted", "This zone's monsters have not respawned yet.");
+        if (count >= poolSize) count = 0;
+        count++;
+        if (count >= poolSize) resetAt = now + ZONE_RESPAWN_MS;
+        update.zoneKills = { ...(char.zoneKills || {}), [key]:{ count, resetAt } };
+        savedBattle.zone = { zone:battle.zoneName, count, resetAt, poolSize };
+      }
+      await bumpDailyProgress(tx, uid, { hunter:1, slayer:1 }, now);
+      tx.update(charRef, update);
+      tx.set(limitRef, { lastAt:now, windowStart, count:count + 1 });
+      const { inventory:_inventory, ...localUpdate } = update;
+      savedBattle.rewards = { drops:{ gold:reward.drops.gold, items:payout.given }, expGain:reward.expGain, px:reward.px, local:localUpdate, companion:reward.companion };
+      tx.set(battleRef, savedBattle);
+      return { ...resolved, battle:savedBattle, rewards:{ ...savedBattle.rewards, local:{ ...localUpdate, inventory:update.inventory } } };
+    }
+    tx.update(charRef, { hp:resolved.hp, mana:resolved.mana, lastActive:now });
+    tx.set(battleRef, savedBattle);
+    return { ...resolved, battle:savedBattle };
+  });
+
+  if (action === "flee") {
+    const fee = await gameHandlers.handle(uid, { action:"fee", kind:"flee" });
+    result.gold = fee.gold;
+  }
+  if (result.status === "defeat") {
+    const death = await gameHandlers.handle(uid, { action:"die" });
+    result.resurrectAt = death.resurrectAt;
+    result.inventory = death.inventory;
+  }
+  return result;
+});
+
+exports.useBattlePotion = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  const name = String(request.data?.name || "").trim();
+  const isHp = name.includes("HP Potion") || name.includes("Health Potion");
+  const isMana = name.includes("Mana Potion");
+  if (!name || (!isHp && !isMana)) throw new HttpsError("invalid-argument", "That item is not a battle potion.");
+  const charRef = db.collection("characters").doc(uid);
+  const battleRef = db.collection("battles").doc(uid);
+  return db.runTransaction(async (tx) => {
+    const [cSnap, bSnap] = await Promise.all([tx.get(charRef), tx.get(battleRef)]);
+    if (!cSnap.exists || !bSnap.exists) throw new HttpsError("not-found", "Battle not found.");
+    const battle = bSnap.data();
+    if (!battle.serverOwned || battle.status !== "active") throw new HttpsError("failed-precondition", "No active server battle.");
+    const char = cSnap.data();
+    const inventory = (char.inventory || []).map((item) => ({ ...item }));
+    const index = inventory.findIndex((item) => item.name === name && !item.iid);
+    if (index < 0) throw new HttpsError("failed-precondition", `You don't have any ${name}.`);
+    if ((Number(inventory[index].qty) || 1) > 1) inventory[index].qty = (Number(inventory[index].qty) || 1) - 1;
+    else inventory.splice(index, 1);
+    const playerHpMax = effectiveMaxHp(char), playerManaMax = effectiveMaxMana(char);
+    let playerHp = Math.min(playerHpMax, Number(battle.playerHp) || 0);
+    let playerMana = Math.min(playerManaMax, Number(battle.playerMana) || 0);
+    const pct = name.includes("Minor") ? 0.20 : name.includes("Greater") ? 0.70 : 0.40;
+    const restore = isHp ? Math.round(playerHpMax * pct * require("./combatStats").healingReceivedMult(char)) : Math.round(playerManaMax * pct);
+    const applied = isHp ? Math.min(restore, playerHpMax - playerHp) : Math.min(restore, playerManaMax - playerMana);
+    if (isHp) playerHp += applied; else playerMana += applied;
+    await bumpDailyProgress(tx, uid, { potions:1 }, Date.now());
+    tx.update(charRef, { inventory, hp:playerHp, mana:playerMana, lastActive:Date.now() });
+    tx.update(battleRef, { playerHp, playerMana, lastActionAt:Date.now() });
+    return { success:true, name, effect:isHp ? "hp" : "mana", applied, playerHp, playerMana, inventory };
+  });
+});
+
+exports.stopBattle = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  const battleRef = db.collection("battles").doc(uid);
+  const charRef = db.collection("characters").doc(uid);
+  return db.runTransaction(async (tx) => {
+    const [bSnap, cSnap] = await Promise.all([tx.get(battleRef), tx.get(charRef)]);
+    if (!bSnap.exists || !bSnap.data().serverOwned || bSnap.data().status !== "active") return { stopped:false };
+    const battle = bSnap.data(), now = Date.now();
+    tx.update(battleRef, { status:"stopped", lastActionAt:now });
+    if (cSnap.exists) tx.update(charRef, { hp:battle.playerHp, mana:battle.playerMana, lastActive:now });
+    return { stopped:true, playerHp:battle.playerHp, playerMana:battle.playerMana };
+  });
 });
 
 exports.autoBattle = onCall(CALL_OPTS, async () => {
@@ -566,6 +742,7 @@ exports.resurrect = onCall(CALL_OPTS, async (request) => {
   await db.collection("characters").doc(uid).update({
     isDead:      false,
     resurrectAt: null,
+    lastActive: Date.now(),
     hp:          Math.floor((char.hpMax||100) * 0.5),
     mana:        Math.floor((char.manaMax||50) * 0.5),
   });
@@ -704,32 +881,41 @@ exports.createGuild = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { name, description, avatarUrl } = request.data;
-  if (!name || name.length < 3 || name.length > 30)
+  const { name: rawName, description, avatarUrl } = request.data || {};
+  const name = typeof rawName === "string" ? rawName.trim() : "";
+  if (name.length < 3 || name.length > 30)
     throw new HttpsError("invalid-argument", "Guild name must be 3-30 characters.");
 
   const GUILD_COST = 500;
-  const char = await getCharacter(uid);
-
-  if ((char.gold||0) < GUILD_COST) throw new HttpsError("failed-precondition", `Creating a guild costs ${GUILD_COST} gold. You have ${char.gold||0}.`);
-  if (char.guildId) throw new HttpsError("failed-precondition", "You are already in a guild.");
-
-  const existing = await db.collection("guilds").where("name","==",name).get();
-  if (!existing.empty) throw new HttpsError("already-exists", "Guild name already taken.");
-
-  const guildRef = db.collection("guilds").doc();
-
-  await Promise.all([
-    guildRef.set({
+  const charRef = db.collection("characters").doc(uid);
+  const guilds = db.collection("guilds");
+  const guildRef = guilds.doc();
+  const nameKey = crypto.createHash("sha256").update(name.toLocaleLowerCase("en-US")).digest("hex");
+  const reservationRef = db.collection("guildNameReservations").doc(nameKey);
+  await db.runTransaction(async tx => {
+    const [charSnap, reservationSnap, existingSnap] = await Promise.all([
+      tx.get(charRef), tx.get(reservationRef),
+      tx.get(guilds.where("name", "==", name).limit(1)),
+    ]);
+    if (!charSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const char = charSnap.data();
+    if (char.guildId) throw new HttpsError("failed-precondition", "You are already in a guild.");
+    const balance = Number(char.gold) || 0;
+    if (balance < GUILD_COST) {
+      throw new HttpsError("failed-precondition", `Creating a guild costs ${GUILD_COST} gold. You have ${balance}.`);
+    }
+    if (reservationSnap.exists || !existingSnap.empty) {
+      throw new HttpsError("already-exists", "Guild name already taken.");
+    }
+    const member = { uid, name: char.name || "Player", rank: "Leader", joinedAt: new Date() };
+    tx.create(guildRef, {
       name, description:description||"", avatarUrl:avatarUrl||"",
-      leaderId:uid, members:[{uid, name:char.name, rank:"Leader", joinedAt:new Date()}],
+      leaderId:uid, members:[member],
       memberCount:1, createdAt:FieldValue.serverTimestamp(), missions:[], gold:0,
-    }),
-    db.collection("characters").doc(uid).update({
-      guildId:guildRef.id, guildName:name, guildRank:"Leader",
-      gold:(char.gold||0)-GUILD_COST,
-    }),
-  ]);
+    });
+    tx.create(reservationRef, { guildId: guildRef.id, name, createdAt: FieldValue.serverTimestamp() });
+    tx.update(charRef, { guildId: guildRef.id, guildName: name, guildRank: "Leader", gold: balance - GUILD_COST });
+  });
 
   return { success:true, guildId:guildRef.id, name, message:`Guild "${name}" created!` };
 });
@@ -738,51 +924,59 @@ exports.joinGuild = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { guildId } = request.data;
-  const char = await getCharacter(uid);
-  if (char.guildId) throw new HttpsError("failed-precondition", "Already in a guild. Leave first.");
+  const { guildId } = request.data || {};
+  if (typeof guildId !== "string" || !guildId || guildId.includes("/"))
+    throw new HttpsError("invalid-argument", "Invalid guild.");
+  const charRef = db.collection("characters").doc(uid);
+  const guildRef = db.collection("guilds").doc(guildId);
+  let guildName = "";
+  await db.runTransaction(async tx => {
+    const [charSnap, guildSnap] = await Promise.all([tx.get(charRef), tx.get(guildRef)]);
+    if (!charSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    if (!guildSnap.exists) throw new HttpsError("not-found", "Guild not found.");
+    const char = charSnap.data();
+    const guild = guildSnap.data();
+    if (char.guildId) throw new HttpsError("failed-precondition", "Already in a guild. Leave first.");
+    const members = Array.isArray(guild.members) ? guild.members : [];
+    if (members.some(member => member.uid === uid)) {
+      throw new HttpsError("failed-precondition", "Your character is already listed in this guild.");
+    }
+    guildName = guild.name || "Guild";
+    const nextMembers = [...members, { uid, name: char.name || "Player", rank: "Member", joinedAt: new Date() }];
+    tx.update(guildRef, { members: nextMembers, memberCount: nextMembers.length });
+    tx.update(charRef, { guildId, guildName, guildRank: "Member" });
+  });
 
-  const guildSnap = await db.collection("guilds").doc(guildId).get();
-  if (!guildSnap.exists) throw new HttpsError("not-found", "Guild not found.");
-  const guild = guildSnap.data();
-
-  await Promise.all([
-    db.collection("guilds").doc(guildId).update({
-      members:     FieldValue.arrayUnion({ uid, name:char.name, rank:"Member", joinedAt:new Date() }),
-      memberCount: FieldValue.increment(1),
-    }),
-    db.collection("characters").doc(uid).update({ guildId, guildName:guild.name, guildRank:"Member" }),
-  ]);
-
-  return { success:true, guildName:guild.name, message:`Joined "${guild.name}"!` };
+  return { success:true, guildName, message:`Joined "${guildName}"!` };
 });
 
 exports.leaveGuild = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const char = await getCharacter(uid);
-  if (!char.guildId) throw new HttpsError("failed-precondition", "Not in a guild.");
-
-  const guildSnap = await db.collection("guilds").doc(char.guildId).get();
-  if (!guildSnap.exists) throw new HttpsError("not-found", "Guild not found.");
-
-  const guild   = guildSnap.data();
-  const members = (guild.members||[]).filter(m => m.uid !== uid);
-
-  if (guild.leaderId === uid && members.length > 0)
-    throw new HttpsError("failed-precondition", "Transfer leadership before leaving.");
-
-  const ops = [
-    db.collection("characters").doc(uid).update({ guildId:null, guildName:null, guildRank:null }),
-  ];
-  if (members.length === 0) {
-    ops.push(db.collection("guilds").doc(char.guildId).delete());
-  } else {
-    ops.push(db.collection("guilds").doc(char.guildId).update({ members, memberCount:members.length }));
-  }
-
-  await Promise.all(ops);
+  const charRef = db.collection("characters").doc(uid);
+  await db.runTransaction(async tx => {
+    const charSnap = await tx.get(charRef);
+    if (!charSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const char = charSnap.data();
+    if (!char.guildId) throw new HttpsError("failed-precondition", "Not in a guild.");
+    const guildRef = db.collection("guilds").doc(char.guildId);
+    const guildSnap = await tx.get(guildRef);
+    if (!guildSnap.exists) throw new HttpsError("not-found", "Guild not found.");
+    const guild = guildSnap.data();
+    const members = (Array.isArray(guild.members) ? guild.members : []).filter(m => m.uid !== uid);
+    if (guild.leaderId === uid && members.length > 0) {
+      throw new HttpsError("failed-precondition", "Transfer leadership before leaving.");
+    }
+    tx.update(charRef, { guildId: null, guildName: null, guildRank: null });
+    if (members.length === 0) {
+      const nameKey = crypto.createHash("sha256").update(String(guild.name || "").trim().toLocaleLowerCase("en-US")).digest("hex");
+      tx.delete(guildRef);
+      tx.delete(db.collection("guildNameReservations").doc(nameKey));
+    } else {
+      tx.update(guildRef, { members, memberCount: members.length });
+    }
+  });
   return { success:true, message:"You left the guild." };
 });
 
@@ -790,22 +984,32 @@ exports.promoteGuildMember = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { targetUid, newRank } = request.data;
+  const { targetUid, newRank } = request.data || {};
+  if (typeof targetUid !== "string" || !targetUid || targetUid.includes("/"))
+    throw new HttpsError("invalid-argument", "Invalid guild member.");
   if (!GUILD_RANKS.includes(newRank)) throw new HttpsError("invalid-argument", "Invalid rank.");
-
-  const char = await getCharacter(uid);
-  if (!char.guildId) throw new HttpsError("failed-precondition", "Not in a guild.");
-  if (char.guildRank !== "Leader" && char.guildRank !== "Officer")
-    throw new HttpsError("permission-denied", "Only Leaders and Officers can promote members.");
-
-  const guildSnap = await db.collection("guilds").doc(char.guildId).get();
-  const guild     = guildSnap.data();
-  const members   = (guild.members||[]).map(m => m.uid === targetUid ? { ...m, rank:newRank } : m);
-
-  await Promise.all([
-    db.collection("guilds").doc(char.guildId).update({ members }),
-    db.collection("characters").doc(targetUid).update({ guildRank:newRank }),
-  ]);
+  const charRef = db.collection("characters").doc(uid);
+  const targetRef = db.collection("characters").doc(targetUid);
+  await db.runTransaction(async tx => {
+    const actorSnap = await tx.get(charRef);
+    if (!actorSnap.exists) throw new HttpsError("not-found", "Character not found.");
+    const actor = actorSnap.data();
+    if (!actor.guildId) throw new HttpsError("failed-precondition", "Not in a guild.");
+    if (actor.guildRank !== "Leader" && actor.guildRank !== "Officer") {
+      throw new HttpsError("permission-denied", "Only Leaders and Officers can promote members.");
+    }
+    const guildRef = db.collection("guilds").doc(actor.guildId);
+    const [guildSnap, targetSnap] = await Promise.all([tx.get(guildRef), tx.get(targetRef)]);
+    if (!guildSnap.exists) throw new HttpsError("not-found", "Guild not found.");
+    if (!targetSnap.exists) throw new HttpsError("not-found", "Guild member not found.");
+    const guild = guildSnap.data();
+    const members = Array.isArray(guild.members) ? guild.members : [];
+    if (!members.some(member => member.uid === targetUid)) {
+      throw new HttpsError("failed-precondition", "That player is not a member of your guild.");
+    }
+    tx.update(guildRef, { members: members.map(member => member.uid === targetUid ? { ...member, rank: newRank } : member) });
+    tx.update(targetRef, { guildRank: newRank });
+  });
 
   return { success:true, message:`Member promoted to ${newRank}.` };
 });
@@ -1149,6 +1353,7 @@ exports.createListing = onCall(CALL_OPTS, async (request) => {
       docs.push({ ref: listingRefs[n], data: listing });
     });
 
+    await bumpDailyProgress(tx, uid, { market: 1 });
     tx.update(charRef, { inventory: inv, ...unequip });
     docs.forEach(d => tx.set(d.ref, d.data));
     return { success: true, listingIds: listingRefs.map(r => r.id) };
@@ -1377,10 +1582,12 @@ function applyPayout(char, { gold, px, items }) {
   };
   let hpMax   = Number(char.hpMax)   || 100;
   let manaMax = Number(char.manaMax) || 50;
-  if (px.leveledUp) {
-    hpMax += 10; manaMax += 5;
-    upd.hpMax = hpMax; upd.manaMax = manaMax;
-    upd.statPoints = (Number(char.statPoints) || 0) + 3;
+  const bonuses = levelBonuses(char, px.newLevel);
+  Object.assign(upd, bonuses);
+  hpMax = bonuses.hpMax || hpMax;
+  manaMax = bonuses.manaMax || manaMax;
+  if (char.rank !== progressionRanks[progressionRanks.length - 1] && px.xpOverflow > 0) {
+    upd.pendingRankXp = Math.max(0, Number(char.pendingRankXp) || 0) + px.xpOverflow;
   }
   return { upd, given, hpMax, manaMax };
 }
@@ -1397,100 +1604,10 @@ const ZONE_RESPAWN_MS = 10 * 60 * 1000;
 const zonePoolKey = (zone) => String(zone).replace(/\s+/g, "_");
 
 exports.claimKill = onCall(CALL_OPTS, async (request) => {
-  const uid = request.auth?.uid;
-  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const { grade, zoneName, source, hp, mana } = request.data || {};
-  if (typeof grade !== "string" || !VALID_GRADES.includes(grade)) {
-    throw new HttpsError("invalid-argument", "Invalid monster grade.");
-  }
-  let zone = null;
-  if (zoneName !== undefined && zoneName !== null && zoneName !== "") {
-    if (typeof zoneName !== "string" || !VALID_ZONES.has(zoneName)) {
-      throw new HttpsError("invalid-argument", "Unknown zone.");
-    }
-    zone = zoneName;
-  }
-  if (!["manual", "auto", "dot"].includes(source)) {
-    throw new HttpsError("invalid-argument", "Invalid kill source.");
-  }
-
-  const charRef  = db.collection("characters").doc(uid);
-  const limitRef = db.collection("killClaims").doc(uid);
-
-  return await db.runTransaction(async (tx) => {
-    const [cSnap, lSnap] = await tx.getAll(charRef, limitRef);
-    if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
-    const char = cSnap.data();
-
-    if (char.isDead) throw new HttpsError("failed-precondition", "You are dead and cannot claim kills.");
-    if (zone && zoneMinLevel(zone) > (Number(char.level) || 1) + ZONE_LEVEL_SLACK) {
-      throw new HttpsError("permission-denied", "You are far too low level for that zone.");
-    }
-
-    // ── rate limits ──
-    const now = Date.now();
-    const lim = lSnap.exists ? lSnap.data() : {};
-    if (lim.lastAt && now - lim.lastAt < KILL_MIN_GAP_MS) {
-      throw new HttpsError("resource-exhausted", "Too fast: that kill came in quicker than a fight can last.");
-    }
-    let windowStart = lim.windowStart || 0;
-    let count = lim.count || 0;
-    if (!windowStart || now - windowStart >= KILL_WINDOW_MS) { windowStart = now; count = 0; }
-    if (count >= KILL_HOURLY_CAP) {
-      throw new HttpsError("resource-exhausted", "Hourly kill limit reached. Take a break and try again later.");
-    }
-
-    // ── zone pool: refuse when the zone is empty, otherwise count this kill ──
-    let zoneState = null, zoneKillsNext = null;
-    if (zone) {
-      const key = zonePoolKey(zone);
-      const poolSize = ZONE_POOL_SIZE_BY_NAME[zone] || ZONE_POOL_SIZE[grade] || 40;
-      const zk = (char.zoneKills && char.zoneKills[key]) || {};
-      let zCount = Number(zk.count) || 0, zReset = Number(zk.resetAt) || 0;
-      if (zReset > 0 && now >= zReset) { zCount = 0; zReset = 0; }      // the pool has respawned
-      if (zReset > 0 && now < zReset) {
-        const mins = Math.max(1, Math.ceil((zReset - now) / 60000));
-        throw new HttpsError("resource-exhausted",
-          `The monsters in this zone are all slain. They respawn in ${mins} min.`,
-          { zone, count: poolSize, resetAt: zReset, poolSize });
-      }
-      if (zCount >= poolSize) zCount = 0;                                // old data: full pool but no timer
-      zCount += 1;
-      if (zCount >= poolSize) zReset = now + ZONE_RESPAWN_MS;            // this kill empties the zone
-      zoneState = { zone, count: zCount, resetAt: zReset, poolSize };
-      zoneKillsNext = { ...(char.zoneKills || {}), [key]: { count: zCount, resetAt: zReset } };
-    }
-
-    // ── the payout, from the server's own tables ──
-    const r  = computeKillReward(char, { grade, zoneName: zone, source });
-    const px = r.px;
-    const { upd, given, hpMax, manaMax } = applyPayout(char, { gold: r.drops.gold, px, items: r.drops.items });
-    // hp/mana are not rewards; accept the client's value but never above a generous ceiling
-    // (max HP + armor HP, mana pool + Bubbloon).
-    const hpOk   = clampVital(hp,   hpMax + 500);
-    const manaOk = clampVital(mana, Math.ceil(manaMax * 1.5));
-    if (hpOk   !== undefined) upd.hp   = hpOk;
-    if (manaOk !== undefined) upd.mana = manaOk;
-    // Companions gain EXP from gathering only (design doc), so nothing is saved for kills.
-    if (zoneKillsNext) upd.zoneKills = zoneKillsNext;
-
-    tx.update(charRef, upd);
-    tx.set(limitRef, { lastAt: now, windowStart, count: count + 1 });
-
-    const { inventory, zoneKills: _zk, ...local } = upd;
-    return {
-      success: true,
-      drops: { gold: r.drops.gold, items: given },
-      expGain: r.expGain,
-      px,
-      companion: null,
-      zone: zoneState,
-      local,
-    };
-  });
+  if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Must be logged in.');
+  throw new HttpsError('failed-precondition', 'Direct kill claims are retired. Complete a server-owned battle instead.');
 });
-// KILL-REWARDS-END
+
 
 // ═══════════════════════════════════════════════════════════════
 //  RAID REWARDS — claimRaidReward  (server decides amounts, once per raid, with a cooldown)
@@ -1596,8 +1713,6 @@ const DAILY_QUEST_TABLE = {
 };
 const DAILY_QUEST_KEYS = Object.keys(DAILY_QUEST_TABLE);
 const DAILY_QUEST_BONUS_GOLD = 200;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 function _dailyProgressOf(progress, key) {
   const p = progress ? progress[key] : 0;
   if (key === "explorer") {
@@ -1627,21 +1742,19 @@ exports.claimDailyQuest = onCall(CALL_OPTS, async (request) => {
     const char = cSnap.data();
     const dq   = dSnap.data();
 
-    const dateStr = typeof dq.date === "string" ? dq.date : "";
-    const dateMs  = Date.parse(dateStr);
     const now     = Date.now();
-    if (!Number.isFinite(dateMs) || dateMs < now - 2 * DAY_MS || dateMs > now + DAY_MS) {
-      throw new HttpsError("failed-precondition", "Your quest day is out of sync. Reload the game.");
-    }
+    const dateStr = dailyDateKey(now);
+    if (dq.date !== dateStr) throw new HttpsError("failed-precondition", "Your daily progress is out of date. Reload the game.");
+    const dateMs = Date.parse(dateStr + "T00:00:00.000Z");
 
     const rec = kSnap.exists ? kSnap.data() : {};
     const recMs = Number(rec.dateMs) || 0;
-    if (recMs && dateMs < recMs) {
+    if (recMs > dateMs) {
       throw new HttpsError("failed-precondition", "That quest day has already passed.");
     }
     let claimed = Array.isArray(rec.claimed) ? rec.claimed.filter(k => DAILY_QUEST_KEYS.includes(k)) : [];
     let bonus   = !!rec.bonus;
-    if (!recMs || dateMs > recMs) { claimed = []; bonus = false; }   // a new day
+    if (dateMs > recMs) { claimed = []; bonus = false; }   // a new day
 
     if (claimed.includes(questKey)) throw new HttpsError("already-exists", "Reward already claimed.");
     if (_dailyProgressOf(dq.progress, questKey) < def.target) {

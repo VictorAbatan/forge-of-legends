@@ -1,5 +1,7 @@
 "use strict";
+const { calcXpMax, ascensionProgress } = require("./progression");
 const { effectiveMaxHp, effectiveMaxMana, healingReceivedMult, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS } = require("./combatStats");
+const { createDailyQuestProgress } = require("./dailyQuestProgress");
 // ═══════════════════════════════════════════════════════════════
 //  functions/itemActions.js — server-side inventory writers
 //
@@ -72,11 +74,6 @@ const DEITY_INGREDIENTS = {
   "Arion":     ["Scales of Equilibrium", "Adonai Sword"],
   "Veil":      ["Ink of Time", "Eye of All-knowing"],
 };
-const RANK_BASE_EXP = [100, 150, 225, 340, 500, 750, 1100, 1600, 2300, 3200];   // same as rewardTables.js
-const RANK_EXP_MULT = 1.10;
-const calcXpMax = (rankIdx, level) =>
-  Math.round(RANK_BASE_EXP[Math.min(rankIdx, 9)] * Math.pow(RANK_EXP_MULT, Math.max(0, (((level - 1) % 100) + 1) - 1)));
-
 // ── Gathering tables ─────────────────────────────────────────
 const PROF_RESOURCES = {
   Miner: {
@@ -404,6 +401,7 @@ const ENFORCE_FACTION_COOLDOWN = true;
 const makeIid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
 function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = Math.random, now = () => Date.now() }) {
+  const bumpDailyProgress = createDailyQuestProgress({ db });
   const fail = (code, msg) => { throw new HttpsError(code, msg); };
   const typeOf = (name) => { try { return getItemType ? (getItemType(name) || "material") : "material"; } catch (_) { return "material"; } };
   const pick = (arr) => arr[Math.floor(random() * arr.length)];
@@ -513,6 +511,7 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
         }
       }
 
+      await bumpDailyProgress(tx, uid, { gatherer: count }, t);
       tx.update(ref, upd);
       return {
         success: true, found, rarity, count, bonus,
@@ -651,6 +650,10 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
       const it = inv[idx];
       if ((it.qty || 1) > 1) it.qty = (it.qty || 1) - 1; else inv.splice(idx, 1);
       upd.inventory = inv;
+      if (out.effect === "food") await bumpDailyProgress(tx, uid, { food: 1 }, t);
+      else if (["hp", "mana", "expBuff", "luckBuff"].includes(out.effect)) {
+        await bumpDailyProgress(tx, uid, { potions: 1 }, t);
+      }
       tx.update(ref, upd);
       return out;
     });
@@ -839,15 +842,7 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
       for (const ing of ings) inv.find(i => i.name === ing).qty -= required;
       const invLeft = inv.filter(i => (i.qty ?? 1) > 0);
 
-      const newRank = RANK_ORDER[rankIdx + 1];
-      const newAbsLevel = (rankIdx + 1) * 100 + 1;
-      const newXpMax = calcXpMax(rankIdx + 1, newAbsLevel);
-      const startXp = Math.min(Math.max(0, xp - xpMax + 1), newXpMax - 1);
-      const out = {
-        rank: newRank, level: newAbsLevel, xp: startXp, xpMax: newXpMax,
-        hpMax: (Number(c.hpMax) || 100) + 150, manaMax: (Number(c.manaMax) || 50) + 75,
-        statPoints: (Number(c.statPoints) || 0) + 25,
-      };
+      const out = ascensionProgress(c);
       tx.update(ref, { ...out, inventory: invLeft });
       return { ...out, inventory: invLeft };
     });

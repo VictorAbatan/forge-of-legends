@@ -128,15 +128,7 @@ function _getFaithBlessingPct(charData) {
   return (3 * current.effectiveMult) / 100; // e.g. Devotee C2 = (3×2.2)/100 = 6.6%
 }
 
-const RANK_BASE_EXP = [100, 150, 225, 340, 500, 750, 1100, 1600, 2300, 3200];
-
-const RANK_EXP_MULT = 1.10;
-
-function _calcXpMax(rankIdx, level) {
-  const levelWithinRank = ((level - 1) % 100) + 1;
-  const base = RANK_BASE_EXP[Math.min(rankIdx, 9)];
-  return Math.round(base * Math.pow(RANK_EXP_MULT, Math.max(0, levelWithinRank - 1)));
-}
+const { processExp: _processExp } = require("./progression");
 
 const ITEM_TYPES = {
   consumable: ["Potion","Elixir","Food","Soup","Skewer","Herb Fish","Grilled","Roasted","Fried"],
@@ -474,31 +466,6 @@ function _rollDrops(grade, zoneName, charData) {
   return { gold, items };
 }
 
-function _processExp(xp, xpMax, level, rank, gain, charClass) {
-  const RANK_ORDER_L = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"];
-  const rankIdx = Math.max(0, RANK_ORDER_L.indexOf(rank));
-  let newXp = xp + gain, newLevel = level, newRank = rank, newXpMax = xpMax, leveledUp = false;
-
-  // Each rank spans exactly 100 levels. The level cap for the current rank is rankIdx*100 + 100.
-  // Players must ascend manually (via doRankAscension) — XP gain NEVER auto-promotes rank.
-  const rankLevelCap = (rankIdx + 1) * 100;
-
-  let xpOverflow = 0;
-  while (newXp >= newXpMax) {
-    // Hard stop at the rank's level cap — don't level up past it until the player ascends.
-    // Clamp to xpMax (full bar shown) and store the overflow for after ascension.
-    if (newLevel >= rankLevelCap) {
-      xpOverflow = newXp - newXpMax; // carry remainder; ascension will consume it
-      newXp = newXpMax;              // show bar as full (xp === xpMax = ascension ready)
-      break;
-    }
-    newXp -= newXpMax; newLevel++; leveledUp = true;
-    // Recalculate xpMax for the new level within the same rank (rank never changes here)
-    newXpMax = _calcXpMax(rankIdx, newLevel);
-  }
-  return { newXp, newLevel, newRank, newXpMax, leveledUp, xpOverflow };
-}
-
 const ZONE_MONSTER_POOLS = {
   // ── Vorthak: Glass Hell ──────────────────────────────────────────────
   'Lake of Reflections':  ['Prism Spider','Glass Critter','Glass Centipede'],
@@ -590,6 +557,19 @@ const VALID_GRADES = ["E", "D", "C", "B", "A", "S"];
 const VALID_ZONES = new Set([
   ...Object.keys(ZONE_MONSTER_POOLS), ...Object.keys(ZONE_LEVEL_BAND), ...Object.keys(ZONE_LOOT_TABLES),
 ]);
+// Keep aligned with the grade shown on each .zone-card in html/dashboard.html.
+const ZONE_GRADE = {
+  "Gremlin Hollows":"D", "Serpent Mire":"D", "Burrowdeep Basin":"D", "Root Grove":"E", "Crimson Fang":"E",
+  "Titan Divide":"C", "Veilwater Basin":"C", "Frostfall Expanse":"C", "Ember Horizon":"C", "Tempest Crown":"C",
+  "Lake of Reflections":"E", "Crystal Cave":"D", "Mirror Sky":"D", "Rainbow Valley":"D", "Shimmering Peak":"D",
+  "Gravemarch Fields":"B", "Whispering Necropolis":"B", "Defiled Sanctum":"B", "Dark Cathedral":"B", "Fallen Bastion":"B",
+  "Blighted World":"A", "Leviathan Depths":"A", "Ashwing Aerie":"A", "Sphinx Dominion":"A", "Infernal Reach":"A",
+  "Fractured Firmament":"S", "Maw of Eternity":"S", "Veil of Madness":"S", "The Watching Expanse":"S", "Descent of the Nameless":"S",
+  "Gravefall Descent":"S", "Weeping Caverns":"S", "Kingdom of Chains":"S", "The Hollow Deep":"S", "Throne of the Depths":"S",
+  "Throne of Pride":"S", "Hallow of Greed":"S", "Crimson Feast":"S", "Veil of Desire":"S", "The Forsaken Graves":"S",
+  "Bleeding Constellations":"S", "The Watching Worlds":"S", "Nebula of Whispers":"S", "Eclipse Throne":"S", "The Endless Maw":"S",
+  "Root of Malevolence":"S", "Grove of Horror":"S", "Canopy of Despair":"S", "Crown of Madness":"S", "Heartwood Abyss":"S",
+};
 // A zone's level band must not be absurdly above the player's level (stops "level 1 farming the
 // top zone"). Zones that high are unwinnable for a real player, so the slack never blocks play.
 const ZONE_LEVEL_SLACK = 100;
@@ -626,5 +606,6 @@ function computeKillReward(char, { grade, zoneName, source }) {
 
 module.exports = {
   computeKillReward, VALID_GRADES, VALID_ZONES, ZONE_LEVEL_SLACK, zoneMinLevel, getItemType,
-  processExp: _processExp, randInt: _randInt,
+  processExp: _processExp, randInt: _randInt, ZONE_GRADE,
+  LEVEL_BAND_STATS, ZONE_LEVEL_BAND, ZONE_MONSTER_POOLS,
 };

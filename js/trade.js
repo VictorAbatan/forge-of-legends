@@ -20,6 +20,7 @@
 // ═══════════════════════════════════════════════════
 
 import { db, app } from "../firebase/firebase.js";
+import { chatMessagesPath } from "./chatRoute.js";
 import {
   doc, getDoc, getDocFromServer, addDoc,
   collection, onSnapshot, serverTimestamp,
@@ -40,7 +41,7 @@ let _currentTradeId = null;
 
 // ── Resolvers (mirror duel.js pattern) ────────────
 function _getUid()      { return _uid      || window._uid      || null; }
-function _getCharData() { return _charData || window._charData || null; }
+function _getCharData() { return window._charData || _charData || null; }
 
 // ── NPC context helpers ────────────────────────────
 // Returns { npcId, locationId } if the current charData is an NPC identity,
@@ -101,14 +102,14 @@ export function updateTradeContext(tab, locationId) {
 }
 
 // ── Initiate a trade from the player popup ─────────
-export async function initiateTrade(targetUid, targetName) {
+export async function initiateTrade(targetUid, targetName, context = null) {
   const uid      = _getUid();
   const charData = _getCharData();
   if (!uid || !charData) throw new Error('Not logged in.');
   _uid = uid; _charData = charData;
 
-  const tab   = _chatTab        || 'rp';
-  const locId = _chatLocationId || '';
+  const tab   = context?.tab || _chatTab || 'rp';
+  const locId = context?.locationId || _chatLocationId || '';
 
   if (!locId && tab !== 'general') {
     throw new Error('Open the chat panel first before trading.');
@@ -384,9 +385,10 @@ export async function confirmTrade(tradeId) {
     const locId = trade.chatLocationId || _chatLocationId || '';
     const initSummary = _buildTradeSummary(trade.initiatorItems, trade.initiatorGold);
     const targSummary = _buildTradeSummary(trade.targetItems,    trade.targetGold);
-    await _postSystemMsg(tab, locId,
-      `🤝 Trade complete! ${trade.initiatorName} gave ${initSummary} — ${trade.targetName} gave ${targSummary}.`, 'complete');
     await _settleMyShare(tradeId);               // claim what the other side locked
+    await _postSystemMsg(tab, locId,
+      `🤝 Trade complete! ${trade.initiatorName} gave ${initSummary} — ${trade.targetName} gave ${targSummary}.`, 'complete')
+      .catch(e => console.warn('[Trade] Could not post completion:', e));
     _closeTradeModal();
     window.showToast?.('🤝 Trade complete!', '');
   } else {
@@ -460,8 +462,8 @@ function _buildTradeSummary(items, gold) {
 
 // ── Chat message helpers ───────────────────────────
 function _msgRef(tab, locId) {
-  if (tab === 'general') return collection(db, 'general-chat', 'global', 'messages');
-  if (locId)             return collection(db, 'chats', locId, 'messages');
+  const path = chatMessagesPath(tab, locId);
+  if (path) return collection(db, ...path);
   console.warn('[Trade] _msgRef: no locId — message dropped.');
   return null;
 }

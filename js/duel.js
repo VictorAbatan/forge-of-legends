@@ -4,9 +4,11 @@
 // ═══════════════════════════════════════════════════
 
 import { db, auth } from "../firebase/firebase.js";
+import { resolveDuelAttackStat, resolveDuelStance } from "./duelStats.js";
+import { chatMessagesPath } from "./chatRoute.js";
 import {
   doc, getDoc, getDocFromServer, updateDoc, addDoc, collection,
-  query, where, onSnapshot, serverTimestamp, getDocs, writeBatch
+  query, where, onSnapshot, serverTimestamp, getDocs, writeBatch, runTransaction
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 // Shared combat stat rules — the SAME resolver the dashboard uses (equipment, food,
 // race, companion, armor HP, crit, dodge). Duels used to keep their own copy.
@@ -33,15 +35,14 @@ function _getUid() {
   return _uid || auth?.currentUser?.uid || window._uid || null;
 }
 function _getCharData() {
-  return _charData || window._charData || null;
+  return window._charData || _charData || null;
 }
 
 // ── Stances ────────────────────────────────────────
 // Each stance modifies how a player's turn resolves.
 // Active stance is stored on the duel doc per-participant.
 function _getActiveStance(charData) {
-  const idx = window._activeStanceIdx || 0;
-  return charData.stances?.[idx] || null;
+  return resolveDuelStance(charData, window._activeStanceIdx, window.SKILL_TREES);
 }
 
 // ── Skill resolution ───────────────────────────────
@@ -140,9 +141,13 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
     }
   } else {
     try {
-      const snap = await getDoc(doc(db, 'characters', targetUid));
-      if (snap.exists()) targetData = _buildCombatant(snap.data(), targetUid);
-    } catch (e) { console.warn('[Duel] Could not fetch target data:', e); }
+      const snap = await getDocFromServer(doc(db, 'characters', targetUid));
+      if (!snap.exists()) throw new Error('Player not found.');
+      targetData = _buildCombatant(snap.data(), targetUid);
+    } catch (e) {
+      console.warn('[Duel] Could not fetch target data:', e);
+      throw new Error('Could not load that player. Please try again.');
+    }
   }
 
   const tab   = chatTab        || _chatTab        || 'rp';
@@ -367,9 +372,26 @@ export async function doDuelTurn(duelId, action, extraArg) {
   _duelActionLocks[duelId] = true;
   try {
     await _doDuelTurnInner(duelId, action, extraArg);
+  } catch (e) {
+    console.warn('[Duel] Turn could not be completed:', e);
+    window.showToast?.(e.message || 'Could not complete the turn. Try again.', 'error');
   } finally {
     delete _duelActionLocks[duelId];
   }
+}
+
+async function _commitDuelTurn(ref, expected, updates) {
+  await runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    const current = snap.data();
+    if (!snap.exists() || current.status !== 'active' ||
+        current.currentTurnUid !== expected.currentTurnUid || current.round !== expected.round) {
+      throw new Error('This turn has already changed. Current owner ' + current.currentTurnUid +
+        ', expected owner ' + expected.currentTurnUid + ', round ' + current.round +
+        ' versus ' + expected.round + '. Please use the latest duel card.');
+    }
+    tx.update(ref, updates);
+  });
 }
 
 async function _doDuelTurnInner(duelId, action, extraArg) {
@@ -459,7 +481,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
     // so we DO increment. When target is stunned and their turn is skipped, same logic.
     // Result: always increment on stun-skip so round numbers stay consistent.
     const stunRound = duel.round + 1;
-    await updateDoc(duelRef, { round: stunRound, currentTurnUid: stunNextUid, [myStateKey]: myState });
+    await _commitDuelTurn(duelRef, duel, { round: stunRound, currentTurnUid: stunNextUid, [myStateKey]: myState });
     // The stun announcement was already posted when the stun was applied — don't double-post.
     await _postEventBubble(tab, locId, duelId,
       `💫 <b>${meDisplayName}</b> is stunned and loses their turn!`, '💫');
@@ -496,7 +518,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
       const oppHpKey2  = actingAsNpc ? 'challengerHp' : (isChallenger ? 'targetHp'       : 'challengerHp');
       const winnerName2 = oppDisplayForDot;
       const loserName2  = meDisplayName || 'Fighter';
-      await updateDoc(duelRef, {
+      await _commitDuelTurn(duelRef, duel, {
         [myHpKey2]:   0,
         [oppHpKey2]:  oppHp,
         [myStateKey]: myState,
@@ -539,7 +561,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
   // ── Resolve action ──────────────────────────────
   if (action === 'melee') {
     const _critRef = {};
-    dmg = _calcDamage(me, opp, null, myState, _critRef);
+    dmg = _calcDamage(me, opp, null, myState, _critRef, 0, oppState);
     oppHp = Math.max(0, oppHp - dmg);
     eventIcon = '⚔️';
     const critNote = _critRef.crit ? ' <span style="color:#FFD700">⚡ Critical Hit!</span>' : '';
@@ -591,10 +613,6 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
         oppStateUpd.deathMarkBonus = 0;
         eventText += ` ☠️ Death Mark triggered!`;
       }
-      if (oppState.defBreak) {
-        effective = Math.round(effective * (1 + (oppState.defBreakAmt || 0.15)));
-        eventText += ` 💥 ${oppDisplayName}'s defence is weakened!`;
-      }
       if (_critRef.crit) eventText += ` <span style="color:#FFD700">⚡ Critical Hit!</span>`;
       dmg = applyOpponentShield(effective);
       oppHp = Math.max(0, oppHp - dmg);
@@ -603,31 +621,31 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
 
 
     if (sk.type === 'damage') {
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * (sk.mult || 1.0));
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * (sk.mult || 1.0));
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> for <span class="duel-dmg">${dmg}</span> damage!`;
     } else if (sk.type === 'backstab') {
       const firstHit = !myState.backstabUsed;
       const mult = firstHit ? (sk.mult || 1.75) : (sk.multAfter || 0.95);
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * mult);
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * mult);
       myStateUpd.backstabUsed = true;
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> for <span class="duel-dmg">${dmg}</span> damage${firstHit ? ' (critical backstab!)' : ''}!`;
     } else if (sk.type === 'execute') {
-      const effective = _calcDamage(me, opp, null, myState, _critRef) * ((oppHp / (opp.maxHp || oppHp)) <= (sk.threshold || 0.35) ? (sk.mult || 1.8) : 1.05);
+      const effective = _calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * ((oppHp / (opp.maxHp || oppHp)) <= (sk.threshold || 0.35) ? (sk.mult || 1.8) : 1.05);
       applyDamage(effective);
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> for <span class="duel-dmg">${dmg}</span> damage!`;
     } else if (sk.type === 'priority') {
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * ((sk.mult || 1.1)));
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * ((sk.mult || 1.1)));
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — a swift strike for <span class="duel-dmg">${dmg}</span> damage!`;
     } else if (sk.type === 'condDamage') {
       const hasDebuff = oppState.dotActive || oppState.deathMark || oppState.defBreak;
       const mult = hasDebuff ? (sk.mult || 1.25) : 1.05;
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * mult);
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * mult);
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> for <span class="duel-dmg">${dmg}</span> damage${hasDebuff ? ' (bonus vs debuffed target)' : ''}!`;
     } else if (sk.type === 'multihit') {
       const hits = sk.hits || 2;
       let total = 0;
       for (let h = 0; h < hits; h++) {
-        total += Math.max(1, Math.round(_calcDamage(me, opp, null, myState, _critRef) * (sk.multPerHit || 0.60)));
+        total += Math.max(1, Math.round(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * (sk.multPerHit || 0.60)));
       }
       applyDamage(total);
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — ${hits} hits for <span class="duel-dmg">${dmg}</span> total damage!`;
@@ -675,7 +693,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
       oppStateUpd.dotLifesteal = sk.lifesteal || false;
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — ${oppStateUpd.dotLabel} applied!`;
     } else if (sk.type === 'stun') {
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * (sk.mult || 1.0));
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * (sk.mult || 1.0));
       oppStateUpd.stunned = true;
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — <span class="duel-dmg">${dmg}</span> damage and <b>${oppDisplayName}</b> is stunned!`;
     } else if (sk.type === 'skillock') {
@@ -708,7 +726,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
     } else if (sk.type === 'summon') {
       const summonBuff = myState.summonBuff || 0;
       const dmgPct = (sk.summonDmgPct || 0.35) * (1 + summonBuff);
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * dmgPct);
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * dmgPct);
       myStateUpd.summonActive = true;
       myStateUpd.summonDmgPct = dmgPct;
       myStateUpd.summonTurns = sk.unique ? 999 : (sk.summonTurns || 3);
@@ -748,7 +766,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
         myStateUpd.summonActive = false;
         myStateUpd.summonTurns = 0;
         myStateUpd.leviathanSummoned = false;
-        applyDamage(_calcDamage(me, opp, null, myState, _critRef) * (sk.mult || 2.0));
+        applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * (sk.mult || 2.0));
         eventText = `<b>${meDisplayName}</b> destroys all summons for <span class="duel-dmg">${dmg}</span> damage!`;
       }
     } else if (sk.type === 'sacrificial') {
@@ -770,7 +788,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
         eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> — sacrifices <span class="duel-dmg">${selfCost} HP</span> for power!`;
       }
     } else {
-      applyDamage(_calcDamage(me, opp, null, myState, _critRef) * (sk.mult || 1.0));
+      applyDamage(_calcDamage(me, opp, sk.stat, myState, _critRef, sk.defPen || 0, oppState) * (sk.mult || 1.0));
       eventText = `<b>${meDisplayName}</b> uses <b>${extraArg}</b> for <span class="duel-dmg">${dmg}</span> damage!`;
     }
 
@@ -899,7 +917,7 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
   };
 
   try {
-    await updateDoc(duelRef, updates);
+    await _commitDuelTurn(duelRef, duel, updates);
   } catch (e) {
     window.showToast?.(`❌ Firestore write failed: ${e.code} — ${e.message}`, 'error');
     console.error('[Duel] updateDoc failed:', e);
@@ -1664,8 +1682,8 @@ function _showChallengeToast(duelId, challengerName) {
 
 // ── Chat collection helper ─────────────────────────
 function _msgRef(tab, locId) {
-  if (tab === 'general') return collection(db, 'general-chat', 'global', 'messages');
-  if (locId)             return collection(db, 'chats', locId, 'messages');
+  const path = chatMessagesPath(tab, locId);
+  if (path) return collection(db, ...path);
   console.warn('[Duel] _msgRef: no locId — message dropped. tab:', tab);
   return null;
 }
@@ -1782,26 +1800,9 @@ async function _postDuelSnapshot(duelId, tab, locId, snapshot) {
 //   scaled ≈ 150 × min(5, 20/1) = 150 × 5 = 750 (hits are massive)
 //   Rank 0 maxHp ≈ 110 → instant KO ✓
 // Two equal players (same rank/level) land balanced ~20–40% max HP hits.
-function _calcDamage(me, opp, skillType = null, myState = null, announceRef = null) {
+function _calcDamage(me, opp, skillType = null, myState = null, announceRef = null, defPen = 0, oppState = {}) {
   const RANK_ORDER = ['Wanderer','Follower','Disciple','Master','Exalted','Crown','Supreme','Legend','Myth','Eternal'];
-
-  // Determine attacker's primary stat with active buffs applied
-  let primary = _getPrimary(me);
-  if (skillType && skillType.includes('Magic')) primary = me.int || 10;
-
-  // Apply buff multipliers from state (Battle Cry, Iron Momentum, etc.)
-  if (myState) {
-    const cls = me.charClass || '';
-    if (['Arcanist','Cleric','Summoner'].includes(cls)) {
-      primary = Math.round(primary * (1 + (myState.buff_int || 0)));
-    } else if (['Hunter','Assassin'].includes(cls)) {
-      primary = Math.round(primary * (1 + (myState.buff_dex || 0)));
-    } else if (cls === 'Guardian') {
-      primary = Math.round(primary * (1 + (myState.buff_def || 0)));
-    } else {
-      primary = Math.round(primary * (1 + (myState.buff_str || 0)));
-    }
-  }
+  const primary = resolveDuelAttackStat(me, skillType, myState || {});
 
   // Level scaling: attacker level / defender level, clamped 0.5–5.0
   const atkLevel = (RANK_ORDER.indexOf(me.rank || 'Wanderer') * 10) + (me.level || 1);
@@ -1826,8 +1827,9 @@ function _calcDamage(me, opp, skillType = null, myState = null, announceRef = nu
   const rawDmg = base * variance * critMult;
 
   // Defender mitigation: diminishing returns — apply defBreak if active on opponent
-  let effDef = opp.def || 5;
-  if (myState?.oppDefBreak || false) effDef = Math.round(effDef * (1 - (myState.oppDefBreakAmt || 0.40)));
+  const defenseBuff = 1 + (oppState.buff_def || 0);
+  const defenseBreak = oppState.defBreak ? 1 - (oppState.defBreakAmt || 0.15) : 1;
+  const effDef = Math.max(0, (opp.def ?? 5) * defenseBuff * defenseBreak * (1 - Math.max(0, Math.min(1, defPen))));
   const defRatio  = effDef / (effDef + 25);
   const mitigated = rawDmg * (1 - defRatio);
 

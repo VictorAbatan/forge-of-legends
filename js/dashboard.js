@@ -1,3 +1,9 @@
+import { createConsumableActions } from "./consumables.js?v=1";
+import { createEquipmentActions } from "./equipment.js?v=1";
+import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
+import { createMarketSystem } from "./market.js?v=1";
+import { createQuestSystem } from "./quests.js?v=1";
+import { renderCharacterProfile, getStatAllocationSync } from "./characterProfile.js?v=2";
 import { auth, db, storage } from "../firebase/firebase.js";
 import {
   onAuthStateChanged, signOut
@@ -23,6 +29,7 @@ import {
   companionBonus, companionExpMult, resourceFindMult, healingReceivedMult,
   combatRegenAmount, lifestealChance,
 } from "./combat-stats.js?v=1";
+import { applySkill as applySharedBattleSkill } from "./battle-engine.js?v=1";
 
 // ═══════════════════════════════════════════════════
 //  INVENTORY WRITE QUEUE  (prevents race conditions)
@@ -129,7 +136,7 @@ function _mergeDropsIntoInv(inv, items) {
 function _applyKillRewardLocal(kr, drops) {
   const { inventory, ...scalars } = kr.local;
   Object.assign(_charData, scalars);
-  _charData.inventory = _mergeDropsIntoInv(_charData.inventory, drops.items);
+  _charData.inventory = Array.isArray(inventory) ? inventory : _mergeDropsIntoInv(_charData.inventory, drops.items);
   window._allInvItems = _charData.inventory;
   // Redraw the sidebar EXP bar, gold, level and rank NOW. During auto-battle
   // these only refreshed when the fight ended, so XP and gold looked frozen
@@ -137,14 +144,6 @@ function _applyKillRewardLocal(kr, drops) {
   _syncAllDisplays(_charData);
 }
 
-// ═══════════════════════════════════════════════════
-//  _claimKill — kill rewards are decided by the SERVER (Cloud Function claimKill).
-//  The browser sends only the monster grade, zone, and kill source ('manual' | 'auto' | 'dot').
-//  Gold, EXP, drops, level-ups and companion EXP all come back from the server, so a
-//  tampered browser can no longer pick its own reward. Runs inside _invWriteQueue so it
-//  serialises with potion/shop/quest writes. Returns the server result, or null on failure
-//  (the reason is left in _lastKillClaimError).
-// ═══════════════════════════════════════════════════
 // ═══════════════════════════════════════════════════
 //  _gameAction — gold / death / travel / party / PvP-wager changes are made by the
 //  SERVER (Cloud Function gameAction, functions/gameActions.js). The browser only asks.
@@ -192,97 +191,6 @@ async function _itemAction(action, data = {}) {
   return out;
 }
 
-let _lastKillClaimError = null;
-async function _claimKill({ grade, zoneName, source, hp, mana }) {
-  _lastKillClaimError = null;
-  let result = null;
-  const job = _invWriteQueue.then(async () => {
-    const res = await httpsCallable(functions, 'claimKill')({ grade, zoneName: zoneName || null, source, hp, mana });
-    result = res.data;
-  });
-  _invWriteQueue = job.catch(() => {});
-  try { await job; } catch (e) {
-    _lastKillClaimError = { code: e?.code || '', message: e?.message || '', details: e?.details };
-    // The server says this zone is empty: mirror its numbers so the pool chip and countdown are right.
-    if (zoneName && e?.details?.resetAt && _charData) {
-      _setZoneKillsLocal(zoneName, { count: e.details.count, resetAt: e.details.resetAt });
-      window._updateZonePoolStatus?.(zoneName);
-    }
-    console.warn('[claimKill] failed:', e);
-    return null;
-  }
-  // The SERVER counts zone kills (inside claimKill); keep the local copy in step with its numbers.
-  if (result?.zone && zoneName && _charData) {
-    _setZoneKillsLocal(zoneName, { count: result.zone.count, resetAt: result.zone.resetAt });
-  }
-  return result;
-}
-function _toastKillClaimFailure() {
-  const e = _lastKillClaimError;
-  const code = e?.code || '';
-  const serverSaid = e?.message && (code.includes('resource-exhausted') || code.includes('permission-denied') || code.includes('failed-precondition'));
-  window.showToast?.(serverSaid ? `⚠️ ${e.message}` : '⚠️ Reward sync failed — check your connection.', 'error');
-}
-
-// ── Quest rewards: the server decides the amounts ──
-// claimDailyQuest(questKey) and claimQuestSubmissionReward({kind, questId}). Both run inside
-// _invWriteQueue so they serialise with potion/shop/kill writes. They return
-// { ok:true, result } or { ok:false, code, message, retry }.
-async function _questClaimCall(fnName, payload) {
-  let result = null;
-  const job = _invWriteQueue.then(async () => {
-    result = (await httpsCallable(functions, fnName)(payload)).data;
-  });
-  _invWriteQueue = job.catch(() => {});
-  try { await job; } catch (e) {
-    const code = e?.code || '';
-    console.warn('[' + fnName + '] failed:', e);
-    return { ok: false, code, message: e?.message || '',
-             retry: ['functions/unavailable', 'functions/internal', 'functions/deadline-exceeded'].includes(code) };
-  }
-  return { ok: true, result };
-}
-async function _claimQuestSubmission(kind, questId) {
-  const prevRank = _charData?.rank || 'Wanderer';
-  const r = await _questClaimCall('claimQuestSubmissionReward', { kind, questId });
-  if (!r.ok) return r;
-  await _finishRewardLocal(r.result, { gold: r.result.gold, items: r.result.given }, prevRank);
-  return r;
-}
-
-// ── Raid reward: the server decides the amounts (Cloud Function claimRaidReward) ──
-let _lastRaidClaimError = null;
-async function _claimRaidRewardServer(partyId) {
-  // The player who lands the killing blow starts this claim a moment BEFORE their raid
-  // state finishes syncing to the party document, so the server can briefly still see an
-  // active raid ("failed-precondition"). Retry a few times with a short wait; every other
-  // outcome (success, refusal, network error) is returned straight away.
-  const WAITS = [0, 1200, 2500, 4000];
-  for (let attempt = 0; attempt < WAITS.length; attempt++) {
-    if (WAITS[attempt]) await new Promise(r => setTimeout(r, WAITS[attempt]));
-    _lastRaidClaimError = null;
-    let result = null;
-    const job = _invWriteQueue.then(async () => {
-      const res = await httpsCallable(functions, 'claimRaidReward')({ partyId });
-      result = res.data;
-    });
-    _invWriteQueue = job.catch(() => {});
-    try { await job; return result; } catch (e) {
-      _lastRaidClaimError = { code: e?.code || '', message: e?.message || '' };
-      console.warn('[claimRaidReward] attempt', attempt + 1, 'failed:', e);
-      if (_lastRaidClaimError.code !== 'functions/failed-precondition') return null;
-    }
-  }
-  return null;
-}
-function _raidResultHtml(bossName, rw) {
-  let lines = [`🏆 ${bossName} defeated!`];
-  if (rw && rw.gold !== undefined) lines.push(`💰 You earn ${rw.gold} gold`, `✨ You earn ${rw.exp} EXP`);
-  else if (rw && rw.pending)       lines.push('⏳ Claiming your raid reward…');
-  else if (rw && rw.failed)        lines.push(`⚠️ ${rw.failed}`);
-  else                             lines.push('✅ Your rewards for this raid were already claimed.');
-  return lines.map(l => `<div class="battle-result-log-line">${l}</div>`).join('');
-}
 
 // ═══════════════════════════════════════════════════
 //  WORLD DEVELOPMENT EVENTS (PLAYER VIEW)
@@ -307,36 +215,6 @@ function loadWorldDevelopmentEventsForPlayers() {
     // Add button to open full World Development panel
     listEl.innerHTML += `<div style='text-align:center;margin-top:10px'><button class='btn-secondary' style='font-size:0.8em;width:auto' onclick='switchPanel("worlddev")'>View All World Developments</button></div>`;
   });
-}
-
-// Check for active PvP match on dashboard load and restore if found
-async function checkActivePvpMatch() {
-  if (!_uid || !_charData) return;
-  const q = query(
-    collection(db, 'pvpChallenges'),
-    where('status', '==', 'active'),
-    where('participants', 'array-contains', _uid)
-  );
-  try {
-    const snap = await getDocs(q);
-    if (!snap.empty) {
-      const pvpDocId = snap.docs[0].id;
-      const match = { ...snap.docs[0].data(), matchId: pvpDocId };
-      window._myPvpMatchId = pvpDocId;
-      _pvpAmChallenger = (match.challengerId === _uid);
-      _enterPvpArena(match);
-      // Listen for updates to the match
-      if (_pvpMatchUnsub) _pvpMatchUnsub();
-      _pvpMatchUnsub = onSnapshot(doc(db, 'pvpChallenges', pvpDocId), snap => {
-        if (!snap.exists()) return;
-        const m = snap.data();
-        if (m.status === 'active')   _refreshPvpArena(m);
-        if (m.status === 'complete') _onPvpComplete(m);
-      });
-    }
-  } catch (e) {
-    console.warn('Failed to check active PvP match:', e);
-  }
 }
 
 // Show Boss Raid Arena (basic UI for solo test)
@@ -1438,255 +1316,14 @@ window._resolveEquipGrade = function(name) {
 // enchant badge, base stats + enchant bonus.
 // Cross-references window._allInvItems by base name to find enchantLevel/grade.
 function _renderEquipPanel(charData) {
-  const panel = document.getElementById('equip-panel');
-  if (!panel) return;
-
-  const inv = window._allInvItems || [];
-  const gradeColour = { E:'#888', D:'#5dbe85', C:'#5b9fe0', B:'#c9a84c', A:'#e07060', S:'#b88fe0' };
-
-  function resolveGrade(baseName) {
-    const fromInv = inv.find(i => (i.name || '').replace(/\s*\+\d+$/, '') === baseName);
-    if (fromInv?.grade) return fromInv.grade;
-    if (window.ITEMS) {
-      const found = window.ITEMS.find(i => i.name === baseName);
-      if (found?.grade) return found.grade;
-    }
-    return 'E';
-  }
-
-  function makeSlotCard(slotLabel, slotType, itemName) {
-    const isEmpty  = !itemName;
-    const baseName = itemName ? itemName.replace(/\s*\+\d+$/, '') : '';
-
-    // Find best enchanted match from inventory
-    let enchantLevel = 0, invGrade = '';
-    if (baseName) {
-      const matches = inv
-        .filter(i => (i.name || '').replace(/\s*\+\d+$/, '') === baseName)
-        .sort((a, b) => (b.enchantLevel || 0) - (a.enchantLevel || 0));
-      if (matches.length) { enchantLevel = matches[0].enchantLevel || 0; invGrade = matches[0].grade || ''; }
-    }
-
-    const grade    = invGrade || (baseName ? resolveGrade(baseName) : 'E');
-    const gradeCol = gradeColour[grade] || '#888';
-    const statsMap = slotType === 'weapon' ? EQUIP_WEAPON_STATS : EQUIP_ARMOR_STATS;
-    const rawStats = baseName ? (statsMap[baseName] || {}) : {};
-    const enchBonus = enchantLevel > 0 ? enchantLevel : 0;
-    const statParts = Object.entries(rawStats).map(([k, v]) => {
-      const label = k.toUpperCase();
-      return enchBonus > 0
-        ? `+${v}<span class="equip-item-enchant-bonus">+${enchBonus}</span> ${label}`
-        : `+${v} ${label}`;
-    });
-    const statsHtml = statParts.length
-      ? statParts.join(' &thinsp;·&thinsp; ')
-      : (isEmpty ? '' : '<span style="color:var(--text-dim);font-style:italic">—</span>');
-
-    const icon = baseName ? getItemIcon(baseName) : '—';
-    const gradeBadge   = !isEmpty ? `<span class="equip-item-grade" style="color:${gradeCol};border-color:${gradeCol}33;background:${gradeCol}11">${grade}</span>` : '';
-    const enchantBadge = enchantLevel > 0 ? `<span class="equip-item-enchant">✨ +${enchantLevel}</span>` : '';
-    const displayName  = isEmpty
-      ? `<span class="equip-item-name equip-item-none">— None —</span>`
-      : `<span class="equip-item-name">${baseName}</span>`;
-
-    return `
-      <div class="equip-item-card${isEmpty ? ' equip-item-empty' : ''}">
-        <div class="equip-item-slot-label">${slotLabel}</div>
-        <div class="equip-item-row">
-          <span class="equip-item-icon">${icon}</span>
-          <div class="equip-item-info">
-            <div class="equip-item-nameline">${displayName}${gradeBadge}${enchantBadge}</div>
-            ${statsHtml ? `<div class="equip-item-stats">${statsHtml}</div>` : ''}
-          </div>
-          <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">
-            <button class="equip-item-change-btn" onclick="openEquipModal('${slotType}')">Change</button>
-            ${!isEmpty ? `<button class="equip-item-unequip-btn" onclick="unequipSlot('${slotType}')">Remove</button>` : ''}
-          </div>
-        </div>
-      </div>`;
-  }
-
-  panel.innerHTML =
-    makeSlotCard('WEAPON', 'weapon', charData.equipment?.weapon || '') +
-    makeSlotCard('ARMOR',  'armor',  charData.equipment?.armor  || '');
+  return renderEquipPanel(charData, { getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS });
 }
 
-window.openEquipModal = function(type) {
-  const modal = document.getElementById('equip-modal');
-  const list  = document.getElementById('equip-modal-list');
-  const title = document.getElementById('equip-modal-title');
-  const btn   = document.getElementById('btn-equip-confirm');
-  const error = document.getElementById('equip-modal-error');
-  let selected = null;
-  error.textContent = '';
-  btn.disabled = true;
-  btn.onclick  = null;
+createEquipmentActions({
+  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, getItemIcon, itemAction: _itemAction,
+  renderEquipPanel: _renderEquipPanel, populateDashboard, showToast,
+});
 
-  // Use getItemType (keyword-based, works on enchanted names like "Iron Dagger +2")
-  // then cross-check the correct slot via ALL_WEAPON_NAMES / ALL_ARMOR_NAMES on base name.
-  const inv = window._allInvItems || [];
-  const nameList     = type === 'weapon' ? ALL_WEAPON_NAMES : ALL_ARMOR_NAMES;
-  const currentEquipFull = (window._charData?.equipment?.[type] || '').trim();
-  // Filter valid slot items, exclude the exact currently equipped item only
-  const rawFiltered = inv.filter(i => {
-    if (getItemType(i.name) !== 'equipment') return false;
-    const base = (i.name || '').replace(/\s*\+\d+$/, '').trim();
-    if (!nameList.includes(base)) return false;
-    if (currentEquipFull && i.name === currentEquipFull) return false;
-    return true;
-  });
-  // Deduplicate — one entry per base name, keeping the highest enchant level
-  const _seenBases = new Map();
-  rawFiltered.forEach(i => {
-    const base = (i.name || '').replace(/\s*\+\d+$/, '').trim();
-    const lvl  = i.enchantLevel || parseInt((i.name || '').match(/\+(\d+)$/)?.[1] || '0');
-    const prev = _seenBases.get(base);
-    const prevLvl = prev ? (prev.enchantLevel || parseInt((prev.name || '').match(/\+(\d+)$/)?.[1] || '0')) : -1;
-    if (!prev || lvl > prevLvl) _seenBases.set(base, i);
-  });
-  const filtered = Array.from(_seenBases.values());
-
-  title.textContent = type === 'weapon' ? 'Equip Weapon' : 'Equip Armor';
-
-  if (filtered.length === 0) {
-    list.innerHTML = `<div class="equip-modal-empty">No ${type === 'weapon' ? 'weapons' : 'armor'} in inventory.</div>`;
-    btn.disabled = true;
-    modal.style.display = 'flex';
-    return;
-  }
-
-  list.innerHTML = filtered.map((item, idx) => {
-    const baseName = (item.name || '').replace(/\s*\+\d+$/, '');
-    // enchantLevel may be a dedicated field OR baked into the name as "+N"
-    const nameMatch  = (item.name || '').match(/\+(\d+)$/);
-    const enchantLevel = item.enchantLevel || (nameMatch ? parseInt(nameMatch[1]) : 0);
-    const enchantBadge = enchantLevel > 0
-      ? `<span class="equip-modal-enchant-badge">✨ +${enchantLevel}</span>`
-      : '';
-    const gradeColor = { E:'#8a8a8a', D:'#4fc870', C:'#5b9fe0', B:'#c9a84c', A:'#b07fff', S:'#ff6b6b' }[item.grade] || 'var(--text-dim)';
-    const gradeBadge = item.grade
-      ? `<span class="equip-modal-grade-badge" style="color:${gradeColor};border-color:${gradeColor}44">${item.grade}</span>`
-      : '';
-    const qty = (item.qty && item.qty > 1) ? `<span class="equip-modal-qty">×${item.qty}</span>` : '';
-    return `<div class="equip-modal-item" data-idx="${idx}" tabindex="0">
-      <span class="equip-modal-icon">${getItemIcon(baseName)}</span>
-      <span class="equip-modal-name">${baseName}${gradeBadge}${enchantBadge}</span>
-      ${qty}
-    </div>`;
-  }).join('');
-
-  // Selection logic
-  Array.from(list.children).forEach((el, idx) => {
-    el.onclick    = () => select(idx);
-    el.onkeydown  = (e) => { if (e.key === 'Enter' || e.key === ' ') select(idx); };
-  });
-  function select(idx) {
-    selected = filtered[idx];
-    Array.from(list.children).forEach((el, i) => {
-      el.classList.toggle('equip-modal-item-selected', i === idx);
-    });
-    btn.disabled = false;
-  }
-
-  btn.onclick = async () => {
-    if (!selected) return;
-    btn.disabled = true;
-    error.textContent = '';
-    try {
-      const charRef   = doc(db, "characters", _uid);
-      const field     = type === 'weapon' ? 'equipment.weapon' : 'equipment.armor';
-      // Always store the base name — enchant level lives on the inventory item, not the equipment slot
-      const storeName = (selected.name || '').replace(/\s*\+\d+$/, '').trim();
-
-      // Capture stat snapshot BEFORE equipping
-      const c         = window._charData || {};
-      const oldEquip  = c.equipment?.[type] || '';
-      const statsMap  = type === 'weapon' ? EQUIP_WEAPON_STATS : EQUIP_ARMOR_STATS;
-      const oldBase   = oldEquip.replace(/\s*\+\d+$/, '').trim();
-      const newBase   = storeName.replace(/\s*\+\d+$/, '').trim();
-      const oldStats  = oldBase ? (statsMap[oldBase] || {}) : {};
-      const newStats  = statsMap[newBase] || {};
-      const racePct   = getRaceEquipBonus(c.race);
-      const diff      = {};
-      const allKeys   = new Set([...Object.keys(oldStats), ...Object.keys(newStats)]);
-      allKeys.forEach(k => {
-        const before = Math.round((oldStats[k] || 0) * (1 + racePct));
-        const after  = Math.round((newStats[k] || 0) * (1 + racePct));
-        if (after - before !== 0) diff[k] = after - before;
-      });
-
-      // Also record WHICH copy is equipped (unique id) so its own enchant is the one used
-      // The SERVER checks you own the item and that it fits this slot, and records the exact copy.
-      const _eqRes = await _itemAction('equip', { slot: type, iid: selected.iid || '', name: selected.name });
-      if (window._charData) {
-        if (!window._charData.equipment) window._charData.equipment = {};
-        window._charData.equipment[type] = _eqRes.equipment[type];
-        window._charData.equipment[type + 'Iid'] = _eqRes.equipment[type + 'Iid'];
-      }
-      _renderEquipPanel(window._charData || {});
-      populateDashboard(window._charData);   // ← refresh character panel stats
-      closeEquipModal();
-
-      // Show stat-boost overlay — always show full new stats + net change vs old gear
-      const nameMatch   = (selected.name || '').match(/\+(\d+)$/);
-      const lvl         = selected.enchantLevel || (nameMatch ? parseInt(nameMatch[1]) : 0);
-      const displayName = lvl ? `${storeName} +${lvl}` : storeName;
-      const overlay     = document.getElementById('equip-boost-overlay');
-      const statLabels  = { str:'STR', int:'INT', def:'DEF', dex:'DEX', hp:'HP' };
-      if (overlay) {
-        document.getElementById('equip-boost-title').textContent =
-          type === 'weapon' ? '⚔️ Weapon Equipped!' : '🛡️ Armor Equipped!';
-        document.getElementById('equip-boost-name').textContent = displayName;
-        // Show each stat with its full value and the net change vs previous gear
-        const statEntries = Object.entries(newStats);
-        if (statEntries.length > 0) {
-          document.getElementById('equip-boost-stats').innerHTML = statEntries
-            .map(([k, v]) => {
-              const boosted  = Math.round(v * (1 + racePct));
-              const deltaVal = diff[k] || boosted; // if no old gear, full value is the gain
-              const cls      = k === 'hp' ? 'stat-hp' : k === 'def' ? 'stat-def' : '';
-              const sign     = deltaVal > 0 ? '+' : '';
-              const deltaHtml = `<span class="equip-boost-delta">(${sign}${deltaVal})</span>`;
-              return `<span class="equip-boost-stat ${cls}">+${boosted} ${statLabels[k] || k.toUpperCase()} ${deltaHtml}</span>`;
-            }).join('');
-        } else {
-          document.getElementById('equip-boost-stats').innerHTML =
-            '<span style="color:var(--text-dim);font-size:0.8rem">No stat data found.</span>';
-        }
-        overlay.style.display = 'flex';
-      } else {
-        showToast(`${displayName} equipped!`, 'success');
-      }
-    } catch(e) {
-      error.textContent = e?.userAbort ? e.message : 'Failed to equip. Try again.';
-      btn.disabled = false;
-    }
-  };
-
-  modal.style.display = 'flex';
-  setTimeout(() => list.querySelector('.equip-modal-item')?.focus(), 80);
-};
-
-window.closeEquipModal = function() {
-  const m = document.getElementById('equip-modal');
-  if (m) m.style.display = 'none';
-};
-
-window.unequipSlot = async function(type) {
-  try {
-    const _res = await _itemAction('unequip', { slot: type });
-    if (window._charData) {
-      if (!window._charData.equipment) window._charData.equipment = {};
-      window._charData.equipment[type] = _res.equipment[type];
-      window._charData.equipment[type + 'Iid'] = _res.equipment[type + 'Iid'];
-    }
-    _renderEquipPanel(window._charData || {});
-    populateDashboard(window._charData);
-    showToast(type === 'weapon' ? 'Weapon unequipped.' : 'Armor unequipped.', 'info');
-  } catch(e) {
-    showToast(e?.userAbort ? e.message : 'Failed to unequip. Try again.', 'error');
-  }
-};
 // ═══════════════════════════════════════════════════
 //  FORGE OF LEGENDS — Dashboard Logic  (Phase A + B)
 //  js/dashboard.js
@@ -2993,111 +2630,31 @@ let _charLiveUnsub = null;  // real-time character doc listener (XP, level, gold
 //  INIT
 // ═══════════════════════════════════════════════════
 
-// ── Load public story quests from Firestore ──
-// Dismissed quest IDs for this player (completed/closed cards they've cleared from view)
-if (!window._dismissedStoryQuests) {
-  // Persist dismissed IDs in localStorage so they survive page refresh
+const { loadPublicStoryQuests, loadQuestProgress, incrementQuest: _incrementQuest,
+  saveAllQuestProgress: _saveAllQuestProgress } = createQuestSystem({
+  db, collection, query, where, orderBy, limit, onSnapshot, addDoc,
+  serverTimestamp, getDocs, doc, updateDoc, getDoc, setDoc,
+  getUid: () => _uid, getCharData: () => _charData,
+  claimQuestSubmission: _claimQuestSubmission, questClaimCall: _questClaimCall,
+  finishRewardLocal: _finishRewardLocal, logActivity,
+});
+
+async function _questClaimCall(name, data) {
   try {
-    const _saved = JSON.parse(localStorage.getItem('dismissedStoryQuests') || '[]');
-    window._dismissedStoryQuests = new Set(_saved);
-  } catch(e) { window._dismissedStoryQuests = new Set(); }
+    const result = (await httpsCallable(functions, name)(data)).data;
+    return { ok:true, result };
+  } catch (error) {
+    return { ok:false, code:error?.code || '', message:error?.message || 'Request failed.', retry:!error?.code };
+  }
 }
 
-let _storyQuestsUnsub = null;
-// IDs seen on first snapshot — used to skip notifying for pre-existing quests
-if (!window._knownStoryQuestIds) window._knownStoryQuestIds = null;
-
-function loadPublicStoryQuests() {
-  if (_storyQuestsUnsub) { _storyQuestsUnsub(); _storyQuestsUnsub = null; window._knownStoryQuestIds = null; }
-  // Return a Promise that resolves after the FIRST snapshot so callers that
-  // await this are guaranteed STORY_QUESTS is populated before continuing.
-  return new Promise((resolve, reject) => {
-  let _resolved = false;
-  try {
-    const q = query(
-      collection(db, "storyQuests"),
-      where("assignedTo", "==", null),
-      orderBy("createdAt", "desc"),
-      limit(100)
-    );
-    _storyQuestsUnsub = onSnapshot(q, snap => {
-      const now = Date.now();
-      const isInitialLoad = window._knownStoryQuestIds === null;
-
-      // On first snapshot, seed the known-IDs set — no notifications for existing quests
-      if (isInitialLoad) {
-        window._knownStoryQuestIds = new Set(snap.docs.map(d => d.id));
-      }
-
-      STORY_QUESTS.length = 0;
-      snap.forEach(docSnap => {
-        const d = docSnap.data();
-        const expiresAt = d.expiresAt?.toDate?.() || null;
-        const isExpired = expiresAt && expiresAt.getTime() < now;
-        const firestoreStatus = d.status || "active";
-        const effectiveStatus = (firestoreStatus === "closed" || isExpired) ? "closed" : "active";
-        // One-time quest: if completedBy has any entry AND completionType is one_time,
-        // treat as closed for players who haven't completed it themselves
-        const completionType = d.completionType || 'open';
-        const completedBy    = d.completedBy || [];
-        const alreadyDoneByMe = completedBy.some(c => c.uid === _uid);
-        const lockedOut = completionType === 'one_time' && completedBy.length > 0 && !alreadyDoneByMe;
-        const oneTimeEffectiveStatus = lockedOut ? 'closed' : effectiveStatus;
-
-        STORY_QUESTS.push({
-          id: docSnap.id,
-          title: d.title,
-          desc: d.description || d.desc || "",
-          type: d.objectives ? "objectives" : "generic",
-          objectives: d.objectives || [],
-          reward: {
-            xp: d.reward?.exp || d.reward?.xp || 0,
-            gold: d.reward?.gold || 0,
-            item: (d.reward?.items && d.reward.items.length > 0) ? d.reward.items[0] : null
-          },
-          unlockRank: d.unlockRank || "Wanderer",
-          target: d.target || 1,
-          expiresAt,
-          status: oneTimeEffectiveStatus,
-          completionType,
-          lockedOut,
-        });
-      });
-
-      // Notify player about newly posted story quests (skip on initial page load)
-      if (!isInitialLoad && _uid) {
-        snap.docChanges().forEach(change => {
-          if (change.type !== 'added') return;
-          const id = change.doc.id;
-          if (window._knownStoryQuestIds.has(id)) return;
-          window._knownStoryQuestIds.add(id);
-          const d = change.doc.data();
-          // Skip if already closed or expired
-          const exAt = d.expiresAt?.toDate?.() || null;
-          if (d.status === 'closed' || (exAt && exAt.getTime() < now)) return;
-          const rewardParts = [];
-          if (d.reward?.gold) rewardParts.push('\uD83E\uDE99 ' + d.reward.gold + ' gold');
-          if (d.reward?.exp)  rewardParts.push('\u2728 ' + d.reward.exp + ' EXP');
-          const rewardStr = rewardParts.length ? ' — Reward: ' + rewardParts.join(' · ') : '';
-          addDoc(collection(db, 'notifications'), {
-            uid: _uid,
-            message: '\uD83D\uDCDC <b>New Story Quest:</b> <b>' + d.title + '</b> has been posted by a deity!' + rewardStr,
-            read: false,
-            type: 'quest-new-story',
-            timestamp: serverTimestamp(),
-          }).catch(e => console.warn('Story quest notification failed:', e));
-        });
-      }
-
-      _renderStoryQuests();
-      // Resolve on first snapshot so awaiting callers can proceed
-      if (!_resolved) { _resolved = true; resolve(); }
-    }, e => { console.error("Failed to load story quests:", e); if (!_resolved) { _resolved = true; reject(e); } });
-  } catch (e) {
-    console.error("Failed to load story quests:", e);
-    if (!_resolved) { _resolved = true; reject(e); }
-  }
-  }); // end Promise
+async function _claimQuestSubmission(kind, questId) {
+  const prevRank = _charData?.rank || 'Wanderer';
+  const response = await _questClaimCall('claimQuestSubmissionReward', { kind, questId });
+  if (!response.ok) return response;
+  const reward = response.result;
+  await _finishRewardLocal(reward, { gold:reward.gold, items:reward.given || [] }, prevRank);
+  return response;
 }
 
 // ── Calculate XP threshold for a given level ──
@@ -3210,16 +2767,9 @@ export function initDashboard() {
       populateDashboard(_charData);
       _initPassiveRegen(); // begin offline catch-up + live regen interval
 
-      // Show Deity View button if user has deity role
-      try {
-        const userSnap = await getDoc(doc(db, 'users', user.uid));
-        if (userSnap.exists() && userSnap.data().role === 'deity') {
-          const deityBtn = document.getElementById('btn-deity-view');
-          if (deityBtn) deityBtn.style.display = '';
-        }
-      } catch(_) { /* non-critical, silently skip */ }
-
-      await loadPublicStoryQuests();
+      loadPublicStoryQuests().catch(err => {
+        console.warn('[Quests] Story quests unavailable during dashboard startup:', err);
+      });
       loadQuestProgress();
       window._loadQuestSubmissions();
       loadWorldDevelopmentEventsForPlayers();
@@ -3228,7 +2778,7 @@ export function initDashboard() {
 
       // ── Real-time character listener ────────────────────────────────────
       // Keeps XP bars, level display, and gold in sync automatically.
-      // This fires whenever the Cloud Function (autoBattle, battleTurn, gather,
+      // This fires whenever a Cloud Function (battleTurn, gather,
       // pub settlement, etc.) writes to the character doc — no reload needed.
       // We only update the display-critical fields so we never clobber an
       // in-progress _invWrite transaction or optimistic UI state.
@@ -3239,7 +2789,7 @@ export function initDashboard() {
         (snap) => {
           // Skip if the snapshot is from the local cache (pending write) —
           // we only want confirmed server writes to drive the display.
-          if (snap.metadata.hasPendingWrites) return;
+          if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
           if (!snap.exists()) return;
           const d = snap.data();
           if (!_charData) return; // not yet initialised
@@ -3251,6 +2801,8 @@ export function initDashboard() {
           _charData.professionXp = d.professionXp;
           _charData.professionLvl= d.professionLvl;
           _charData.gold         = d.gold;
+          _charData.statPoints   = d.statPoints ?? _charData.statPoints;
+          if (d.stats) _charData.stats = d.stats;
           // During auto-battle the battle loop owns live HP/mana — never let a
           // background Firestore write (regen tick, XP award, etc.) snap those
           // values back to a stale server state. Only update the maximums, which
@@ -3382,58 +2934,12 @@ function populateDashboard(c) {
   set("stat-continent", overviewContRaw ? overviewContRaw.toUpperCase() : "");
   set("stat-points",    c.statPoints ?? 20);
 
-  // Character profile
-  set("prof-name",         c.name);
-  set("prof-name-display", c.name);
-  set("prof-title",        (c.titles||[])[0] || "");
-  set("prof-rank-badge",   `Rank: ${c.rank||"Wanderer"}`);
-  set("prof-race",         c.race       || "—");
-  set("prof-race-attr",    c.raceAttr   || "—");
-  const buffDesc = _getActiveFoodDesc(c);
-  const buffEl = document.getElementById('prof-active-buffs');
-  if (buffEl) buffEl.textContent = buffDesc || 'None';
-  set("prof-class",        `${classIcon} ${c.charClass||"—"}`);
-  set("prof-class-role",   c.classRole  || "—");
-  set("prof-deity",        `${deityIcon} ${c.deity||"—"}`);
-  set("prof-deity-title",  c.deityTitle || "—");
-  // Show deity art in character sheet if available
-  const deityArtUrl = DEITY_ART[c.deity];
-  const deityArtEl = document.getElementById("prof-deity-art");
-  if (deityArtEl && deityArtUrl) {
-    deityArtEl.className = 'deity-art';
-    deityArtEl.innerHTML = `<img src="${deityArtUrl}" alt="${c.deity}" />`;
-    deityArtEl.style.display = "flex";
-  }
-  set("prof-blessing",     c.blessing   || "—");
-  set("prof-blessing-desc",c.blessingDesc||"—");
-  // Show kingdom and continent together, just like in Overview
-  const kingdom = c.kingdom || c.location || "—";
-  const continent = c.continent || c.travelContinent || _resolveContinentFromLocation(c) || "—";
-  set("prof-kingdom", `${kingdom}${continent ? ' — ' + continent : ''}`);
-  set("prof-continent", continent);
-  set("prof-profession",   c.profession || "None yet");
-  set("prof-faction",      c.faction    || "None yet");
-  // Always refresh companion EXP/level UI using new PET GROWTH curve
-  const hasUnlocked = (RANK_ORDER.indexOf(c.rank) >= 1) || c.isDeity;   // Follower+ (was a bogus rank list that locked out Master and Crown+)
-  if (c.companion && typeof c.companion === 'object' && c.companion.name) {
-    const COMPANION_EXP_TABLE = [1000, 1800, 3000, 4200, 5700, 7000, 9600, 12000, 15000, 15000] /* EXP needed to leave level N is [N-1]: 1→2 = 1000 … 9→10 = 15000 (was shifted one level) */;
-    let compLevel = c.companionLevel || 1;
-    let compExp = c.companionExp || 0;
-    let compXpMax = COMPANION_EXP_TABLE[compLevel-1] || 1000;
-    while (compLevel < 10 && compExp >= compXpMax) {
-      compExp -= compXpMax;
-      compLevel++;
-      compXpMax = COMPANION_EXP_TABLE[compLevel-1] || compXpMax;
-    }
-    set("prof-companion", `${c.companion.name} (Lv.${compLevel} — ${compExp}/${compXpMax} EXP)`);
-  } else if (hasUnlocked) {
-    set("prof-companion", "None yet");
-  } else {
-    set("prof-companion", "Unlocks at Follower rank");
-  }
-  set("prof-sex",          c.sex        || "—");
-  set("prof-age",          c.age        || "—");
-  set("prof-bio",          c.bio        || "No history written yet.");
+  renderCharacterProfile(c, {
+    set, classIcon, deityIcon, deityArt: DEITY_ART,
+    getActiveFoodDesc: _getActiveFoodDesc,
+    resolveContinentFromLocation: _resolveContinentFromLocation,
+    rankOrder: RANK_ORDER,
+  });
 
   set("s-hp",    `${c.hp??100} / ${_effectiveHpMax}`);
   set("s-mana",  `${c.mana??50} / ${effectiveMaxMana(c)}`);
@@ -4227,269 +3733,17 @@ function getItemIcon(name) {
   return '📦';
 }
 
-window.renderInventory = function(items) {
-  const grid = document.getElementById("inventory-grid");
-  if (!grid) return;
+createInventorySystem({
+  getItemType, getItemIcon, getCharData: () => _charData, itemAction: _itemAction,
+  refreshCharData, syncAllDisplays: _syncAllDisplays, logActivity, inkConfirm,
+});
 
-  if (!items || items.length === 0) {
-    const activeTab = window._activeInvTab || "all";
-    if (activeTab === "ingredient") {
-      // Deity Ingredients tab — no items means none granted yet; the tracker below handles display
-      grid.innerHTML = '';
-      return;
-    }
-    const emptyMessages = {
-      consumable: "No consumables yet. Craft or buy potions and food from the market.",
-      material:   "No materials yet. Gather resources or defeat monsters to collect them.",
-      equipment:  "No equipment yet. Craft weapons and armor or buy from a vendor.",
-      all:        "Your inventory is empty. Defeat monsters, gather resources, or buy from the market.",
-    };
-    const msg = emptyMessages[activeTab] || emptyMessages.all;
-    grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-dim);font-style:italic;font-size:0.88rem">${msg}</div>`;
-    return;
-  }
-
-  // Expand equipment items into individual cards (one per unit so each can be enchanted separately)
-  const expandedItems = [];
-  items.forEach(item => {
-    const type = getItemType(item.name);
-    if (type === 'equipment') {
-      const qty = item.qty ?? 1;
-      for (let i = 0; i < qty; i++) expandedItems.push({...item, qty: 1});
-    } else {
-      expandedItems.push(item);
-    }
-  });
-
-  // Alphabetical by item name (case-insensitive, numbers sort naturally); on ties the
-  // higher enchant level comes first. Display-only: the stored inventory order is untouched.
-  const _enchOf = it => it.enchantLevel || parseInt(((it.name || '').match(/\+(\d+)$/) || [])[1] || '0');
-  expandedItems.sort((a, b) => {
-    const an = (a.name || '').replace(/\s*\+\d+$/, '').trim();
-    const bn = (b.name || '').replace(/\s*\+\d+$/, '').trim();
-    return an.localeCompare(bn, undefined, { sensitivity: 'base', numeric: true }) || (_enchOf(b) - _enchOf(a));
-  });
-
-  grid.innerHTML = expandedItems.map((item, idx) => {
-    const type = getItemType(item.name);
-    const isConsumable = type === "consumable";
-    const isFood = ["Soup","Skewer","Carp","Sardine","Meat","Food","Herb Fish","Grilled","Roasted","Fried"].some(k => item.name.includes(k));
-    const isEquipment = type === 'equipment';
-    // Strip any +N suffix baked into the name by the Cloud Function, then show a single enchant badge
-    const baseName = item.name.replace(/\s*\+\d+$/, '');
-    const enchantMatch = (item.name || '').match(/\+(\d+)$/);
-    const enchantLevel = item.enchantLevel || (enchantMatch ? parseInt(enchantMatch[1]) : 0);
-    const enchantSuffix = (isEquipment && enchantLevel) ? ` <span style="color:var(--gold);font-size:0.7rem">+${enchantLevel}</span>` : '';
-    const safeBase = baseName.replace(/'/g, "\\'");
-    return `
-    <div class="inv-item" data-type="${type}">
-      <div class="inv-item-icon">${getItemIcon(baseName)}</div>
-      <div class="inv-item-name">${baseName}${enchantSuffix}</div>
-      ${!isEquipment ? `<div class="inv-item-qty">x${item.qty ?? 1}</div>` : ''}
-      ${isConsumable ? `<button class="vendor-buy-btn" style="margin-top:6px;font-size:0.6rem;padding:3px 8px" onclick="useItem('${safeBase}','${isFood?'food':'potion'}')">USE</button>` : ''}
-      ${isEquipment ? `<button class="vendor-buy-btn" style="margin-top:6px;font-size:0.6rem;padding:3px 8px;background:rgba(91,159,224,0.12);color:#5b9fe0;border-color:#5b9fe044" onclick="window.openItemStatModal('${safeBase}',${enchantLevel})">VIEW</button>` : ''}
-      ${type === 'material' ? `<button class="vendor-buy-btn" style="margin-top:6px;font-size:0.6rem;padding:3px 8px;background:rgba(201,168,76,0.1)" onclick="previewSellMaterial('${safeBase}')">SELL</button>` : ''}
-    </div>`;
-  }).join('');
-};
-
-// Show gold preview before selling
-window.previewSellMaterial = function(itemName) {
-  const SELL_RATES = { mythic:10000, legendary:500, rare:150, uncommon:40, common:10 };
-  const MYTHIC    = ["Aetherium","Eden’s Tear","Cosmic Leviathan","Void Orchid","Titan Heart"];
-  const LEGENDARY = ["Titanium","Adamantium","Celestial Fig","Dragonfruit","Celestial Whale","Black Unagi","Phoenix Bloom","Middlemist","Cyclops Eye","Dragon Scales"];
-  const RARE      = ["Gold","Mythril","Palladium","Spirit Plum","Frost Apples","Ember Fruit","Shadowfish","Flamefish","Ying Koi","Spirit Herb","Jade Vine","Ghost Root","Spirit Venison","Shadow Hide","Drake Meat"];
-  const UNCOMMON  = ["Silver","Bronze","Marble","Obsidian","Quartz","Golden Pears","Moon Grapes","Sunfruit","Crystal Berries","Bitter Root","Silverfin","Glowfish","Spotted Eel","Coral Snapper","Red Minnow","Silverleaf","Goldroot","Nightshade","Glowleaf","Lotus","Leather","Fangs","Fur","Horns","Claws"];
-  // curly and straight apostrophes are the same item (the server prices it the same way)
-  const _ap = t => String(t).replace(/[\u2018\u2019]/g, "'");
-  const _in = list => list.some(x => _ap(x) === _ap(itemName));
-  const tier = _in(MYTHIC) ? "mythic"
-             : _in(LEGENDARY) ? "legendary"
-             : _in(RARE) ? "rare"
-             : _in(UNCOMMON) ? "uncommon" : "common";
-  const goldVal = SELL_RATES[tier];
-  const tierColour = { mythic:"#d070e0", legendary:"#c9a84c", rare:"#5b9fe0", uncommon:"#70c090", common:"#aaa" }[tier];
-  inkConfirm(
-    `Sell <strong style="color:var(--gold)">${itemName}</strong> for <strong style="color:${tierColour}">${goldVal} 🪙</strong>?`
-  ).then(confirmed => { if (confirmed) window.convertMaterialToGold(itemName); });
-};
-
-// Convert one material to gold (base rate: rarity-based)
-window.convertMaterialToGold = async function(itemName) {
-  // Quick pre-check against local state so we can bail early
-  const localItem = (_charData?.inventory || []).find(i => i.name === itemName);
-  if (!localItem || localItem.qty < 1) return;
-  // The SERVER owns the price tiers and removes the item; the browser only asks.
-  let _sold;
-  try { _sold = await _itemAction('sellMaterial', { name: itemName, qty: 1 }); }
-  catch (e) { window.showToast(e?.userAbort ? e.message : 'Could not sell right now. Try again.', 'error'); return; }
-  const goldVal = _sold.gold;
-  await refreshCharData();
-  window._allInvItems = _charData.inventory;
-  _syncAllDisplays(_charData);
-  window._refreshInvDisplay();
-  window.showToast('Sold ' + itemName + ' for ' + goldVal + ' gold!', 'success');
-  logActivity('💱', '<b>Converted</b> ' + itemName + ' → <b>' + goldVal + '🪙</b>.', '#c9a84c');
-};
-
-window._activeInvTab = "all"; // track active tab globally
-
-window.filterInv = function(btn, type) {
-  document.querySelectorAll(".inv-tab").forEach(t => t.classList.remove("active"));
-  btn.classList.add("active");
-  window._activeInvTab = type;
-  const all = window._allInvItems || [];
-  const filtered = type === "all" ? all : all.filter(item => getItemType(item.name) === type);
-  window.renderInventory(filtered);
-};
-
-// Re-render inventory respecting whatever tab is currently active
-window._refreshInvDisplay = function() {
-  const all = window._allInvItems || [];
-  const type = window._activeInvTab || "all";
-  // Exclude currently-equipped items from inventory display (they show in the equip panel)
-  const equippedWeapon = (window._charData?.equipment?.weapon || '').replace(/\s*\+\d+$/, '').trim().toLowerCase();
-  const equippedArmor  = (window._charData?.equipment?.armor  || '').replace(/\s*\+\d+$/, '').trim().toLowerCase();
-  // Only hide ONE instance of each equipped item — if a player owns 2x Abjuration but
-  // has one equipped, the second should still appear in inventory.
-  let _weaponHidden = false;
-  let _armorHidden  = false;
-  const withoutEquipped = all.filter(item => {
-    const base = (item.name || '').replace(/\s*\+\d+$/, '').trim().toLowerCase();
-    if (!_weaponHidden && equippedWeapon && base === equippedWeapon && getItemType(item.name) === 'equipment') {
-      _weaponHidden = true;
-      return false;
-    }
-    if (!_armorHidden && equippedArmor && base === equippedArmor && getItemType(item.name) === 'equipment') {
-      _armorHidden = true;
-      return false;
-    }
-    return true;
-  });
-  const filtered = type === "all" ? withoutEquipped : withoutEquipped.filter(item => getItemType(item.name) === type);
-  window.renderInventory(filtered);
-  // Keep trade.js in sync — it holds its own charData reference which goes stale after
-  // any inventory/equip/craft/market change. Push the current snapshot every time the
-  // display refreshes so the item picker always shows the live inventory.
-  if (window._charData && window.updateTradeCharData) {
-    // Pass a charData snapshot with the FILTERED inventory (equipped items excluded)
-    // so trade shows the same items as inventory — not the raw Firestore array.
-    window.updateTradeCharData({ ...window._charData, inventory: withoutEquipped });
-  }
-};
-
-async function _useItemInner(itemName, kind) {
-  if (!(_charData?.inventory || []).some(i => i.name === itemName)) return;
-
-  // Confirmations are only a speed bump in the browser — the SERVER re-checks everything
-  // (it owns the item, the effect size, the once-per-day rule and the cooldown).
-  if (itemName === 'Resurrection Potion') {
-    if (!_charData?.isDead) {
-      window.showToast('You are not dead. Save this for when you need it.', 'info');
-      return;
-    }
-    if (!await inkConfirm('Use your <b>Resurrection Potion</b>?<br><span style="font-size:0.85rem;color:var(--ash)">You will be instantly revived at full HP and Mana.</span>')) return;
-  } else if (itemName === 'Class Reset Potion') {
-    if (!await inkConfirm('Use <b>Class Reset Potion</b>?<br><span style="font-size:0.85rem;color:var(--ash)">Your class, skills, and stances will be cleared. Stat points earned are kept.</span>')) return;
-  } else if (itemName === 'Stat Reset Potion') {
-    if (!await inkConfirm('Use <b>Stat Reset Potion</b>?<br><span style="font-size:0.85rem;color:var(--ash)">All stats reset to 10. Your earned stat points are refunded for redistribution.</span>')) return;
-  } else if (itemName === 'Race Rebirth Potion') {
-    if (!await inkConfirm('Use <b>Race Rebirth Potion</b>?<br><span style="font-size:0.85rem;color:var(--ash)">Your race and racial attribute will be cleared. Choose a new race.</span>')) return;
-  } else if (itemName === 'Divine Shift Potion') {
-    if (!await inkConfirm('Use <b>Divine Shift Potion</b>?<br><span style="font-size:0.85rem;color:var(--ash)">Your deity will be cleared and Faith Level reset to 0. Choose a new deity.</span>')) return;
-  }
-
-  // The SERVER removes one item and applies the effect in a single transaction.
-  const res = await _itemAction('useItem', { name: itemName, kind });
-
-  // Adopt the authoritative numbers (battle-safe: refreshCharData keeps live battle HP/mana/inventory).
-  const _idle = !_autoBattleRunning && document.getElementById('battle-arena')?.style.display === 'none';
-  await refreshCharData();
-  if (!_idle) {
-    // mid-battle the on-screen inventory is kept as-is, so take the used item off it here
-    const localInv = (_charData.inventory || []).map(i => ({ ...i }));
-    const li = localInv.findIndex(i => i.name === itemName);
-    if (li !== -1) { if ((localInv[li].qty ?? 1) > 1) localInv[li].qty--; else localInv.splice(li, 1); }
-    _charData.inventory = localInv;
-  }
-  window._allInvItems = _charData.inventory || [];
-
-  // ── effects that open a follow-up screen ──
-  if (res.effect === 'resurrect') {
-    const banner   = document.getElementById('battle-dead-banner');
-    const zoneArea = document.getElementById('battle-zone-select');
-    if (banner)   banner.style.display   = 'none';
-    if (zoneArea) zoneArea.style.display = 'block';
-    updateZoneLocks();
-    _syncAllDisplays(_charData);
-    window._refreshInvDisplay();
-    window.showToast('💀➡️✨ Resurrection Potion used — you have returned!', 'success');
-    logActivity('💀', `Used a <b>Resurrection Potion</b> and returned from death.`, '#c9a84c');
-    return;
-  }
-  if (res.effect === 'classReset') {
-    _syncAllDisplays(_charData); window._refreshInvDisplay();
-    logActivity('⚗️', 'Used a <b>Class Reset Potion</b>. Class cleared — choosing again.', '#c9a84c');
-    openClassPickerModal();
-    return;
-  }
-  if (res.effect === 'statReset') {
-    _syncAllDisplays(_charData); window._refreshInvDisplay();
-    window.showToast(`🔄 Stat Reset! ${res.earnedPoints} stat points refunded.`, 'success');
-    logActivity('🔄', `Used a <b>Stat Reset Potion</b>. Stats reset to base, ${res.earnedPoints} points refunded.`, '#c9a84c');
-    if (typeof switchPanel === 'function') switchPanel('character');
-    return;
-  }
-  if (res.effect === 'raceReset') {
-    _syncAllDisplays(_charData); window._refreshInvDisplay();
-    logActivity('🌀', 'Used a <b>Race Rebirth Potion</b>. Race cleared — choosing again.', '#c9a84c');
-    openRacePickerModal();
-    return;
-  }
-  if (res.effect === 'deityReset') {
-    _syncAllDisplays(_charData); window._refreshInvDisplay();
-    logActivity('🔮', 'Used a <b>Divine Shift Potion</b>. Deity cleared, Faith reset to 0.', '#c9a84c');
-    openDeityPickerModal();
-    return;
-  }
-
-  // ── potions, buffs and food ──
-  let toastMsg = '';
-  if (res.effect === 'hp')            toastMsg = `Used ${itemName} — restored ${res.applied} HP (+${Math.round(res.pct*100)}% of max)`;
-  else if (res.effect === 'mana')     toastMsg = `Used ${itemName} — restored ${res.applied} Mana (+${Math.round(res.pct*100)}% of max)`;
-  else if (res.effect === 'expBuff')  toastMsg = `Used ${itemName} — +${res.pct}% EXP gain active for 3 hours!`;
-  else if (res.effect === 'luckBuff') toastMsg = `Used ${itemName} — +${res.pct}% Luck active for 3 hours!`;
-  else if (res.effect === 'food')     toastMsg = res.stat
-    ? `Consumed ${itemName} — +${Math.round(res.pct*100)}% ${res.stat.toUpperCase()} for ${res.dur} mins!`
-    : `Consumed ${itemName}`;
-
-  // Sync every display immediately
-  _syncAllDisplays(_charData);
-  window._refreshInvDisplay(); // re-render keeping the active tab filter
-
-  if (toastMsg) window.showToast(toastMsg, 'success');
-  await _incrementQuest(kind, 1);
-  logActivity('🧪', `Used <b>${itemName}</b>.`, '#888');
-  // Re-render potion strip if battle is active
-  if (document.getElementById('battle-arena')?.style.display !== 'none') _renderBattlePotionStrip();
-}
-
-// Wrapper: when the SERVER says the item is already gone (second tab, double
-// click), _consumeOne aborts the write before any effect is applied — tell the
-// player and resync instead of leaving a phantom item on screen.
-window.useItem = async function(itemName, kind) {
-  try {
-    return await _useItemInner(itemName, kind);
-  } catch (e) {
-    if (e && e.userAbort) {
-      window.showToast(e.message, 'error');
-      if (!_autoBattleRunning) { try { await refreshCharData(); } catch (_) {} }
-      window._refreshInvDisplay?.();
-      return;
-    }
-    throw e;
-  }
-};
+createConsumableActions({
+  getCharData: () => _charData, isAutoBattleRunning: () => _autoBattleRunning,
+  itemAction: _itemAction, inkConfirm, refreshCharData, syncAllDisplays: _syncAllDisplays,
+  logActivity, incrementQuest: _incrementQuest, renderBattlePotionStrip: _renderBattlePotionStrip,
+  updateZoneLocks, openClassPickerModal, openRacePickerModal, openDeityPickerModal,
+});
 
 // ═══════════════════════════════════════════════════
 //  DEITY INGREDIENTS
@@ -5527,24 +4781,21 @@ async function sendChat() {
     while ((match = mentionRegex.exec(text))) {
       mentionedNames.add(match[1].trim());
     }
-    // Load all player names and UIDs (excluding self)
+    // Look up only the named players instead of reading every character.
     try {
-      const snap = await getDocs(collection(db, "characters"));
-      const nameToUid = {};
-      snap.forEach(d => {
-        const data = d.data();
-        if (data.uid && data.name && data.uid !== _uid) {
-          nameToUid[data.name.trim()] = data.uid;
-        }
-      });
-      // For each mentioned name, increment their mentions count
-      for (const name of mentionedNames) {
-        const uid = nameToUid[name];
-        if (uid) {
-          const mentionRef = doc(db, "mentions", uid);
-          await setDoc(mentionRef, { count: increment(1), lastUpdated: serverTimestamp() }, { merge: true });
-        }
+      const matches = await Promise.all([...mentionedNames].map(name =>
+        getDocs(query(collection(db, "characters"), where("name", "==", name)))
+      ));
+      const recipients = new Set();
+      for (const snap of matches) {
+        snap.forEach(d => {
+          const data = d.data();
+          if (data.uid && data.uid !== _uid) recipients.add(data.uid);
+        });
       }
+      await Promise.all([...recipients].map(uid =>
+        setDoc(doc(db, "mentions", uid), { count: increment(1), lastUpdated: serverTimestamp() }, { merge: true })
+      ));
     } catch (e) {
       console.warn("[Mentions] Failed to process mentions:", e);
     }
@@ -6183,1194 +5434,14 @@ function startEditMsg(docId, colPath, btn) {
 }
 window.startEditMsg = startEditMsg;
 
-// ═══════════════════════════════════════════════════
-//  MARKETPLACE
-// ═══════════════════════════════════════════════════
-async function buyItem({ name, qty = 1, price }) {
-  const errEl = document.getElementById("buy-error");
-  errEl.textContent = "";
-  // Friendly pre-check only. The SERVER looks up the real price and checks the real
-  // gold balance (buyFromShop), so a tampered price here changes nothing.
-  const gold = _charData?.gold ?? 0;
-  if (price && gold < price * qty) { errEl.textContent = `Not enough gold. You have ${gold} coins.`; return; }
-
-  const btn = document.getElementById("btn-confirm-buy");
-  btn.disabled = true; btn.textContent = "BUYING...";
-
-  try {
-    // The server charges the gold and adds the item (with its unique id for gear) in one
-    // transaction. The browser no longer decides the price or writes gold/inventory here.
-    const res = (await httpsCallable(functions, "buyFromShop")({ itemName: name, qty })).data;
-
-    // Patch the live _charData from the server's answer. (refreshCharData deliberately keeps
-    // local gold/inventory during battle, so we apply the result directly, as before.)
-    _charData.gold = res.gold;
-    const inv = _charData.inventory || (_charData.inventory = []);
-    const given = res.item;
-    if (given.iid) {
-      inv.push({ ...given });
-    } else {
-      const ex = inv.find(i => i.name === given.name);
-      if (ex) ex.qty = (ex.qty || 0) + given.qty;
-      else inv.push({ ...given });
-    }
-
-    window._allInvItems = _charData?.inventory || [];
-    _syncAllDisplays(_charData);
-    window._refreshInvDisplay();
-    document.getElementById("buy-modal").style.display = "none";
-    window.showToast(`Purchased ${qty}x ${name}!`, "success");
-    const npcMsgEl = document.getElementById("npc-market-success-msg");
-    if (npcMsgEl) {
-      npcMsgEl.textContent = `Successfully bought ${qty}x ${name}!`;
-      npcMsgEl.style.display = "block";
-      setTimeout(() => npcMsgEl.style.display = "none", 5000);
-    }
-    logActivity('🛍️', `<b>Purchased</b> ${qty}x ${name} from the NPC shop for ${res.totalPrice}💰.`, '#a09080');
-  } catch(err) {
-    console.error(err);
-    const msg = err?.details?.message || err?.message;
-    errEl.textContent = (err?.code === 'functions/failed-precondition' || err?.code === 'functions/invalid-argument')
-      ? (msg || "Purchase failed.") : "Purchase failed. Try again.";
-    if (!_autoBattleRunning) { try { await refreshCharData(); _syncAllDisplays(_charData); } catch (_) {} }
-  } finally {
-    btn.disabled = false; btn.textContent = "BUY";
-  }
-}
-
-// ── Item stat preview modal ───────────────────────────────────────────────────
-window.openItemStatModal = function(name, enchantLevel) {
-  enchantLevel = parseInt(enchantLevel) || 0;
-  // Strip any +N suffix baked into the name by the Cloud Function before stat lookup
-  const baseName = name.replace(/\s*\+\d+$/, '');
-  const weaponStats = EQUIP_WEAPON_STATS[baseName];
-  const armorStats  = EQUIP_ARMOR_STATS[baseName];
-  const isEquip = weaponStats || armorStats;
-  const stats   = weaponStats || armorStats;
-
-  // Try to find the item in crafting recipes for full data (grade, requires)
-  let grade = '', recipeData = null;
-  for (const [g, items] of Object.entries(window.CANONICAL_EQUIP_RECIPES || {})) {
-    const found = items.find(i => i.name === baseName);
-    if (found) { grade = g; recipeData = found; break; }
-  }
-
-  // Try potion data
-  let potionData = null;
-  for (const items of Object.values(window.CANONICAL_POTION_RECIPES || {})) {
-    const found = items.find(i => i.name === baseName);
-    if (found) { potionData = found; break; }
-  }
-
-  // Try food data
-  let foodData = null;
-  for (const items of Object.values(window.CANONICAL_FOOD_RECIPES || {})) {
-    const found = items.find(i => i.name === baseName);
-    if (found) { foodData = found; break; }
-  }
-
-  const icon = recipeData?.icon || potionData?.icon || foodData?.icon || getItemIcon(baseName);
-
-  // Build stat lines for equipment
-  const STAT_LABELS = { str:'Strength', int:'Intelligence', def:'Defense', dex:'Dexterity', hp:'HP Bonus' };
-  const GRADE_COLOURS = { E:'#aaa', D:'#70c090', C:'#5b9fe0', B:'#c9a84c', A:'#b86fde', S:'#e05555' };
-  let bodyHtml = '';
-
-  if (isEquip && stats) {
-    // Enchant bonus: +1 to all stats per enchant level
-    const enchantBonus = enchantLevel > 0 ? enchantLevel : 0;
-    const statLines = Object.entries(stats)
-      .map(([k, v]) => {
-        const total = v + enchantBonus;
-        const bonusHtml = enchantBonus > 0
-          ? ` <span style="color:var(--gold);font-size:0.75em">(${v} + <span style="color:#c9a84c">+${enchantBonus}</span> = ${total})</span>`
-          : '';
-        return `<div class="istat-row"><span class="istat-label">${STAT_LABELS[k]||k.toUpperCase()}</span><span class="istat-val">+${total}${bonusHtml}</span></div>`;
-      }).join('');
-    const gradeLabel = grade
-      ? `<span style="font-family:var(--font-mono);font-size:0.6rem;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.05);color:${GRADE_COLOURS[grade]||'#aaa'};border:1px solid ${GRADE_COLOURS[grade]||'#aaa'}">GRADE ${grade}</span>`
-      : '';
-    const typeLabel = `<span style="font-family:var(--font-mono);font-size:0.6rem;color:var(--ash);text-transform:uppercase">${weaponStats?'Weapon':'Armor'}</span>`;
-    const enchantBadge = enchantLevel > 0
-      ? `<span style="font-family:var(--font-mono);font-size:0.6rem;padding:2px 8px;border-radius:4px;background:rgba(201,168,76,0.12);color:#c9a84c;border:1px solid rgba(201,168,76,0.3)">✨ +${enchantLevel} Enchanted</span>`
-      : `<span style="font-family:var(--font-mono);font-size:0.6rem;color:var(--ash)">Unenchanted</span>`;
-    const enchantNote = enchantLevel >= 5
-      ? `<div style="font-size:0.7rem;color:#c9a84c;margin-top:10px;font-style:italic">✨ Max enchantment reached (+5).</div>`
-      : `<div style="font-size:0.7rem;color:var(--ash);margin-top:10px;font-style:italic">✨ Can be enchanted up to +5 for additional stat bonuses.</div>`;
-    bodyHtml = `
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap">
-        ${typeLabel} ${gradeLabel} ${enchantBadge}
-      </div>
-      <div class="istat-grid">${statLines}</div>
-      ${enchantNote}`;
-  } else if (potionData) {
-    const usageRule = baseName.includes('Luck') || baseName.includes('EXP') || baseName.includes('Insight')
-      ? `<div style="font-size:0.7rem;color:#c9a84c;margin-top:8px;padding:6px 10px;background:rgba(201,168,76,0.08);border-radius:6px;border:1px solid rgba(201,168,76,0.2)">⚠️ Max 3 uses/day · Non-stackable · Each use lasts 1 hour</div>`
-      : '';
-    bodyHtml = `
-      <div class="istat-effect">${potionData.effect}</div>
-      ${usageRule}`;
-  } else if (foodData) {
-    bodyHtml = `
-      <div class="istat-effect">${foodData.effect}</div>
-      <div style="font-size:0.7rem;color:var(--ash);margin-top:6px">Grade: ${foodData.grade||'—'}</div>`;
-  } else {
-    bodyHtml = `<div style="color:var(--ash);font-size:0.85rem;font-style:italic">No stat data available for this item.</div>`;
-  }
-
-  const modal = document.getElementById('item-stat-modal');
-  document.getElementById('istat-icon').textContent  = icon;
-  document.getElementById('istat-name').textContent  = baseName;
-  document.getElementById('istat-body').innerHTML    = bodyHtml;
-  modal.style.display = 'flex';
-};
-window.closeItemStatModal = function() {
-  document.getElementById('item-stat-modal').style.display = 'none';
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// _getItemRarity(itemName) → 'Common' | 'Uncommon' | 'Rare' | 'Legendary' | 'Mythic'
-// Single source of truth for resource/food/potion rarity used across activity
-// logs, gather logs, listing brackets, and any other display that needs rarity.
-// Equipment is grade-based (E-S), not rarity — this covers resources & consumables.
-// ─────────────────────────────────────────────────────────────────────────────
-function _getItemRarity(itemName) {
-  if (!itemName) return 'Common';
-  const n = itemName.toLowerCase();
-
-  // ── Cooked food: look up grade from CANONICAL_FOOD_RECIPES ───────────────
-  if (window.CANONICAL_FOOD_RECIPES) {
-    for (const recipes of Object.values(window.CANONICAL_FOOD_RECIPES)) {
-      const found = recipes.find(r => r.name === itemName);
-      if (found?.grade) return found.grade;
-    }
-  }
-
-  // ── Potions: map by tier ──────────────────────────────────────────────────
-  if (n.includes('potion') || n.includes('elixir')) {
-    if (n.startsWith('greater')) return 'Rare';
-    if (n.startsWith('standard')) return 'Uncommon';
-    return 'Common'; // minor
-  }
-
-  // ── Mythic resources ──────────────────────────────────────────────────────
-  if (["aetherium","titan heart","eden's tear","cosmic leviathan","void orchid"].some(x => n.includes(x))) return 'Mythic';
-
-  // ── Legendary resources ───────────────────────────────────────────────────
-  if (["adamantium","titanium","dragon scales","cyclops eye","phoenix bloom","middlemist","celestial whale","black unagi","celestial fig","dragonfruit"].some(x => n.includes(x))) return 'Legendary';
-
-  // ── Rare resources ────────────────────────────────────────────────────────
-  if (["gold ore","palladium","mythril","shadow hide","spirit venison","drake meat","shadowfish","flamefish","ying koi","spirit herb","jade vine","ghost root","frost apples","ember fruit","spirit plum"].some(x => n.includes(x))) return 'Rare';
-  // gold (resource) — careful: "gold" substring hits "goldroot" and "goldfish" so match precisely
-  if (n === 'gold' || n === 'gold ore') return 'Rare';
-
-  // ── Uncommon resources ────────────────────────────────────────────────────
-  if (["silver","bronze","obsidian","marble","quartz","tough hide","fangs","fur","horns","claws","leather","silverfin","glowfish","spotted eel","coral snapper","red minnow","silverleaf","goldroot","nightshade","glowleaf","lotus","golden pears","moon grapes","sunfruit","crystal berries","bitter root"].some(x => n.includes(x))) return 'Uncommon';
-
-  // ── Common resources (explicit list — avoids false positives) ────────────
-  const COMMON = new Set([
-    // Mining
-    "iron","copper","tin","limestone","coal",
-    // Foraging
-    "blueberries","apples","garlic","mushroom","melons",
-    // Angling
-    "trout","carp","catfish","sardine","pufferfish",
-    // Herbalist
-    "mint leaves","basil sprigs","wild herbs","soft bark","wood",
-    // Hunter
-    "raw meat","tough hide","bone fragments","feathers","animal fat",
-  ]);
-  if (COMMON.has(n)) return 'Common';
-
-  return 'Common'; // fallback
-}
-window._getItemRarity = _getItemRarity;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// _getMarketClass(item) → 'Resources' | 'Weapons' | 'Armor' | 'Food'
-// Automatically classifies a listable item into a Player Market category so
-// listings can be grouped/sorted (and so the seller's chosen item is auto-tagged
-// at listing time — the player never has to pick a class themselves).
-// Only called for items that already pass _getListingBracket (i.e. listable).
-// ─────────────────────────────────────────────────────────────────────────────
-window._getMarketClass = function(item) {
-  if (!item) return 'Resources';
-  const itemType = getItemType(item.name);
-  const baseName = (item.name || '').replace(/\s*\+\d+$/, '').trim();
-
-  if (itemType === 'equipment') {
-    if (ALL_WEAPON_NAMES.includes(baseName)) return 'Weapons';
-    if (ALL_ARMOR_NAMES.includes(baseName))  return 'Armor';
-    // Fallback: item.type set at acquisition time (weapon/armor)
-    if (item.type === 'weapon') return 'Weapons';
-    if (item.type === 'armor')  return 'Armor';
-    return 'Weapons';
-  }
-
-  if (itemType === 'consumable') {
-    // Non-potion consumables that reach here are cooked food (potions are blocked)
-    return 'Food';
-  }
-
-  // Materials / resources
-  return 'Resources';
-};
-
-// Returns { minP, maxP, blocked } for a given inventory item — used by the sell modal UI
-// to show the price range hint before the player enters an amount.
-window._getListingBracket = function(item) {
-  // ─────────────────────────────────────────────────────────────────────────
-  // Market listing rules — only three item classes may be listed:
-  //   1. Resources / raw materials   (by rarity)
-  //   2. Unenchanted equipment        (by grade E–S)
-  //   3. Cooked food                  (by recipe grade)
-  //
-  // Potions, quest/ascension items, and enchanted or merged equipment
-  // are permanently blocked.  Returns { blocked, reason } or { minP, maxP }.
-  // ─────────────────────────────────────────────────────────────────────────
-  if (!item) return null;
-  const n        = item.name.toLowerCase();
-  const itemType = getItemType(item.name);
-
-  // ── Blocked: quest / ascension items ─────────────────────────────────────
-  if (itemType === 'quest') {
-    return { blocked: true, reason: 'Quest and advancement materials cannot be listed on the market.' };
-  }
-
-  // ── Blocked: potions and elixirs ─────────────────────────────────────────
-  const POTION_NAMES = [
-    "Minor HP Potion","Standard HP Potion","Greater HP Potion",
-    "Minor Mana Potion","Standard Mana Potion","Greater Mana Potion",
-    "Minor Luck Potion","Standard Luck Potion","Greater Luck Potion",
-    "Minor EXP Potion","Standard EXP Potion","Greater EXP Potion",
-    "Stat Reset Potion","Class Reset Potion","Resurrection Potion",
-    "Companion Change Potion","Race Rebirth Potion","Divine Shift Potion",
-  ];
-  if (itemType === 'consumable' && (
-    POTION_NAMES.includes(item.name) || ["potion","elixir"].some(x => n.includes(x))
-  )) {
-    return { blocked: true, reason: 'Potions cannot be listed on the market.' };
-  }
-
-  // ── Blocked: enchanted or merged equipment ───────────────────────────────
-  if (itemType === 'equipment') {
-    const enchLvl = item.enchantLevel || (parseInt((item.name || '').match(/\+(\d+)$/)?.[1]) || 0);
-    if (enchLvl > 0) {
-      return { blocked: true, reason: 'Enchanted or merged equipment cannot be listed. Only base (unenchanted) gear may be sold.' };
-    }
-  }
-
-  // ── Price brackets ────────────────────────────────────────────────────────
-  // Raw resources / gathered materials — tiered by rarity
-  const RESOURCE_BRACKETS = {
-    Common:    [50,    100],
-    Uncommon:  [250,   300],
-    Rare:      [1400,  1500],
-    Legendary: [4000,  5000],
-    Mythic:    [13000, 15000],
-  };
-  // Cooked food — tiered by recipe grade
-  const FOOD_BRACKETS = {
-    Common:    [1560,  1600],
-    Uncommon:  [3380,  3500],
-    Rare:      [11960, 13000],
-    Legendary: [37180, 40000],
-    Mythic:    [74390, 80000],
-  };
-  // Equipment — tiered by item grade (unenchanted only, enforced above)
-  // Prices derived from: Crafting Fee + Max Material Cost + 30% profit + range rounding
-  const EQUIP_BRACKETS = {
-    E: [4550,    5000],
-    D: [20410,   23000],
-    C: [110760,  120000],
-    B: [1347450, 1500000],
-    A: [4173000, 5000000],
-    S: [8645000, 10000000],
-  };
-
-  let minP, maxP;
-
-  if (itemType === 'equipment') {
-    const g = item.grade || window._resolveEquipGrade(item.name);
-    [minP, maxP] = EQUIP_BRACKETS[g] || EQUIP_BRACKETS['E'];
-
-  } else if (itemType === 'consumable') {
-    // Non-potion consumable → cooked food; resolve grade from recipe registry
-    let foodGrade = 'Common';
-    if (window.CANONICAL_FOOD_RECIPES) {
-      for (const recipes of Object.values(window.CANONICAL_FOOD_RECIPES)) {
-        const found = recipes.find(r => r.name === item.name);
-        if (found?.grade) { foodGrade = found.grade; break; }
-      }
-    }
-    [minP, maxP] = FOOD_BRACKETS[foodGrade] || FOOD_BRACKETS['Common'];
-
-  } else {
-    // Raw material / resource — detect rarity from stored field or item name
-    let rarity = item.rarity || 'Common';
-    if (!item.rarity) rarity = _getItemRarity(item.name);
-    [minP, maxP] = RESOURCE_BRACKETS[rarity] || RESOURCE_BRACKETS['Common'];
-  }
-
-  return { minP, maxP, blocked: false };
-};
-
-// ── Sell dropdown: alphabetical + search ─────────────────────────────────────
-// The sell modal's <select> is filled elsewhere with option values = index into
-// window._allInvItems (sellItem reads it that way). This keeps every option's value
-// untouched and only (a) sorts the options A-Z and (b) adds a search box above them.
-(function _enhanceSellDropdown() {
-  let tries = 0;
-  const attach = () => {
-    const sel = document.getElementById('sell-item-select');
-    if (!sel) { if (++tries < 40) setTimeout(attach, 500); return; }
-    if (sel.dataset.sortSearch) return;
-    sel.dataset.sortSearch = '1';
-
-    const search = document.createElement('input');
-    search.type = 'text';
-    search.id = 'sell-item-search';
-    search.placeholder = 'Search your items…';
-    search.autocomplete = 'off';
-    search.className = sel.className;
-    search.style.cssText = 'width:100%;box-sizing:border-box;margin-bottom:8px;' +
-      (sel.className ? '' : 'padding:10px;background:var(--ink3);color:var(--text);border:1px solid var(--border);border-radius:6px;');
-    sel.parentNode.insertBefore(search, sel);
-
-    const noMatch = document.createElement('option');
-    noMatch.disabled = true;
-    noMatch.textContent = 'No matching items';
-
-    let phNode = null;   // the "Choose from inventory..." placeholder option
-    let master = [];     // real option elements, sorted A-Z
-    const obs = new MutationObserver(() => onBuilderFill());
-
-    function renderList() {
-      obs.disconnect();
-      const q = search.value.trim().toLowerCase();
-      const keep = master.filter(o => !q || o.textContent.toLowerCase().includes(q));
-      const prev = sel.value;
-      while (sel.firstChild) sel.removeChild(sel.firstChild);
-      if (phNode) sel.appendChild(phNode);
-      keep.forEach(o => sel.appendChild(o));
-      if (q && !keep.length) sel.appendChild(noMatch);
-      sel.value = keep.some(o => o.value === prev) ? prev : '';
-      // while searching, show matches as an open list so they are visible as you type
-      if (q) sel.size = Math.min(8, keep.length + 1 + (keep.length ? 0 : 1));
-      else sel.removeAttribute('size');
-      obs.takeRecords();
-      obs.observe(sel, { childList: true });
-      if (sel.value !== prev) sel.dispatchEvent(new Event('change'));
-    }
-
-    function onBuilderFill() {
-      obs.disconnect();
-      const opts = Array.from(sel.options);
-      phNode = opts.find(o => o.value === '') || null;
-      master = opts.filter(o => o.value !== '' && o !== noMatch);
-      master.sort((a, b) => a.textContent.trim().localeCompare(b.textContent.trim(), undefined, { sensitivity: 'base', numeric: true }));
-      search.value = '';
-      renderList();
-    }
-
-    search.addEventListener('input', renderList);
-    if (sel.options.length > 1) onBuilderFill(); else obs.observe(sel, { childList: true });
-  };
-  attach();
-})();
-// ── end sell dropdown ────────────────────────────────────────────────────────
-
-async function sellItem() {
-  console.log('[DEBUG] sellItem called');
-  const errEl = document.getElementById("sell-error");
-  const selEl = document.getElementById("sell-item-select");
-  const qtyEl = document.getElementById("sell-qty");
-  const priceEl = document.getElementById("sell-price");
-  const btn = document.querySelector('#sell-modal .btn-primary[onclick="confirmSell()"]');
-  errEl.textContent = "";
-
-  const idx   = parseInt(selEl.value);
-  const qty   = parseInt(qtyEl.value);
-  const price = parseInt(priceEl.value);
-  const item  = window._allInvItems[idx];
-
-  if (!item)      { errEl.textContent = "Select an item.";               return; }
-  if (!qty||qty<1){ errEl.textContent = "Enter a valid quantity.";        return; }
-  if (!price||price<1){ errEl.textContent = "Enter a valid price.";       return; }
-  if (qty > item.qty){ errEl.textContent = "Not enough of that item.";    return; }
-
-  // ── Listing type restriction + price bracket (delegate to _getListingBracket) ──
-  // Only resources, unenchanted equipment, and cooked food may be listed.
-  const bracket = window._getListingBracket(item);
-  if (!bracket) { errEl.textContent = "Unable to determine listing price for this item."; return; }
-  if (bracket.blocked) { errEl.textContent = bracket.reason || "This item cannot be listed on the market."; return; }
-  const { minP, maxP } = bracket;
-  if (price < minP || (maxP !== Infinity && price > maxP)) {
-    const rangeLabel = maxP === Infinity
-      ? `at least ${minP.toLocaleString()} coins`
-      : `between ${minP.toLocaleString()} and ${maxP.toLocaleString()} coins`;
-    errEl.textContent = `Price for this item must be ${rangeLabel}.`;
-    return;
-  }
-
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "LISTING...";
-  }
-  try {
-    const marketClass = window._getMarketClass ? window._getMarketClass(item) : 'Resources';
-    // The SERVER removes the items from the real inventory and creates the listing in one
-    // atomic step (clients can no longer write marketListings directly). Equipped gear is
-    // unequipped server-side and the full item (iid / grade) travels with the listing.
-    await httpsCallable(functions, "createListing")({
-      listings: [{
-        name: item.name, iid: item.iid || "", qty, pricePerUnit: price,
-        marketClass, itemIcon: getItemIcon(item.name),
-      }],
-    });
-    await refreshCharData();
-    window._allInvItems = _charData?.inventory || [];
-    _syncAllDisplays(_charData);
-    window._refreshInvDisplay?.();
-
-    window.showToast(`${item.name} listed for ${price} coins each.`, "success");
-    logActivity('🏪', `<b>Listed on Market:</b> ${item.name} × ${qty} @ ${price}💰 each.`, '#c9a84c');
-    await _incrementQuest("listing", 1);
-    document.getElementById("sell-modal").style.display = "none";
-    loadPlayerListings();
-  } catch(err) {
-    console.error(err);
-    errEl.textContent = (err?.message && !/^internal$/i.test(err.message)) ? err.message : "Failed to list item. Try again.";
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "LIST FOR SALE";
-    }
-  }
-}
-
-// Ensure this is defined before any calls
-window.renderPlayerMarketListings = function() {
-  const container = document.getElementById("player-listings");
-  if (!container) return;
-  const search    = (document.getElementById("market-search-input")?.value || "").toLowerCase();
-  const classSel  = document.getElementById("market-class-filter")?.value || "";
-  const viewSel   = document.getElementById("market-view-filter")?.value || "all";
-  const showMine  = viewSel === "mine";
-
-  let listings = showMine
-    ? (window._myMarketListings || [])
-    : (window._allMarketListings || []);
-
-  if (search) {
-    listings = listings.filter(l => l.itemName.toLowerCase().includes(search));
-  }
-  if (classSel) {
-    listings = listings.filter(l => (l.marketClass || window._classifyExistingListing?.(l)) === classSel);
-  }
-
-  if (!listings.length) {
-    container.innerHTML = `<div class="listing-empty">${showMine ? "You have no listings yet." : "No items found."}</div>`;
-    return;
-  }
-  container.innerHTML = "";
-  let displayedAny = false;
-  listings.forEach(l => {
-    // In the general browse view, sold-out listings are hidden (nothing left to buy)
-    // but they are NEVER deleted — they remain in Firestore and still show up
-    // under "My Listings" so sellers can see their full listing history.
-    if (!showMine && l.qty <= 0) return;
-    displayedAny = true;
-    const el = document.createElement("div");
-    el.className = "listing-card";
-    const hasStatView = (l.itemType === 'weapon' || l.itemType === 'armor' || l.itemType === 'consumable' || l.itemType === 'equipment');
-    const viewBtn = hasStatView
-      ? `<button class="vendor-buy-btn" style="margin-bottom:4px;width:100%" onclick="openItemStatModal('${l.itemName.replace(/'/g,"\\'")}')">VIEW STATS</button>`
-      : '';
-    let buyBtn;
-    if (l.sellerUid === _uid) {
-      buyBtn = (l.qty > 0)
-        ? `<button class="vendor-buy-btn" style="width:100%" onclick="window._cancelListing('${l.id}')">CANCEL LISTING</button>`
-        : `<button class="vendor-buy-btn" style="opacity:0.5;cursor:not-allowed;width:100%">${l.cancelled ? 'Cancelled' : 'Sold Out'}</button>`;
-    } else if (l.qty <= 0) {
-      buyBtn = `<button class="vendor-buy-btn" style="opacity:0.5;cursor:not-allowed;width:100%">Sold Out</button>`;
-    } else {
-      buyBtn = `<button class="vendor-buy-btn" style="width:100%" onclick="window._buyListing('${l.id}','${l.itemName}','${l.itemIcon}',${l.pricePerUnit},'${l.itemType}',${l.qty})">BUY</button>`;
-    }
-    const cls = l.marketClass || window._classifyExistingListing?.(l) || 'Resources';
-    el.innerHTML = `
-      <div class="listing-item-icon">${l.itemIcon && l.itemIcon !== '📦' ? l.itemIcon : getItemIcon(l.itemName)}</div>
-      <div class="listing-item-name">${l.itemName}</div>
-      <div class="listing-item-class" style="font-family:var(--font-mono);font-size:0.6rem;letter-spacing:0.1em;color:var(--gold-dim);text-transform:uppercase;margin:2px 0">${cls}</div>
-      <div class="listing-item-qty">Qty: ${l.qty}</div>
-      <div class="listing-price">${l.pricePerUnit} 🪙 <span class="listing-price-sub">per unit</span></div>
-      <div class="listing-seller">by ${l.sellerName}</div>
-      <div style="margin-top:8px">${viewBtn}${buyBtn}</div>`;
-    container.appendChild(el);
-  });
-  if (!displayedAny) {
-    container.innerHTML = `<div class="listing-empty">${showMine ? "You have no listings yet." : "No items found."}</div>`;
-  }
-};
-
-// Best-effort classification for listings created before marketClass was tracked —
-// derives the category from itemType/name so old listings still sort correctly.
-window._classifyExistingListing = function(l) {
-  if (!l) return 'Resources';
-  if (l.itemType === 'weapon') return 'Weapons';
-  if (l.itemType === 'armor')  return 'Armor';
-  if (l.itemType === 'equipment') {
-    if (ALL_WEAPON_NAMES.includes(l.itemName)) return 'Weapons';
-    if (ALL_ARMOR_NAMES.includes(l.itemName))  return 'Armor';
-    return 'Weapons';
-  }
-  if (l.itemType === 'consumable') return 'Food';
-  return 'Resources';
-};
-
-window.filterPlayerMarketListings = function() {
-  window.renderPlayerMarketListings();
-};
-
-async function loadPlayerListings() {
-  const container = document.getElementById("player-listings");
-  if (!container) return;
-  // Hide old alert if it exists (for backward compatibility)
-  const oldAlert = document.getElementById("market-success-msg");
-  if (oldAlert) oldAlert.style.display = "none";
-  container.innerHTML = `<div class="listing-empty">Loading listings...</div>`;
-
-  try {
-    // FIXED: previously capped at limit(100) ordered by listedAt desc — once 100+
-    // newer listings existed, a player's older (still-active, unsold) listing would
-    // fall outside the window and silently vanish from the market even though the
-    // Firestore doc still existed. We now pull a much larger window so active
-    // listings are effectively never hidden by recency, AND we separately fetch
-    // the current player's own listings (any age, any qty) so sellers can always
-    // find their listings under "My Listings" regardless of how long they've been up.
-    const q    = query(collection(db, "marketListings"), orderBy("listedAt","desc"), limit(1000));
-    const mineQ = query(collection(db, "marketListings"), where("sellerUid","==", _uid));
-
-    const [snap, mineSnap] = await Promise.all([getDocs(q), getDocs(mineQ)]);
-
-    window._allMarketListings = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-    // Merge: ensure the player's own listings are present even if they fell
-    // outside the general 1000-item window, then sort by listedAt desc.
-    const merged = new Map(window._allMarketListings.map(l => [l.id, l]));
-    mineSnap.docs.forEach(d => {
-      const data = { id: d.id, ...d.data() };
-      merged.set(d.id, data);
-    });
-    window._allMarketListings = Array.from(merged.values()).sort((a, b) => {
-      const at = a.listedAt?.toMillis ? a.listedAt.toMillis() : 0;
-      const bt = b.listedAt?.toMillis ? b.listedAt.toMillis() : 0;
-      return bt - at;
-    });
-
-    window._myMarketListings = mineSnap.docs
-      .map(d => ({ id: d.id, ...d.data() }))
-      .sort((a, b) => {
-        const at = a.listedAt?.toMillis ? a.listedAt.toMillis() : 0;
-        const bt = b.listedAt?.toMillis ? b.listedAt.toMillis() : 0;
-        return bt - at;
-      });
-
-    window.renderPlayerMarketListings();
-  } catch(err) {
-    console.error(err);
-    container.innerHTML = `<div class="listing-empty">Failed to load listings.</div>`;
-  }
-}
-
-window._cancelListing = async (listingId) => {
-  if (!listingId) return;
-  if (!confirm("Cancel this listing and return the unsold items to your inventory?")) return;
-  try {
-    const res = await httpsCallable(functions, "cancelListing")({ listingId });
-    await refreshCharData();
-    window._allInvItems = _charData?.inventory || [];
-    _syncAllDisplays(_charData);
-    window._refreshInvDisplay?.();
-    window.showToast(`Listing cancelled. ${res?.data?.returned ?? ''} returned to your inventory.`, "success");
-  } catch (e) {
-    console.error("[_cancelListing]", e);
-    window.showToast(e?.message || "Could not cancel the listing.", "error");
-  }
-  loadPlayerListings();
-};
-
-window._buyListing = async (listingId, name, icon, price, type, maxQty) => {
-  openBuyModal(name, icon, price, type, maxQty);
-  window._buyItem = async (target) => {
-    const errEl = document.getElementById("buy-error");
-    errEl.textContent = "";
-    const gold = _charData?.gold ?? 0;
-    const qty = target.qty || 1;
-    const totalPrice = target.price * qty;
-
-    if (gold < totalPrice) { errEl.textContent = `Not enough gold. You have ${gold} coins.`; return; }
-    if (!listingId) { errEl.textContent = "Invalid listing. Please refresh the market."; return; }
-
-    const btn = document.getElementById("btn-confirm-buy");
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "BUYING...";
-    }
-
-    try {
-      // Call the secure Cloud Function
-      const fnBuyListing = httpsCallable(functions, "buyListing");
-      const result = await fnBuyListing({ listingId, qty });
-
-      // Pull authoritative gold/inventory straight from the server (no optimistic guess)
-      await refreshCharData();
-      window._allInvItems = _charData?.inventory || [];
-      _syncAllDisplays(_charData);
-      window._refreshInvDisplay?.();
-      document.getElementById("buy-modal").style.display = "none";
-
-      window.showToast(`Purchased ${qty}x ${target.name}!`, "success");
-      logActivity('🛍️', `<b>Bought</b> ${qty}x ${target.name} from the Player Market for ${totalPrice}💰.`, '#a09080');
-      const playerMsgEl = document.getElementById("player-market-success-msg");
-      if (playerMsgEl) {
-        playerMsgEl.textContent = `Successfully bought ${qty}x ${target.name}!`;
-        playerMsgEl.style.display = "block";
-        setTimeout(() => playerMsgEl.style.display = "none", 5000);
-      }
-      // Refresh market so the purchased listing updates
-      loadPlayerListings();
-    } catch(e) {
-      console.error("[_buyListing] Cloud Function error:", e);
-      // Surface the actual error message from the Cloud Function
-      const msg = e?.details?.message || e?.message || String(e);
-      errEl.textContent = `Purchase failed: ${msg}`;
-      // Also reload market in case listing is stale (e.g. already sold)
-      loadPlayerListings();
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "BUY";
-      }
-    }
-  };
-};
-
-// ═══════════════════════════════════════════════════
-//  QUEST SYSTEM (Daily + Story)
-//  (Faction Quests handled in Faction panel; World Dev quests removed)
-// ═══════════════════════════════════════════════════
-
-// ── Daily quest config ──
-const DAILY_QUESTS = {
-  hunter:   { target: 20, label: "Hunter's Routine",  reward: { xp:10,  gold:50,  item:{ name:"Iron",        qty:1 } } },
-  gatherer: { target: 20, label: "Gatherer's Duty",   reward: { xp:10,  gold:50,  item:{ name:"Minor HP Potion", qty:1 } } },
-  market:   { target: 5,  label: "Market Hustle",     reward: { xp:10,  gold:60,  item:{ name:"Herb Fish Soup",  qty:1 } } },
-  potions:  { target: 2,  label: "Prepared Mind",     reward: { xp:10,  gold:50,  item:{ name:"Iron",        qty:1 } } },
-  food:     { target: 2,  label: "Gusto",             reward: { xp:10,  gold:50,  item:{ name:"Minor HP Potion", qty:1 } } },
-  explorer: { target: 3,  label: "Explorer's Path",   reward: { xp:20,  gold:80,  item:{ name:"Iron",        qty:2 } } },
-  slayer:   { target: 5,  label: "Combat Drills",     reward: { xp:20,  gold:100, item:{ name:"Dragon Scales",   qty:2 } } },
-};
-const DAILY_BONUS = { gold: 200 };
-
-// ── Story quest config ──
-const STORY_QUESTS = [];
-
-// ── In-memory state ──
-window._questProgress   = {};
-window._completedQuests = new Set();
-window._bonusClaimed    = false;
-window._storyProgress   = {};
-if (!window._storyQuestDone) window._storyQuestDone = {}; // in-memory session guard — never persisted
-
-// ── Helpers ──
-function _getDailyProgress(id) {
-  const p = window._questProgress[id];
-  if (id === "explorer") return p instanceof Set ? p.size : 0;
-  return p || 0;
-}
-
-function _renderQuestProgress() {
-  Object.keys(DAILY_QUESTS).forEach(id => {
-    const q    = DAILY_QUESTS[id];
-    const prog = _getDailyProgress(id);
-    const done = window._completedQuests.has(id);
-    const item = document.querySelector(`[data-quest="${id}"]`);
-    if (!item) return;
-    let label = item.querySelector(".dq-progress");
-    if (!label) {
-      label = document.createElement("div");
-      label.className = "dq-progress";
-      item.querySelector(".dq-info").appendChild(label);
-    }
-    label.textContent = done ? "✓ Complete" : `${prog} / ${q.target}`;
-    label.style.color = done ? "var(--gold)" : "var(--text-dim)";
-    if (done) item.classList.add("completed");
-  });
-}
-
-// Track active tab: 'active' | 'completed' | 'closed'
-if (!window._sqActiveTab) window._sqActiveTab = 'active';
-
-function _renderStoryQuests() {
-  const container = document.getElementById('story-quests-list');
-  if (!container) return;
-  // Preserve which quest bodies are currently open so a re-render doesn't slam them shut
-  const _openIds = new Set();
-  container.querySelectorAll('.sq-item').forEach(el => {
-    const body = el.querySelector('.sq-body');
-    if (body && body.style.display !== 'none') _openIds.add(el.dataset.questId);
-  });
-  container.innerHTML = '';
-
-  if (!STORY_QUESTS.length) {
-    container.innerHTML = '<div class="story-quest-empty">No story quests yet.</div>';
-    return;
-  }
-
-  const now = Date.now();
-
-  // Classify each quest into its bucket
-  const buckets = { active: [], completed: [], closed: [] };
-  STORY_QUESTS.forEach(q => {
-    const sp   = window._storyProgress[q.id] || { count: 0, done: false, locations: new Set() };
-    const done = sp.done;
-    // Re-check expiry live (timer may have run out since load)
-    const isExpired = q.expiresAt && q.expiresAt.getTime() < now;
-    const isClosed  = q.status === 'closed' || isExpired;
-    if (done) {
-      buckets.completed.push(q);
-    } else if (isClosed) {
-      buckets.closed.push(q);
-    } else {
-      buckets.active.push(q);
-    }
-  });
-
-  // ── Tab bar ──────────────────────────────────────────
-  const counts = {
-    active:    buckets.active.length,
-    completed: buckets.completed.length,
-    closed:    buckets.closed.length,
-  };
-  const tabBar = document.createElement('div');
-  tabBar.className = 'sq-tab-bar';
-  ['active','completed','closed'].forEach(tab => {
-    const btn = document.createElement('button');
-    btn.className = `sq-tab${window._sqActiveTab === tab ? ' sq-tab--on' : ''}`;
-    btn.dataset.tab = tab;
-    btn.innerHTML = `${tab.charAt(0).toUpperCase()+tab.slice(1)} <span class="sq-tab-count">${counts[tab]}</span>`;
-    btn.onclick = () => { window._sqActiveTab = tab; _renderStoryQuests(); };
-    tabBar.appendChild(btn);
-  });
-  container.appendChild(tabBar);
-
-  // ── Quest list for current tab ───────────────────────
-  const list = buckets[window._sqActiveTab];
-  if (!list.length) {
-    const empty = document.createElement('div');
-    empty.className = 'story-quest-empty';
-    const labels = { active: 'No active story quests.', completed: 'No completed quests yet.', closed: 'No closed quests.' };
-    empty.textContent = labels[window._sqActiveTab];
-    container.appendChild(empty);
-    return;
-  }
-
-  list.forEach(q => {
-    const sp      = window._storyProgress[q.id] || { count: 0, done: false, locations: new Set() };
-    const prog    = q.type === "locations" ? (sp.locations instanceof Set ? sp.locations.size : sp.count) : sp.count;
-    const done    = sp.done;
-    const isExpired = q.expiresAt && q.expiresAt.getTime() < now;
-    const isClosed  = q.status === 'closed' || isExpired;
-    const pct     = Math.min(100, Math.round((prog / q.target) * 100));
-    const isDismissed = window._dismissedStoryQuests.has(q.id);
-    if (isDismissed) return; // player deleted it from their view
-
-    // Build expiry label
-    let expiryHtml = '';
-    if (q.expiresAt) {
-      if (isClosed) {
-        expiryHtml = `<span class="sq-expiry sq-expiry--expired">⏱ Expired ${q.expiresAt.toLocaleString()}</span>`;
-      } else {
-        expiryHtml = `<span class="sq-expiry">⏱ Expires ${q.expiresAt.toLocaleString()}</span>`;
-      }
-    }
-
-    const descHtml = (q.desc||"").split(/\n+/).map(p => p ? `<p style='margin:0 0 8px 0'>${p}</p>` : '').join('');
-
-    // Delete button — only for completed and closed tabs
-    const canDelete = done || isClosed;
-    const deleteBtn = canDelete
-      ? `<button class="sq-delete-btn" title="Dismiss from your view" onclick="event.stopPropagation();window._dismissStoryQuest('${q.id}')">✕ Dismiss</button>`
-      : '';
-
-    // Status badge
-    let badge = '';
-    if (done)           badge = `<span class="sq-badge sq-badge--completed">✓ Completed</span>`;
-    else if (q.lockedOut) badge = `<span class="sq-badge sq-badge--closed">🔒 Claimed</span>`;
-    else if (isClosed)    badge = `<span class="sq-badge sq-badge--closed">✕ Closed</span>`;
-    else                  badge = `<span class="sq-badge sq-badge--active">● Active</span>`;
-
-    const el = document.createElement('div');
-    el.className = `story-quest-item sq-item${done ? ' sq-item--completed' : isClosed ? ' sq-item--closed' : ''}`;
-    el.dataset.questId = q.id;
-
-    el.innerHTML = `
-      <div class="sq-header" onclick="window._toggleSqItem(this)">
-        <div class="sq-header-left">
-          ${badge}
-          <span class="sq-title">${q.title}</span>
-        </div>
-        <div class="sq-header-right">
-          ${deleteBtn}
-          <span class="sq-chevron">▾</span>
-        </div>
-      </div>
-      <div class="sq-body" style="display:none">
-        <div class="dq-desc">${descHtml}</div>
-        ${q.objectives && q.objectives.length ? `
-        <ul class="sq-objectives">
-          ${q.objectives.map(obj => `<li class="sq-objective-item">📌 ${obj}</li>`).join('')}
-        </ul>` : ''}
-        ${expiryHtml}
-        ${q.lockedOut ? `<div class="sq-closed-note">🔒 This quest has already been claimed by another player.</div>` : !isClosed ? (() => {
-          const sub = window._questSubmissions?.[q.id];
-          if (done) {
-            return `<div class="dq-progress" style="color:var(--gold)">✓ Complete — Reward claimed</div>`;
-          } else if (sub === 'approved') {
-            return `<div class="dq-progress" style="color:var(--gold)">✓ Approved by deity</div>`;
-          } else if (sub === 'pending') {
-            return `<div class="sq-pending-note">⏳ Awaiting deity approval…</div>`;
-          } else if (sub === 'rejected') {
-            return `<div class="sq-rejected-note">✕ Submission rejected — check your notifications for details.</div>
-                    <button class="sq-submit-btn" onclick="event.stopPropagation();window._submitQuestForReview('${q.id}','${q.title.replace(/'/g,"\\'").replace(/"/g,'&quot;')}')">↩ Resubmit</button>`;
-          } else {
-            return `<button class="sq-submit-btn" onclick="event.stopPropagation();window._submitQuestForReview('${q.id}','${q.title.replace(/'/g,"\\'").replace(/"/g,'&quot;')}')">📜 Submit for Review</button>`;
-          }
-        })() : `<div class="sq-closed-note">This quest has closed. Tasks completed before closing are not rewarded.</div>`}
-        <div class="dq-reward">↳ +${q.reward.xp} EXP · +${q.reward.gold} Coins${q.reward.item ? ` · ${q.reward.item.qty}× ${q.reward.item.name}` : ''}</div>
-      </div>`;
-    // Restore open state if this card was open before the re-render
-    if (_openIds.has(q.id)) {
-      const body = el.querySelector('.sq-body');
-      const chevron = el.querySelector('.sq-chevron');
-      if (body) body.style.display = 'block';
-      if (chevron) chevron.textContent = '▴';
-    }
-    container.appendChild(el);
-  });
-}
-
-// Toggle story quest accordion item
-window._toggleSqItem = function(headerEl) {
-  const body = headerEl.closest('.sq-item')?.querySelector('.sq-body');
-  const chevron = headerEl.querySelector('.sq-chevron');
-  if (!body) return;
-  const isOpen = body.style.display !== 'none';
-  body.style.display = isOpen ? 'none' : 'block';
-  if (chevron) chevron.textContent = isOpen ? '▾' : '▴';
-};
-
-// Dismiss a completed/closed quest from the player's view
-window._dismissStoryQuest = function(questId) {
-  window._dismissedStoryQuests.add(questId);
-  try { localStorage.setItem('dismissedStoryQuests', JSON.stringify([...window._dismissedStoryQuests])); } catch(e) {}
-  _renderStoryQuests();
-};
-
-// ── Quest submission state: questId → 'pending' | 'approved' | 'rejected' ──
-if (!window._questSubmissions) window._questSubmissions = {};
-let _questSubUnsub = null; // unsubscribe handle — prevents stacked listeners
-
-window._loadQuestSubmissions = async function() {
-  if (!_uid) return;
-  // Tear down any existing listener before registering a new one
-  if (_questSubUnsub) { _questSubUnsub(); _questSubUnsub = null; }
-  try {
-    const q = query(collection(db, 'questSubmissions'), where('uid', '==', _uid));
-    // Initial load
-    const snap = await getDocs(q);
-    window._questSubmissions = {};
-    snap.forEach(d => {
-      const data = d.data();
-      window._questSubmissions[data.questId] = data.status;
-    });
-    _renderStoryQuests();
-    // Live listener for status changes (approval/rejection by deity)
-    _questSubUnsub = onSnapshot(q, snap => {
-      window._questSubmissions = {};
-      snap.forEach(d => {
-        const data = d.data();
-        window._questSubmissions[data.questId] = data.status;
-        // Guard uses BOTH:
-        // Guard uses BOTH:
-        // 1. data.rewarded — persisted on the submission doc; survives reloads
-        // 2. _storyQuestDone[questId] — in-memory flag for same-session double-fire
-        //    (intentionally NOT persisted — data.rewarded handles reload safety)
-        if (data.status === 'approved' && !data.rewarded && !window._storyQuestDone[data.questId]) {
-          const quest = STORY_QUESTS.find(sq => sq.id === data.questId);
-          if (quest) {
-            // The SERVER pays (claimQuestSubmissionReward) and flags the submission in one
-            // transaction. The in-memory flag stops a double fire while the call runs; it is
-            // cleared only after a network-type failure so the next snapshot retries.
-            window._storyQuestDone[data.questId] = true;
-            _claimQuestSubmission('story', data.questId).then(res => {
-              if (!res.ok) {
-                if (res.retry) delete window._storyQuestDone[data.questId];
-                else if (res.code !== 'functions/already-exists') window.showToast(`⚠️ Quest reward: ${res.message || 'could not be paid.'}`, 'error');
-                return;
-              }
-              _completeStoryQuest(quest, res.result);
-            });
-          }
-        }
-      });
-      _renderStoryQuests();
-    });
-  } catch(e) { console.error('Failed to load quest submissions:', e); }
-};
-
-window._submitQuestForReview = async function(questId, questTitle) {
-  if (!_uid || !_charData) return;
-  // ── Dead player restriction ───────────────────────────────────────────────
-  if (_charData.isDead) {
-    window.showToast("☠️ You are dead. You cannot submit quests.", "error"); return;
-  }
-  const existing = window._questSubmissions[questId];
-  if (existing === 'pending')   return window.showToast('Already submitted — awaiting approval.', 'info');
-  if (existing === 'approved')  return window.showToast('Already approved!', 'info');
-
-  // Show structured submission modal
-  document.getElementById('sq-submit-modal')?.remove();
-  const modal = document.createElement('div');
-  modal.id = 'sq-submit-modal';
-  modal.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.6);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box';
-  modal.innerHTML = `
-    <div style="background:var(--ink2);border-radius:14px;border:1px solid var(--border);max-width:480px;width:100%;padding:24px;box-shadow:0 8px 40px #0008;max-height:90vh;overflow-y:auto">
-      <div style="font-family:var(--font-mono);font-size:0.7rem;color:var(--gold-dim);letter-spacing:0.1em;text-transform:uppercase;margin-bottom:4px">Submit for Review</div>
-      <div style="font-weight:700;font-size:1.05rem;color:var(--gold);margin-bottom:16px">${questTitle}</div>
-
-      <div style="margin-bottom:12px">
-        <label style="font-size:0.78rem;font-family:var(--font-mono);color:var(--text-dim);letter-spacing:0.05em;display:block;margin-bottom:5px">📍 WHERE did you complete this?</label>
-        <input id="sq-proof-location" type="text" placeholder="e.g. Whitecrest Village" maxlength="80"
-          style="width:100%;box-sizing:border-box;background:var(--ink3);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text-light);font-size:0.9rem;outline:none">
-      </div>
-
-      <div style="margin-bottom:12px">
-        <label style="font-size:0.78rem;font-family:var(--font-mono);color:var(--text-dim);letter-spacing:0.05em;display:block;margin-bottom:5px">⚔️ WHAT did you do? (be specific)</label>
-        <textarea id="sq-proof-what" rows="3" maxlength="400" placeholder="e.g. Traveled to Whitecrest at dusk, fought 4 Blood Wolves near the shrine..."
-          style="width:100%;box-sizing:border-box;background:var(--ink3);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text-light);font-size:0.9rem;outline:none;resize:vertical;font-family:inherit"></textarea>
-      </div>
-
-      <div style="margin-bottom:16px">
-        <label style="font-size:0.78rem;font-family:var(--font-mono);color:var(--text-dim);letter-spacing:0.05em;display:block;margin-bottom:5px">👥 WITNESSES (optional, other player names)</label>
-        <input id="sq-proof-witnesses" type="text" placeholder="e.g. PlayerA, PlayerB" maxlength="120"
-          style="width:100%;box-sizing:border-box;background:var(--ink3);border:1px solid var(--border);border-radius:6px;padding:8px 10px;color:var(--text-light);font-size:0.9rem;outline:none">
-      </div>
-
-      <div id="sq-submit-error" style="color:#c08080;font-size:0.82rem;margin-bottom:10px;display:none"></div>
-      <div style="display:flex;gap:10px">
-        <button id="sq-submit-confirm" class="sq-submit-btn" style="margin-top:0;flex:1">📜 Submit</button>
-        <button onclick="document.getElementById('sq-submit-modal').remove()"
-          style="flex:0 0 auto;background:none;border:1px solid var(--border);border-radius:6px;color:var(--text-dim);font-family:var(--font-mono);font-size:0.8rem;padding:8px 16px;cursor:pointer">Cancel</button>
-      </div>
-    </div>`;
-  document.body.appendChild(modal);
-  modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
-
-  document.getElementById('sq-submit-confirm').onclick = async () => {
-    const location = document.getElementById('sq-proof-location').value.trim();
-    const what     = document.getElementById('sq-proof-what').value.trim();
-    const witnesses = document.getElementById('sq-proof-witnesses').value.trim();
-    const errEl    = document.getElementById('sq-submit-error');
-
-    if (!location) { errEl.textContent = 'Please fill in where you completed this.'; errEl.style.display='block'; return; }
-    if (!what)     { errEl.textContent = 'Please describe what you did.'; errEl.style.display='block'; return; }
-    errEl.style.display = 'none';
-
-    const btn = document.getElementById('sq-submit-confirm');
-    btn.disabled = true; btn.textContent = 'Submitting…';
-
-    try {
-      // Fetch last 20 activity events for auto-snapshot
-      let activitySnapshot = [];
-      try {
-        const actSnap = await getDocs(query(
-          collection(db, 'activity', _uid, 'events'),
-          orderBy('timestamp', 'desc'),
-          limit(20)
-        ));
-        actSnap.forEach(d => {
-          const ev = d.data();
-          const ts = ev.timestamp?.toDate?.()?.toLocaleString() || '';
-          // Strip HTML tags for clean text
-          const msg = (ev.message || '').replace(/<[^>]+>/g, '');
-          activitySnapshot.push(`${ev.icon || ''} ${msg} — ${ts}`);
-        });
-      } catch(e) { console.warn('Could not fetch activity snapshot:', e); }
-
-      const proof = { location, what, witnesses: witnesses || null };
-
-      // ── One-time race-condition guard ─────────────────────────────────────
-      // Before writing, check if ANY other player already has a pending or
-      // approved submission for this quest. If so, the slot is already taken.
-      const _sqLocal = STORY_QUESTS.find(q => q.id === questId);
-      if (_sqLocal?.completionType === 'one_time') {
-        const rivalSnap = await getDocs(query(
-          collection(db, 'questSubmissions'),
-          where('questId', '==', questId),
-          where('status', 'in', ['pending', 'approved'])
-        ));
-        const rivalTaken = rivalSnap.docs.some(d => d.data().uid !== _uid);
-        if (rivalTaken) {
-          btn.disabled = false; btn.textContent = '📜 Submit';
-          errEl.textContent = '🔒 This quest was just claimed by another player.';
-          errEl.style.display = 'block';
-          // Mark lockedOut in the local STORY_QUESTS entry so the card closes on next render
-          _sqLocal.lockedOut = true;
-          _sqLocal.status = 'closed';
-          _renderStoryQuests();
-          modal.remove();
-          return;
-        }
-      }
-      // ─────────────────────────────────────────────────────────────────────
-
-      const existingQ = query(
-        collection(db, 'questSubmissions'),
-        where('uid', '==', _uid),
-        where('questId', '==', questId)
-      );
-      const existingSnap = await getDocs(existingQ);
-      if (!existingSnap.empty) {
-        await updateDoc(doc(db, 'questSubmissions', existingSnap.docs[0].id), {
-          status: 'pending',
-          submittedAt: serverTimestamp(),
-          proof,
-          activitySnapshot,
-        });
-      } else {
-        await addDoc(collection(db, 'questSubmissions'), {
-          questId,
-          questTitle,
-          uid: _uid,
-          playerName: _charData.name || '?',
-          playerRank:  _charData.rank  || 'Wanderer',
-          submittedAt: serverTimestamp(),
-          status: 'pending',
-          proof,
-          activitySnapshot,
-        });
-      }
-      window._questSubmissions[questId] = 'pending';
-      modal.remove();
-      _renderStoryQuests();
-      window.showToast('📜 Submission sent — awaiting deity review.', 'success');
-      logActivity('📜', `<b>Quest Submitted:</b> <b>${questTitle}</b> sent for deity review.`, '#c9a84c');
-    } catch(e) {
-      console.error('Quest submission failed:', e);
-      btn.disabled = false; btn.textContent = '📜 Submit';
-      errEl.textContent = 'Failed to submit. Try again.'; errEl.style.display='block';
-    }
-  };
-};
-
-// ── Progress incrementor ──
-async function _incrementQuest(type, value = 1) {
-  if (!_uid) return;
-  if (_charData?.isDead) return; // ── Dead player restriction ──
-  if (type === "kill")    { window._questProgress.hunter = (_questProgress.hunter||0) + value; await _checkDailyCompletion("hunter"); }
-  if (type === "kill")    { window._questProgress.slayer = (_questProgress.slayer||0) + value; await _checkDailyCompletion("slayer"); }
-  if (type === "gather")  { window._questProgress.gatherer = (_questProgress.gatherer||0) + value; await _checkDailyCompletion("gatherer"); }
-  if (type === "listing") { window._questProgress.market = (_questProgress.market||0) + value; await _checkDailyCompletion("market"); }
-  if (type === "potion")  { window._questProgress.potions = (_questProgress.potions||0) + value; await _checkDailyCompletion("potions"); }
-  if (type === "food")    { window._questProgress.food = (_questProgress.food||0) + value; await _checkDailyCompletion("food"); }
-  if (type === "location") {
-    if (!(_questProgress.explorer instanceof Set)) _questProgress.explorer = new Set();
-    _questProgress.explorer.add(value);
-    await _checkDailyCompletion("explorer");
-  }
-  for (const q of STORY_QUESTS) {
-    const sp = window._storyProgress[q.id] || { count:0, done:false, locations: new Set() };
-    if (sp.done) continue;
-    let progressed = false;
-    if (q.type === "kills"      && type === "kill")      { sp.count += value; progressed = true; }
-    if (q.type === "eliteKills" && type === "eliteKill") { sp.count += value; progressed = true; }
-    if (q.type === "gathers"    && type === "gather")    { sp.count += value; progressed = true; }
-    if (q.type === "listings"   && type === "listing")   { sp.count += value; progressed = true; }
-    if (q.type === "locations"  && type === "location")  {
-      if (!sp.locations) sp.locations = new Set();
-      sp.locations.add(value); sp.count = sp.locations.size; progressed = true;
-    }
-    if (progressed) {
-      window._storyProgress[q.id] = sp;
-      // (Objective quests that auto-complete in the browser were removed: story rewards are only
-      //  paid by the server after a deity approves a submission.)
-    }
-  }
-  _renderQuestProgress();
-  _renderStoryQuests();
-  await _saveAllQuestProgress();
-}
-
-// Daily quests are paid by the SERVER (claimDailyQuest). The server reads the progress we
-// saved to dailyQuests, so it is saved first. A failed claim is retried at most every 30 s.
-window._dailyClaiming = window._dailyClaiming || new Set();
-window._dailyRetryAt  = window._dailyRetryAt  || {};
-async function _checkDailyCompletion(id) {
-  if (window._completedQuests.has(id)) return;
-  if (window._dailyClaiming.has(id)) return;
-  if (Date.now() < (window._dailyRetryAt[id] || 0)) return;
-  const q    = DAILY_QUESTS[id];
-  const prog = _getDailyProgress(id);
-  if (prog < q.target) return;
-  window._dailyClaiming.add(id);
-  try {
-    await _saveAllQuestProgress();
-    const prevRank = _charData?.rank || 'Wanderer';
-    const res = await _questClaimCall('claimDailyQuest', { questKey: id });
-    if (!res.ok) {
-      if (res.code === 'functions/already-exists') {        // we were behind: it is already paid
-        window._completedQuests.add(id);
-        _renderQuestProgress();
-      } else {
-        window._dailyRetryAt[id] = Date.now() + 30000;
-        if (!res.retry) window.showToast(`⚠️ Quest reward: ${res.message || 'could not be paid.'}`, 'error');
-      }
-      return;
-    }
-    const r = res.result;
-    (r.claimed || [id]).forEach(k => window._completedQuests.add(k));
-    window._bonusClaimed = !!r.bonus;
-    await _finishRewardLocal(r, { gold: r.gold + (r.bonusGold || 0), items: r.given }, prevRank);
-    window.showToast(`✅ Quest complete: ${q.label}! +${r.gold} gold · +${r.expGain} EXP`, "success");
-    logActivity('📋', `<b>Daily Quest Complete:</b> ${q.label}. +${r.gold}💰 +${r.expGain} EXP`, '#70c090');
-    if (r.bonusGold) {
-      window.showToast(`🎉 All daily quests complete! +${r.bonusGold} bonus gold!`, "success");
-      logActivity('🏆', `<b>All Daily Quests Complete!</b> +${r.bonusGold} bonus gold claimed.`, '#c9a84c');
-    }
-    document.getElementById("quest-bonus-bar")?.classList.toggle("achieved", window._completedQuests.size === 7);
-    document.getElementById("quest-completed-all")?.classList.toggle("show",  window._completedQuests.size === 7);
-    _renderQuestProgress();
-  } finally {
-    window._dailyClaiming.delete(id);
-  }
-}
-
-// Story quest paid by the server (claimQuestSubmissionReward) — this only shows the result.
-// The server also writes the completedBy log on the quest document.
-async function _completeStoryQuest(q, r) {
-  if (!window._storyProgress[q.id]) window._storyProgress[q.id] = { count: 0, done: false, locations: new Set() };
-  window.showToast(`📖 Story Quest complete: ${q.title}! +${r.gold} gold · +${r.expGain} EXP`, "success");
-  logActivity('📖', `<b>Story Quest Complete:</b> ${q.title}. +${r.gold}💰 +${r.expGain} EXP`, '#c9a84c');
-}
-
-// (Faction quest completion log is written by the server in claimQuestSubmissionReward.)
-
-// Quest, faction and story rewards are paid by the SERVER (claimDailyQuest /
-// claimQuestSubmissionReward); the browser only shows the result below.
-
-// Multi-item reward variant — delivers every item in the items array
+const { buyItem, sellItem, loadPlayerListings, getItemRarity: _getItemRarity } = createMarketSystem({
+  db, collection, query, orderBy, where, limit, getDocs, httpsCallable,
+  getFunctionsInstance: () => functions, getUid: () => _uid, getCharData: () => _charData,
+  isAutoBattleRunning: () => _autoBattleRunning,
+  getItemType, getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
+  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, refreshCharData, syncAllDisplays: _syncAllDisplays,
+  incrementQuest: _incrementQuest, logActivity, openBuyModal: (...args) => window.openBuyModal(...args),
+});
 
 async function _finishRewardLocal(kr, drops, prevRank) {
   if (_autoBattleRunning || _currentBattle) {
@@ -7389,67 +5460,6 @@ async function _finishRewardLocal(kr, drops, prevRank) {
       logActivity('👑', `<b>Rank Ascension!</b> You are now <b>${kr.px.newRank}</b>.`, '#c9a84c');
     }
   }
-}
-
-async function loadQuestProgress() {
-  try {
-    const snap  = await getDoc(doc(db,"dailyQuests",_uid));
-    const today = new Date().toDateString();
-    if (!snap.exists() || snap.data().date !== today) {
-      window._questProgress   = { explorer: new Set() };
-      window._completedQuests = new Set();
-      window._bonusClaimed    = false;
-      if (snap.exists() && snap.data().storyProgress) _restoreStoryProgress(snap.data().storyProgress);
-      else STORY_QUESTS.forEach(q => { window._storyProgress[q.id] = { count:0, done:false, locations:new Set() }; });
-      await setDoc(doc(db,"dailyQuests",_uid),{ date:today, completed:[], progress:{}, bonusClaimed:false, storyProgress: snap.exists()?(snap.data().storyProgress||{}):{} });
-      _renderQuestProgress(); _renderStoryQuests(); return;
-    }
-    const data = snap.data();
-    const prog = data.progress || {};
-    window._questProgress = {
-      hunter:prog.hunter||0, gatherer:prog.gatherer||0, market:prog.market||0,
-      potions:prog.potions||0, food:prog.food||0, explorer:new Set(prog.explorer||[]), slayer:prog.slayer||0,
-    };
-    // Which quests are paid today comes from questClaims (written only by the server),
-    // not from dailyQuests.completed, which the browser can edit.
-    window._bonusClaimed = false;
-    try {
-      const cl = await getDoc(doc(db, "questClaims", _uid));
-      if (cl.exists() && cl.data().date === today) {
-        (cl.data().claimed || []).forEach(id => window._completedQuests.add(id));
-        window._bonusClaimed = !!cl.data().bonus;
-      }
-    } catch (e) { console.warn("[Quests] could not read today's claims:", e); }
-    _restoreStoryProgress(data.storyProgress||{});
-    const all = window._completedQuests.size === 7;
-    document.getElementById("quest-bonus-bar")?.classList.toggle("achieved", all);
-    document.getElementById("quest-completed-all")?.classList.toggle("show", all);
-    _renderQuestProgress(); _renderStoryQuests();
-  } catch(err) { console.error("Quest load error:", err); }
-}
-
-function _restoreStoryProgress(saved) {
-  window._storyProgress = {};
-  STORY_QUESTS.forEach(q => {
-    const s = saved[q.id] || {};
-    window._storyProgress[q.id] = { count:s.count||0, done:false, locations:new Set(s.locations||[]) }; // done always starts false — _storyQuestDone handles session guard
-  });
-}
-
-async function _saveAllQuestProgress() {
-  try {
-    const prog = {
-      hunter:_questProgress.hunter||0, gatherer:_questProgress.gatherer||0, market:_questProgress.market||0,
-      potions:_questProgress.potions||0, food:_questProgress.food||0,
-      explorer:[...(_questProgress.explorer instanceof Set?_questProgress.explorer:[])], slayer:_questProgress.slayer||0,
-    };
-    const storyProgress = {};
-    STORY_QUESTS.forEach(q => {
-      const sp = window._storyProgress[q.id]||{};
-      storyProgress[q.id] = { count:sp.count||0, locations:[...(sp.locations instanceof Set?sp.locations:[])] }; // done intentionally not persisted
-    });
-    await setDoc(doc(db,"dailyQuests",_uid),{ date:new Date().toDateString(), completed:[...window._completedQuests], bonusClaimed:window._bonusClaimed, progress:prog, storyProgress },{ merge:true });
-  } catch(err) { console.error("Quest save error:", err); }
 }
 
 // ═══════════════════════════════════════════════════
@@ -7700,138 +5710,6 @@ window.saveNameChange = async function() {
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "SAVE"; }
   }
-};
-
-window.openEquipModal = function(type) {
-  const modal = document.getElementById('equip-modal');
-  const list = document.getElementById('equip-modal-list');
-  const title = document.getElementById('equip-modal-title');
-  const btn = document.getElementById('btn-equip-confirm');
-  const error = document.getElementById('equip-modal-error');
-  let selected = null;
-  error.textContent = '';
-  btn.disabled = true;
-  btn.onclick = null;
-
-  // Filter inventory for correct type using explicit name lists
-  const inv = window._allInvItems || [];
-  // Strip +N suffix before matching so enchanted items (e.g. "Iron Dagger +2") are included
-  // Also exclude whatever is already equipped in this slot
-  const currentEquip = (window._charData?.equipment?.[type] || '').replace(/\s*\+\d+$/, '').trim();
-  const equippedIid  = window._charData?.equipment?.[type + 'Iid'] || '';
-  let _legacySkipped = false;
-  let rawFiltered = inv.filter(i => {
-    const base = (i.name || '').replace(/\s*\+\d+$/, '').trim();
-    if (type === 'weapon') {
-      if (!(i.type === 'weapon' || i.type === 'equipment') || !ALL_WEAPON_NAMES.includes(base)) return false;
-    } else {
-      if (!(i.type === 'armor' || i.type === 'equipment') || !ALL_ARMOR_NAMES.includes(base)) return false;
-    }
-    // Exclude ONLY the exact copy that is equipped (other copies of the same gear stay selectable).
-    // Old saves with no recorded iid: skip just the first matching copy.
-    if (equippedIid) {
-      if (i.iid === equippedIid) return false;
-    } else if (currentEquip && base === currentEquip && !_legacySkipped) {
-      _legacySkipped = true;
-      return false;
-    }
-    return true;
-  });
-  // Deduplicate — one entry per base name, keeping the highest enchant level
-  // Identical copies (same gear, same enchant, same grade) collapse into one row with a ×N count;
-  // copies that differ (e.g. +0 vs +2) each get their own row so you can pick the exact one.
-  const _seenBases = new Map();
-  const _copyCount = new Map();
-  rawFiltered.forEach(i => {
-    const base = (i.name || '').replace(/\s*\+\d+$/, '').trim();
-    const lvl  = i.enchantLevel || parseInt((i.name || '').match(/\+(\d+)$/)?.[1] || '0');
-    const key  = base + '|' + lvl + '|' + (i.grade || '');
-    if (!_seenBases.has(key)) _seenBases.set(key, i);
-    _copyCount.set(key, (_copyCount.get(key) || 0) + 1);
-  });
-  const _countFor = (i) => {
-    const base = (i.name || '').replace(/\s*\+\d+$/, '').trim();
-    const lvl  = i.enchantLevel || parseInt((i.name || '').match(/\+(\d+)$/)?.[1] || '0');
-    return _copyCount.get(base + '|' + lvl + '|' + (i.grade || '')) || 1;
-  };
-  // Sort: by enchant level desc (enchanted first), then alphabetically
-  let filtered = Array.from(_seenBases.values()).sort((a, b) => {
-    const ea = a.enchantLevel || 0, eb = b.enchantLevel || 0;
-    if (eb !== ea) return eb - ea;
-    return (a.name || '').localeCompare(b.name || '');
-  });
-
-  // Modal title
-  title.textContent = type === 'weapon' ? 'Equip Weapon' : 'Equip Armor';
-
-  // List items
-  if (filtered.length === 0) {
-    list.innerHTML = `<div style="color:var(--text-dim);font-size:0.95rem;padding:18px 0;text-align:center">No ${type === 'weapon' ? 'weapons' : 'armor'} available in inventory.</div>`;
-    btn.disabled = true;
-    return modal.style.display = 'block';
-  }
-  list.innerHTML = filtered.map((item, idx) => {
-    const baseName     = (item.name || '').replace(/\s*\+\d+$/, '');
-    const enchantLevel = item.enchantLevel || 0;
-    const enchantBadge = enchantLevel > 0
-      ? `<span style="font-family:var(--font-mono);font-size:0.58rem;padding:1px 6px;border-radius:5px;background:rgba(201,168,76,0.12);border:1px solid rgba(201,168,76,0.3);color:var(--gold);margin-left:4px">✨ +${enchantLevel}</span>`
-      : '';
-    const gradeBadge = item.grade
-      ? `<span style="font-family:var(--font-mono);font-size:0.55rem;padding:1px 5px;border-radius:5px;margin-left:4px;background:rgba(128,128,128,0.1);color:var(--text-dim)">${item.grade}</span>`
-      : '';
-    return `<div class="equip-modal-item" data-idx="${idx}" tabindex="0" style="display:flex;align-items:center;gap:10px;padding:10px 8px;cursor:pointer;border-radius:8px;border:1px solid transparent;margin-bottom:6px;transition:background 0.15s">
-      <span style="font-size:1.2rem;width:2.2em;text-align:center;flex-shrink:0">${getItemIcon(baseName)}</span>
-      <span style="flex:1;font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${baseName}${gradeBadge}${enchantBadge}</span>
-      ${_countFor(item) > 1 ? `<span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-dim)">×${_countFor(item)}</span>` : ''}
-    </div>`;
-  }).join('');
-
-  // Selection logic
-  Array.from(list.children).forEach((el, idx) => {
-    el.onclick = () => select(idx);
-    el.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') select(idx); };
-  });
-  function select(idx) {
-    selected = filtered[idx];
-    Array.from(list.children).forEach((el, i) => {
-      el.style.background = i === idx ? 'rgba(201,168,76,0.08)' : '';
-      el.style.borderColor = i === idx ? 'var(--gold-dim)' : 'transparent';
-    });
-    btn.disabled = false;
-  }
-
-  btn.onclick = async () => {
-    if (!selected) return;
-    btn.disabled = true;
-    error.textContent = '';
-    try {
-      const charRef = doc(db, "characters", _uid);
-      const field = type === 'weapon' ? 'equipment.weapon' : 'equipment.armor';
-      // Always store the base name — enchant level lives on the inventory item
-      const storeName = (selected.name || '').replace(/\s*\+\d+$/, '').trim();
-      // Also record WHICH copy is equipped (unique id) so its own enchant is the one used
-      // The SERVER checks you own the item and that it fits this slot, and records the exact copy.
-      const _eqRes = await _itemAction('equip', { slot: type, iid: selected.iid || '', name: selected.name });
-      if (window._charData) {
-        if (!window._charData.equipment) window._charData.equipment = {};
-        window._charData.equipment[type] = _eqRes.equipment[type];
-        window._charData.equipment[type + 'Iid'] = _eqRes.equipment[type + 'Iid'];
-      }
-      _renderEquipPanel(window._charData || {});
-      populateDashboard(window._charData);
-      closeEquipModal();
-      const enchantLevel = selected.enchantLevel || 0;
-      const displayName = enchantLevel ? `${storeName} +${enchantLevel}` : storeName;
-      showToast(`${displayName} equipped!`, 'success');
-    } catch(e) {
-      error.textContent = e?.userAbort ? e.message : 'Failed to equip. Try again.';
-      btn.disabled = false;
-    }
-  };
-
-  modal.style.display = 'block';
-  // Trap focus for accessibility
-  setTimeout(() => { list.children[0]?.focus(); }, 100);
 };
 
 window.toggleBioEdit = function() {
@@ -8651,91 +6529,40 @@ function loadFactionChat(factionName, leaderName) {
 }
 // Show member actions modal ([Speak], [Trade], [Duel])
 function showMemberActionsModal(member, leaderName) {
-  // Don't show for self
   if (member.uid === _uid) return;
-  let modal = document.getElementById('member-actions-modal');
-  if (!modal) {
-    modal = document.createElement('div');
-    modal.id = 'member-actions-modal';
-    modal.style.position = 'fixed';
-    modal.style.inset = '0';
-    modal.style.background = 'rgba(0,0,0,0.65)';
-    modal.style.zIndex = '9999';
-    modal.style.display = 'flex';
-    modal.style.alignItems = 'center';
-    modal.style.justifyContent = 'center';
-    modal.innerHTML = `
-      <div style="background:#222;padding:32px 28px 24px 28px;border-radius:16px;max-width:420px;width:100%;box-shadow:0 8px 48px #000b;text-align:center">
-        <div style="font-size:1.2rem;color:var(--gold);font-weight:700;margin-bottom:12px">${member.name}</div>
-        <div style="margin-bottom:18px"><img src="${member.avatarUrl || ''}" style="width:60px;height:60px;border-radius:50%;object-fit:cover;background:#222;border:2px solid var(--gold-dim)"/></div>
-        <button class="member-action-btn" id="member-speak-btn" style="margin:6px 0 12px 0;padding:10px 24px;border-radius:8px;background:var(--gold);color:#222;font-weight:700;border:none;cursor:pointer;width:100%">Speak</button><br/>
-        <button class="member-action-btn" id="member-trade-btn" style="margin-bottom:12px;padding:10px 24px;border-radius:8px;background:var(--gold);color:#222;font-weight:700;border:none;cursor:pointer;width:100%">Trade</button><br/>
-        <button class="member-action-btn" id="member-duel-btn" style="margin-bottom:12px;padding:10px 24px;border-radius:8px;background:var(--gold);color:#222;font-weight:700;border:none;cursor:pointer;width:100%">Duel</button><br/>
-        ${leaderName && _charData?.name === leaderName ? `<button class="member-action-btn" style="margin-bottom:12px;padding:10px 24px;border-radius:8px;background:#a13b3b;color:#fff;font-weight:700;border:none;cursor:pointer;width:100%" onclick="assignLeaveTask('${member.uid}')">Assign Leave Task</button><br/>` : ''}
-        <button style="margin-top:10px;padding:8px 22px;border-radius:8px;background:#444;color:#fff;font-weight:700;border:none;cursor:pointer" onclick="document.getElementById('member-actions-modal').remove()">Close</button>
-      </div>
-    `;
-    document.body.appendChild(modal);
-    // Add Duel button handler with confirmation
-    setTimeout(() => {
-      const duelBtn = document.getElementById('member-duel-btn');
-      if (duelBtn) {
-        duelBtn.onclick = async () => {
-          if (confirm(`Challenge ${member.name} to a PvP duel?`)) {
-            try {
-              await window.initiatePvpChallenge(member.uid, member.name);
-              document.getElementById('member-actions-modal')?.remove();
-            } catch (e) {
-              window.showToast('Failed to initiate PvP challenge.', 'error');
-            }
-          }
-        };
-      }
-    }, 0);
-  }
-  modal.style.display = 'flex';
-}
-
-// Initiate a PvP challenge (creates or navigates to a PvP match)
-function initiatePvpChallenge(targetUid, targetName) {
-  if (!_uid || !_charData) throw new Error('Not logged in.');
-  return (async () => {
+  document.getElementById('member-actions-modal')?.remove();
+  const modal = document.createElement('div');
+  modal.id = 'member-actions-modal';
+  modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:9999;display:flex;align-items:center;justify-content:center';
+  modal.innerHTML = `<div style="background:var(--ink2);padding:28px;border-radius:16px;max-width:420px;width:92%;text-align:center">
+    <h3 class="member-name"></h3>
+    <p style="color:var(--text-dim)">Actions appear in global chat.</p>
+    <button class="btn-secondary member-trade">Trade in global chat</button>
+    <button class="btn-secondary member-duel">Duel in global chat</button>
+    <button class="btn-secondary member-leave">Assign Leave Task</button>
+    <button class="btn-secondary member-close">Close</button>
+  </div>`;
+  modal.querySelector('.member-name').textContent = member.name || 'Player';
+  modal.querySelector('.member-close').onclick = () => modal.remove();
+  const leave = modal.querySelector('.member-leave');
+  if (leaderName && _charData?.name === leaderName) leave.onclick = () => window.assignLeaveTask(member.uid);
+  else leave.remove();
+  const run = async (button, action) => {
+    button.disabled = true;
     try {
-      // _buildFighter resolves full effective stats (str, int, def, dex) including
-      // equipment bonuses, food buffs, race, and companion — same as challengePlayer.
-      // The old manual object only stored atk/def/spd, causing DEX-based skills
-      // (Pierce, Backstab, Thunder Strike, etc.) to always calculate from 0.
-      const myData = _buildFighter(_charData);
-      const matchRef = await addDoc(collection(db, 'pvpChallenges'), {
-        challengerId:    _uid,
-        challengerData:  myData,
-        challengerHp:    myData.hp,
-        challengerMana:  myData.mana,
-        targetId:        targetUid,
-        targetData: {
-          uid:      targetUid,
-          name:     targetName,
-          avatarUrl: '',
-        },
-        participants:    [_uid, targetUid],
-        currentTurnUid:  _uid,
-        status:          'active',
-        log:             [`⚔️ ${_charData.name} challenged ${targetName} to a duel!`],
-        createdAt:       serverTimestamp()
-      });
-      window._myPvpMatchId = matchRef.id;
-      _pvpAmChallenger = true;
-      // Navigate to Battle panel → PvP mode, then enter arena
-      if (typeof window.switchPanel === 'function') window.switchPanel('battle');
-      // PVP mode removed from battle panel; duel is initiated via chat
-      const match = (await getDoc(matchRef)).data();
-      _enterPvpArena({ ...match, matchId: matchRef.id });
+      await action();
+      modal.remove();
     } catch (e) {
-      throw e;
+      window.showToast(e.message || 'Could not start the request.', 'error');
+      button.disabled = false;
     }
-  })();
+  };
+  const duel = modal.querySelector('.member-duel');
+  duel.onclick = () => run(duel, () => window.initiateChatDuel(member.uid, member.name, 'general', 'global'));
+  const trade = modal.querySelector('.member-trade');
+  trade.onclick = () => run(trade, () => window.initiateTrade(member.uid, member.name, { tab: 'general', locationId: 'global' }));
+  document.body.appendChild(modal);
 }
-window.initiatePvpChallenge = initiatePvpChallenge;
 
 // Assign leave task (leader only)
 window.assignLeaveTask = async function(memberUid) {
@@ -8938,7 +6765,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
 const functions = getFunctions(getApp(), "europe-west1");
 
-// startBattle, battleTurn, autoBattle run client-side (no CORS issues)
+// startBattle, battleTurn and battle potions use Cloud Functions.
 const fnResurrect        = httpsCallable(functions, "resurrect");
 const fnCraftItem        = httpsCallable(functions, "craftItem");
 const fnEnchantItem      = httpsCallable(functions, "enchantItem");
@@ -9776,23 +7603,10 @@ function _processExp(xp, xpMax, level, rank, gain, charClass) {
 }
  
 async function _clientStartBattle(grade, zoneName=null, existingMonster=null) {
-  const char = _charData;
-  const monster = existingMonster || _generateMonster(grade, zoneName);
-  const state = {
-    grade, monster,
-    playerHp:   char.hp   ?? effectiveMaxHp(char),
-    playerMana: char.mana ?? effectiveMaxMana(char),
-    turn: 1, status: "active",
-  };
-  // Save to Firestore so battleTurn can pick it up
-  await setDoc(doc(db, "battles", auth.currentUser.uid), {
-    ...state, uid: auth.currentUser.uid,
-    log: [`⚔️ You encountered a ${monster.name}! ${monster.levelBand ? '(Lv.' + monster.levelBand + ')' : '(Grade ' + grade + ')'}`],
-    startedAt: serverTimestamp ? serverTimestamp() : new Date(),
-  });
-  return { monster, playerHp: state.playerHp, playerMana: state.playerMana };
+  const result = await httpsCallable(functions, 'startBattle')({ grade, zoneName:zoneName || null, mode:'manual' });
+  return result.data;
 }
- 
+
 // ── Resolve full effective combat stats for farming/auto-battle ─────────────
 // Mirrors _buildFighter but returns only the stats object (str/int/def/dex).
 // Applies: equipment bonuses + Dwarf/Titan gear bonus + food buffs + race bonuses + companion bonuses.
@@ -9802,262 +7616,38 @@ function _resolveCombatStats(c) {
 }
 
 async function _clientBattleTurn(action, skillName) {
-  const uid  = auth.currentUser.uid;
-  const bSnap = await getDoc(doc(db, "battles", uid));
-  if (!bSnap.exists()) throw new Error("No active battle.");
-  const b = bSnap.data();
-  if (b.status !== "active") {
-    // Stale battle doc — reset it so the player can start fresh
-    await setDoc(doc(db, "battles", uid), { status: "idle" });
-    throw new Error("No active battle. Please fight again.");
-  }
-
-  const char   = _charData;
-  // ── Resolve full effective stats (equipment + race + food + companion) ──
-  const stats  = _resolveCombatStats(char);
-  const log    = [];
-  let { playerHp, playerMana, monster } = b;
-  const playerHpMax = effectiveMaxHp(char);
-
-  // ── Flee ──
-  if (action === 'flee') {
-    const fleeCost = 10;
-    // Fee comes off the SERVER gold balance (clamped at 0) inside a transaction,
-    // not an absolute value computed from the local copy.
-    const _fr = await _gameAction('fee', { kind: 'flee' });
-    const newGold = _fr.gold;
-    try { await updateDoc(doc(db, 'characters', uid), { hp: playerHp, mana: playerMana }); } catch (_) {}
-    if (char) {
-      char.gold = newGold;
-      char.hp   = playerHp;
-      char.mana = playerMana;
+  const result = (await httpsCallable(functions, 'battleTurn')({ action, skillName:skillName || null, stanceIndex:window._activeStanceIdx ?? null })).data;
+  if (result.status === 'ongoing') {
+    Object.assign(_charData, { hp:result.hp, mana:result.mana });
+  } else if (result.status === 'victory' && result.rewards) {
+    const kr = { local:result.rewards.local, px:result.rewards.px, companion:result.rewards.companion };
+    _applyKillRewardLocal(kr, result.rewards.drops);
+    const zone = result.battle?.zone;
+    if (zone && result.battle.zoneName) _setZoneKillsLocal(result.battle.zoneName, zone);
+    await _incrementQuest('kill', 1);
+    if (result.rewards.companion) {
+      const c = result.rewards.companion;
+      result.log.push('🐾 Companion gained ' + c.gain + ' EXP!' + (c.leveledUp ? ' 🆙 Companion leveled up to Lv.' + c.level + '!' : ''));
     }
-    await updateDoc(doc(db, "battles", uid), { status:"fled" });
-    // Sync gold display
-    set('stat-gold', newGold);
-    set('s-gold', newGold);
-    return { status:"fled", message:`You fled! Lost ${fleeCost} gold.` };
-  }
-
-  // ── Tick DoT on MONSTER (player-applied debuffs like Bleeding Edge, Poison, etc.) ──
-  if (b.dotActive && b.dotTurns > 0) {
-    const dotDmg = Math.round((monster.maxHp || monster.hp) * b.dotPct);
-    monster.hp = Math.max(0, monster.hp - dotDmg);
-    const newTurns = b.dotTurns - 1;
-    let dotLogLine = `🩸 ${b.dotLabel||"Bleed"}: ${dotDmg} damage to monster! (${newTurns} turns left)`;
-    // Usurper lifesteal: heals player for the same amount
-    if (b.dotLifesteal) {
-      const healed = Math.min(dotDmg, playerHpMax - playerHp);
-      playerHp = Math.min(playerHpMax, playerHp + healed);
-      dotLogLine += ` 💚 Lifestealed ${healed} HP!`;
+    result.drops = result.rewards.drops;
+    result.expGain = result.rewards.expGain;
+    result.leveledUp = !!result.rewards.px.leveledUp;
+    result.newLevel = result.rewards.px.newLevel;
+    result.newRank = result.rewards.px.newRank;
+    const isElite = ['B','A','S'].includes(result.battle?.grade);
+    logActivity('⚔️', '<b>Defeated ' + (result.monster?.name || 'monster') + '</b>' + (isElite ? ' <span style="color:#e8d070">[Elite]</span>' : '') + ' · +' + (result.drops.gold || 0) + '💰 +' + (result.expGain || 0) + ' EXP', isElite ? '#e8d070' : '#e05555');
+  } else if (result.status === 'defeat') {
+    if (Array.isArray(result.inventory)) {
+      Object.assign(_charData, { hp:0, inventory:result.inventory, isDead:true, resurrectAt:new Date(result.resurrectAt) });
+      window._allInvItems = result.inventory;
     }
-    log.push(dotLogLine);
-    await updateDoc(doc(db, "battles", uid), {
-      dotActive: newTurns > 0, dotTurns: newTurns, monster
-    });
-    // If monster dies from DoT, handle victory
-    if (monster.hp <= 0) {
-      const _kr = await _claimKill({ grade: b.grade, zoneName: b.zoneName || monster?.zoneName, source: 'dot', hp: playerHp, mana: playerMana });
-      const drops   = _kr?.drops || { gold: 0, items: [] };
-      const expGain = _kr?.expGain || 0;
-      let newLevel = char.level, newRank = char.rank, leveledUp = false;
-      if (_kr) { ({ newLevel, newRank, leveledUp } = _kr.px); _applyKillRewardLocal(_kr, drops); }
-      else _toastKillClaimFailure();
-      await updateDoc(doc(db, "battles", uid), { status:"victory" });
-      const updates = {};
-      log.push(`💀 ${monster.name} defeated by ${b.dotLabel||"DoT"}! +${expGain} EXP, +${drops.gold} gold`);
-      if (leveledUp) log.push(`🎉 LEVEL UP! ${newRank} Level ${_displayLevel(newLevel)}!`);
-      return { status:"victory", log, updates, drops, expGain, leveledUp, newLevel, newRank };
-    }
+  } else if (result.status === 'fled') {
+    Object.assign(_charData, { hp:result.hp, mana:result.mana, gold:result.gold });
+    set('stat-gold', result.gold); set('s-gold', result.gold);
   }
-
-  // ── Tick HoT ──
-  if (b.hotActive && b.hotTurns > 0) {
-    const hotHeal = Math.round(playerHpMax * b.hotPct * healingReceivedMult(_charData));
-    playerHp = Math.min(playerHpMax, playerHp + hotHeal);
-    const newTurns = b.hotTurns - 1;
-    log.push(`💚 Regeneration: +${hotHeal} HP! (${newTurns} turns left)`);
-    await updateDoc(doc(db, "battles", uid), {
-      hotActive: newTurns > 0, hotTurns: newTurns
-    });
-  }
-
-  const _monHpBeforeAction = monster.hp;   // for Nibblit: damage dealt by this action
-  // ── Player action ──
-  let battleUpdates = {};
-
-  if (action === 'melee') {
-    const primary    = _getPrimaryStat(char.charClass, stats);
-    // defBreak (Abyssal-touch) reduces monster DEF by defBreakAmt before applying
-    const defBreakFactor = b.defBreak ? (1 - (b.defBreakAmt || 0)) : 1;
-    // Diminishing-returns mitigation: def never fully blocks (matches duel.js formula)
-    const rawEffDef = Math.floor(monster.def * defBreakFactor);
-    const defRatioM = rawEffDef / (rawEffDef + 50);
-    let dmg = Math.max(1, Math.round(primary * (1 - defRatioM)));
-    if (b.defBreak) { battleUpdates.defBreak = false; battleUpdates.defBreakAmt = 0; }  // consume defBreak after 1 hit
-    // Death Mark
-    if (b.deathMark) { dmg = Math.round(dmg * (1 + (b.deathMarkBonus || 0.60))); battleUpdates.deathMark = false; log.push(`☠️ Death Mark triggered!`); }
-    monster.hp = Math.max(0, monster.hp - dmg);
-    log.push(`⚔️ You attack for ${dmg} damage.`);
-    // --- Instant monster HP bar update ---
-    if (typeof updateBattleBars === 'function') {
-      updateBattleBars(
-        monster.hp, monster.maxHp || _currentBattle?.monster?.maxHp || monster.hp,
-        playerHp,   effectiveMaxHp(char),
-        playerMana, effectiveMaxMana(char)
-      );
-    }
-
-  } else if (action === 'skill' && skillName) {
-    const sk = SKILL_DATA[skillName];
-    if (!sk) { log.push(`❓ Unknown skill.`); }
-    else {
-      // Mana check
-      if (sk.mana > playerMana) {
-        return { status:"ongoing", log:[`🔵 Not enough mana for ${skillName}! (need ${sk.mana}, have ${playerMana})`], playerHp, playerMana, monster };
-      }
-      playerMana = Math.max(0, playerMana - sk.mana);
-      const result = _applySkill(skillName, playerHp, playerMana, playerHpMax, monster, stats, b);
-      playerHp   = result.playerHp;
-      playerMana = result.playerMana;
-      monster.hp = result.monsterHp;
-      Object.assign(battleUpdates, result.updates);
-      result.log.forEach(l => log.push(l));
-      // --- Instant monster HP bar update after skill ---
-      if (typeof updateBattleBars === 'function') {
-        updateBattleBars(
-          monster.hp, monster.maxHp || _currentBattle?.monster?.maxHp || monster.hp,
-          playerHp,   effectiveMaxHp(char),
-          playerMana, effectiveMaxMana(char)
-        );
-      }
-    }
-  }
-
-  log.push(`👹 Monster HP: ${monster.hp} / ${monster.maxHp}`);
-  const activeState = { ...b, ...battleUpdates };
-
-  // ── Nibblit: chance to lifesteal the damage this action dealt ──
-  {
-    const _dealt = _monHpBeforeAction - monster.hp;
-    if (_dealt > 0 && Math.random() < lifestealChance(_charData)) {
-      const _ls = Math.min(_dealt, playerHpMax - playerHp);
-      if (_ls > 0) { playerHp += _ls; log.push(`🩸 Nibblit siphons ${_ls} HP!`); }
-    }
-  }
-  // ── Summon tick ──
-  if (activeState.summonActive && activeState.summonTurns > 0) {
-    const intWithBuff = Math.round((stats.int || 10) * (1 + (activeState.buff_int || 0)));
-    const sumDmg   = Math.round(intWithBuff * (activeState.summonDmgPct || 0.40));
-    monster.hp     = Math.max(0, monster.hp - sumDmg);
-    const newTurns = activeState.leviathanSummoned ? activeState.summonTurns : activeState.summonTurns - 1;
-    battleUpdates.summonActive = newTurns > 0;
-    battleUpdates.summonTurns  = newTurns;
-    const label = activeState.leviathanSummoned ? 'Leviathan' : 'Summon';
-    log.push(`🐉 ${label} attacks for ${sumDmg}!${!activeState.leviathanSummoned ? ` (${newTurns} turns left)` : ''}`);
-  }
-
-  // ── Victory ──
-  if (monster.hp <= 0) {
-    const _kr = await _claimKill({ grade: b.grade, zoneName: b.zoneName || monster?.zoneName, source: 'manual', hp: playerHp, mana: playerMana });
-    const drops   = _kr?.drops || { gold: 0, items: [] };
-    const expGain = _kr?.expGain || 0;
-    let newLevel = char.level, newRank = char.rank, leveledUp = false, updates = {};
-    if (_kr) {
-      ({ newLevel, newRank, leveledUp } = _kr.px);
-      _applyKillRewardLocal(_kr, drops);
-      updates = { ..._kr.local, inventory: _charData.inventory };
-      if (_kr.companion) {
-        log.push(`🐾 Companion gained ${_kr.companion.gain} EXP!` + (_kr.companion.leveledUp ? ` 🆙 Companion leveled up to Lv.${_kr.companion.level}!` : ''));
-      }
-    } else _toastKillClaimFailure();
-    log.push(`💀 ${monster.name} defeated!`);
-    log.push(`💰 +${drops.gold} gold · ⭐ +${expGain} EXP`);
-    if (leveledUp) log.push(`🎉 LEVEL UP! ${newRank} Level ${_displayLevel(newLevel)}!`);
-    await updateDoc(doc(db, "battles", uid), { status:"victory" });
-    const isElite = ["B","A","S"].includes(b.grade);
-    await _incrementQuest("kill", 1);
-    // Track zone kill count for pool system
-    const _manualZone = window._currentBattleZone || null;
-    if (_manualZone) await window._recordZoneKill(_manualZone, b.grade);
-    logActivity('⚔️', `<b>Defeated ${monster.name}</b>${isElite ? ' <span style="color:#e8d070">[Elite]</span>' : ''} · +${drops.gold}💰 +${expGain} EXP`, isElite ? '#e8d070' : '#e05555');
-    return { status:"victory", log, updates, drops, expGain, leveledUp, newLevel, newRank };
-  }
-
-  // ── Monster turn (skip if stunned; skill-locked means it can only melee) ──
-  const isStunned     = activeState.monsterStunned;
-  const isSkillLocked = activeState.monsterSkillLocked;
-  if (isStunned) {
-    log.push(`💫 Monster is stunned — skips their turn!`);
-    battleUpdates.monsterStunned = false;
-  } else {
-    const _monDefMit = Math.min(Math.floor((stats.def||10) * 0.3), Math.floor(monster.atk * 0.75));
-    const buffDefFactor = activeState.buff_def ? (1 + activeState.buff_def) : 1;
-    let monDmg = Math.max(Math.ceil(monster.atk * 0.25), Math.round((monster.atk - _monDefMit) / buffDefFactor));
-    if (isSkillLocked) {
-      monDmg = Math.max(1, Math.round(monDmg * 0.50));
-      battleUpdates.monsterSkillLocked = false;
-      log.push(`🔇 Monster's skills are locked — basic attack only!`);
-    }
-    if (activeState.shieldPct) {
-      const blocked = Math.round(monDmg * activeState.shieldPct);
-      monDmg = Math.max(0, monDmg - blocked);
-      battleUpdates.shieldPct = 0;
-      log.push(`🛡️ Shield absorbed ${blocked} damage!`);
-    }
-    // Dragonborn/Elder Dragon: 10%/20% magic resistance (applied as flat damage reduction)
-    const _race = (char.race || '').toLowerCase();
-    if (_race.includes('elder dragon')) monDmg = Math.round(monDmg * 0.80);
-    else if (_race.includes('dragonborn')) monDmg = Math.round(monDmg * 0.90);
-    // Dodge roll
-    const _dodgeChanceM = _calcDodgeChance(stats.dex || 10, b.monster?.dex || 10);
-    if (_rollDodge(_dodgeChanceM)) {
-      log.push(`💨 You dodged the monster's attack!`);
-      _spawnDmgFloat('player-hp-fill', 'DODGE', 'dodge');
-    } else {
-      playerHp = Math.max(0, playerHp - monDmg);
-      log.push(`👹 Monster attacks for ${monDmg}. Your HP: ${playerHp}`);
-      _spawnDmgFloat('player-hp-fill', monDmg, 'normal');
-    }
-    // Buff duration expiry (end of round)
-    _tickBuffDurations(battleUpdates);
-    // Status HUD update
-    _renderBattleStatus({ ...b, ...battleUpdates }, false);
-  }
-
-  // ── Spriglet: HP regen at the end of each combat turn ──
-  if (playerHp > 0) {
-    const _reg = Math.min(combatRegenAmount(_charData, playerHpMax), playerHpMax - playerHp);
-    if (_reg > 0) { playerHp += _reg; log.push(`🌿 Spriglet restores ${_reg} HP.`); }
-  }
-  // ── Defeat ──
-  if (playerHp <= 0) {
-    // FIXED: Was a raw updateDoc with `char.inventory` (stale snapshot).
-    // If a reward write was queued (e.g. from the killing blow), it could fire
-    // after this and restore the full inventory, bypassing the death penalty.
-    // Now we run a transaction that reads the CURRENT server inventory and
-    // halves it atomically, so no interleaved write can sneak between.
-    // The SERVER halves the inventory (from its own copy) and marks the character dead.
-    const _dr = await _gameAction('die');
-    const halfInv = _dr.inventory;
-    const resurrectAt = new Date(_dr.resurrectAt);
-    Object.assign(_charData, { hp:0, inventory:halfInv, resurrectAt, isDead:true });
-    window._allInvItems = halfInv;
-    await updateDoc(doc(db, "battles", uid), { status:"defeat" });
-    log.push("💀 You were defeated!");
-    return { status:"defeat", log, resurrectAt: resurrectAt.toISOString() };
-  }
-
-  // ── Ongoing — save state ──
-  await updateDoc(doc(db, "battles", uid), {
-    playerHp, playerMana, monster,
-    turn: (b.turn||1)+1,
-    ...battleUpdates,
-  });
-  return { status:"ongoing", log, playerHp, playerMana, monster };
+  return result;
 }
- 
- 
+
 // ═══════════════════════════════════════════════════
 //  SKILL ENGINE
 // ═══════════════════════════════════════════════════
@@ -10163,324 +7753,10 @@ window.refreshCharData = refreshCharData;
 window.getItemType     = getItemType;
 
 // Resolve a skill use — returns { playerDmg, playerHp, log, updates:{} }
-function _applySkill(skillName, playerHp, playerMana, playerHpMax, monster, stats, b) {
-  const sk   = SKILL_DATA[skillName];
-  if (!sk) return { playerDmg:0, playerHp, playerMana, log:[`❓ Unknown skill: ${skillName}`], monsterHp: monster.hp, updates:{} };
-
-  const log     = [];
-  const updates = {};   // carries buff/debuff/dot state to persist in battle doc
-  let   monHp   = monster.hp;
-  let   dmg     = 0;
-
-  // Helper: get stat value with active buffs
-  const getStat = (s) => {
-    const base = stats[s] || 10;
-    const buffKey = `buff_${s}`;
-    return Math.round(base * (1 + (b[buffKey] || 0)));
-  };
-
-  // defBreak factor: Abyssal-touch reduces monster DEF by defBreakAmt
-  const defBreakFactor = b.defBreak ? (1 - (b.defBreakAmt || 0)) : 1;
-
-  const primaryVal = getStat(sk.stat || "str");
-
-  switch (sk.type) {
-    case "damage":
-    case "backstab": {
-      const isBackstab = sk.type === "backstab";
-      const isFirst    = !b.backstabUsed;
-      const mult       = isBackstab ? (isFirst ? sk.mult : sk.multAfter) : sk.mult;
-      const defPen     = sk.defPen || 0;
-      const rawEffDefDP = Math.floor(monster.def * defBreakFactor * (1 - defPen));
-    const _dpDefRatio = rawEffDefDP / (rawEffDefDP + 50);
-    const effectiveDef = Math.round(primaryVal * _dpDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * mult) - effectiveDef);
-      if (b.defBreak) updates.defBreak = false;  // consume after use
-      // Echo-strike doubles the hit
-      if (b.echoActive) { dmg *= 2; updates.echoActive = false; log.push(`🔁 Echo-strike doubles the hit!`); }
-      // Death Mark bonus
-      if (b.deathMark) { dmg = Math.round(dmg * (1 + (b.deathMarkBonus || 0.60))); updates.deathMark = false; log.push(`☠️ Death Mark triggered!`); }
-      // Crit roll
-      const _critD = _rollCrit(_calcCritChance(window._charData, b));
-      if (_critD.isCrit) { dmg = Math.round(dmg * 1.5); log.push(`⚡ CRITICAL HIT!`); _spawnDmgFloat('monster-hp-fill', dmg, 'crit'); }
-      else { _spawnDmgFloat('monster-hp-fill', dmg, 'normal'); }
-      monHp = Math.max(0, monHp - dmg);
-      log.push(`⚔️ ${skillName}: ${dmg} damage!`);
-      if (isBackstab) updates.backstabUsed = true;
-      break;
-    }
-    case "execute": {
-      const hpPct = monster.hp / (monster.maxHp || monster.hp);
-      const mult  = hpPct <= sk.threshold ? sk.mult : 1.05;
-      // Diminishing-returns mitigation for skill damage (prevents 1-damage at high rank)
-    const rawEffDefS = Math.floor(monster.def * defBreakFactor);
-    const _skillDefRatio = rawEffDefS / (rawEffDefS + 50);
-    const effectiveDef = Math.round(primaryVal * _skillDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * mult) - effectiveDef);
-      monHp = Math.max(0, monHp - dmg);
-      log.push(hpPct <= sk.threshold
-        ? `⚡ ${skillName}: EXECUTE — ${dmg} damage!`
-        : `⚔️ ${skillName}: ${dmg} damage.`);
-      break;
-    }
-    case "multihit": {
-      let total = 0;
-      for (let i = 0; i < sk.hits; i++) {
-        const h = Math.max(1, Math.round(primaryVal * sk.multPerHit * (1 - (monster.def * defBreakFactor) / ((monster.def * defBreakFactor) + 50))));
-        total += h; monHp = Math.max(0, monHp - h);
-      }
-      dmg = total;
-      log.push(`💥 ${skillName}: ${sk.hits} hits for ${dmg} total!`);
-      break;
-    }
-    case "condDamage": {
-      const hasDebuff = b.dotActive || b.deathMark || b.defBreak;
-      const mult      = hasDebuff ? sk.mult : 1.05;
-      // Diminishing-returns mitigation for skill damage (prevents 1-damage at high rank)
-    const rawEffDefS = Math.floor(monster.def * defBreakFactor);
-    const _skillDefRatio = rawEffDefS / (rawEffDefS + 50);
-    const effectiveDef = Math.round(primaryVal * _skillDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * mult) - effectiveDef);
-      monHp = Math.max(0, monHp - dmg);
-      log.push(`🗡️ ${skillName}: ${dmg} damage${hasDebuff ? " (bonus vs debuffed!)" : ""}`);
-      break;
-    }
-    case "dot": {
-      const label = sk.dotLabel || "Bleed";
-      updates.dotActive  = true;
-      updates.dotPct     = sk.dotPct;
-      updates.dotTurns   = sk.dotTurns;
-      updates.dotLabel   = label;
-      updates.dotLifesteal = sk.lifesteal || false;
-      log.push(`🩸 ${skillName}: ${label} applied — ${Math.round(sk.dotPct*100)}% damage/turn × ${sk.dotTurns} turns!`);
-      break;
-    }
-    case "hot": {
-      updates.hotActive = true;
-      updates.hotPct    = sk.hotPct;
-      updates.hotTurns  = sk.hotTurns;
-      log.push(`💚 ${skillName}: Regen active — ${Math.round(sk.hotPct*100)}% HP/turn × ${sk.hotTurns} turns!`);
-      break;
-    }
-    case "heal": {
-      const _glimmerMult = healingReceivedMult(_charData);
-      const healed = Math.round(playerHpMax * sk.healPct * _glimmerMult);
-      playerHp = Math.min(playerHpMax, playerHp + healed);
-      log.push(`💚 ${skillName}: Restored ${healed} HP!`);
-      _spawnDmgFloat('player-hp-fill', healed, 'heal');
-      break;
-    }
-    case "hpbuff": {
-      // BUG FIX: was Math.min(playerHpMax + gained, playerHp + gained) which let
-      // playerHp exceed playerHpMax. updateBattleBars uses playerHpMax as the
-      // denominator, so the HP bar would show 100% regardless of damage taken —
-      // making the player effectively immortal until HP dropped below playerHpMax.
-      // Cap at playerHpMax so the bar and damage tracking stay correct.
-      const gained = Math.round(playerHpMax * sk.hpMult);
-      playerHp = Math.min(playerHpMax, playerHp + gained);
-      log.push(`💛 ${skillName}: HP surged by ${gained}!`);
-      break;
-    }
-    case "shield": {
-      updates.shieldPct = sk.shieldPct;
-      log.push(`🛡️ ${skillName}: Shield absorbs ${Math.round(sk.shieldPct*100)}% of next hit!`);
-      break;
-    }
-    case "buff": {
-      const BUFF_CAP = 1.60;
-      if (sk.stat === 'all') {
-        // Buff all stats (Divine Ascension, Neptune's Embrace)
-        let allCapped = true;
-        for (const s of ['str','int','def','dex']) {
-          const bk = `buff_${s}`;
-          if ((b[bk] || 0) < BUFF_CAP) allCapped = false;
-          updates[bk] = Math.min(BUFF_CAP, (b[bk] || 0) + sk.buffMult);
-          updates[`${bk}_turns`] = sk.tier === 'advanced' ? 4 : 3; // reset duration on re-cast
-        }
-        if (allCapped) {
-          log.push(`⬆️ ${skillName}: Buff cap reached (160% max)!`);
-        } else {
-          if (sk.hpBonus) { playerHp = Math.min(playerHpMax, playerHp + Math.round(playerHpMax * sk.hpBonus)); }
-          log.push(`⬆️ ${skillName}: ALL STATS +${Math.round(sk.buffMult*100)}%!`);
-        }
-      } else {
-        const bKey = `buff_${sk.stat}`;
-        if ((b[bKey] || 0) >= BUFF_CAP) {
-          log.push(`⬆️ ${skillName}: Buff cap reached (160% max)!`);
-        } else {
-          updates[bKey] = Math.min(BUFF_CAP, (b[bKey] || 0) + sk.buffMult);
-          updates[`${bKey}_turns`] = sk.tier === 'advanced' ? 4 : 3; // reset duration on re-cast
-          if (sk.hpBonus) { playerHp = Math.min(playerHpMax, playerHp + Math.round(playerHpMax * sk.hpBonus)); }
-          log.push(`⬆️ ${skillName}: +${Math.round(sk.buffMult*100)}% ${sk.stat.toUpperCase()}! (Total: ${Math.round(updates[bKey]*100)}%) [${updates[`${bKey}_turns`]} turns]`);
-        }
-      }
-      break;
-    }
-    case "sacrificial": {
-      const BUFF_CAP_S = 1.60;
-      if (sk.buffStat === 'all') {
-        // Life Exchange — sacrifice HP to buff all stats
-        let allCapped = ['str','int','def','dex'].every(s => (b[`buff_${s}`] || 0) >= BUFF_CAP_S);
-        if (allCapped) {
-          log.push(`🩸 ${skillName}: Buff cap reached — skill has no effect!`);
-          break;
-        }
-        const cost = Math.round(playerHpMax * sk.selfHpCost);
-        playerHp = Math.max(1, playerHp - cost);
-        for (const s of ['str','int','def','dex']) {
-          const bk = `buff_${s}`;
-          updates[bk] = Math.min(BUFF_CAP_S, (b[bk] || 0) + sk.buffMult);
-        }
-        log.push(`🩸 ${skillName}: Sacrificed ${cost} HP → ALL STATS +${Math.round(sk.buffMult*100)}%!`);
-      } else {
-        const bKey = `buff_${sk.buffStat}`;
-        if ((b[bKey] || 0) >= BUFF_CAP_S) {
-          log.push(`🩸 ${skillName}: Buff cap reached — skill has no effect!`);
-          break;
-        }
-        const cost = Math.round(playerHpMax * sk.selfHpCost);
-        playerHp = Math.max(1, playerHp - cost);
-        updates[bKey] = Math.min(BUFF_CAP_S, (b[bKey] || 0) + sk.buffMult);
-        if (sk.buffStat2) {
-          const bKey2 = `buff_${sk.buffStat2}`;
-          updates[bKey2] = Math.min(BUFF_CAP_S, (b[bKey2] || 0) + (sk.buffMult2 || 0));
-        }
-        log.push(`🩸 ${skillName}: Sacrificed ${cost} HP → +${Math.round(sk.buffMult*100)}% ${sk.buffStat.toUpperCase()}! (Total: ${Math.round(updates[bKey]*100)}%)`);
-      }
-      break;
-    }
-    case "stun": {
-      // Diminishing-returns mitigation for skill damage (prevents 1-damage at high rank)
-    const rawEffDefS = Math.floor(monster.def * defBreakFactor);
-    const _skillDefRatio = rawEffDefS / (rawEffDefS + 50);
-    const effectiveDef = Math.round(primaryVal * _skillDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * (sk.mult || 1.00)) - effectiveDef);
-      monHp = Math.max(0, monHp - dmg);
-      updates.monsterStunned = true;
-      log.push(`💫 ${skillName}: ${dmg} damage! Monster is stunned and will skip next turn!`);
-      _spawnDmgFloat('monster-hp-fill', '⚡ STUNNED!', 'stun');
-      break;
-    }
-    case "skillock": {
-      updates.monsterSkillLocked = true;
-      log.push(`🔇 ${skillName}: Monster's special locked for 1 turn!`);
-      break;
-    }
-    case "cleanse": {
-      // Remove all active player debuffs and refresh status
-      updates.dotActive       = false;
-      updates.dotTurns        = 0;
-      updates.dotLabel        = null;
-      updates.dotPct          = 0;
-      updates.dotLifesteal    = false;
-      updates.deathMark       = false;
-      updates.deathMarkBonus  = 0;
-      log.push(`✨ ${skillName}: All debuffs cleared!`);
-      break;
-    }
-    case "echo": {
-      updates.echoActive = true;
-      log.push(`🔁 ${skillName}: Next skill will hit twice!`);
-      break;
-    }
-    case "debuff": {
-      if (sk.debuffType === "deathmark") {
-        updates.deathMark = true;
-        updates.deathMarkBonus = sk.dmgBonus;
-        log.push(`☠️ ${skillName}: Death Mark placed — next hit deals +${Math.round(sk.dmgBonus*100)}% damage!`);
-      } else if (sk.debuffType === "defbreak") {
-        updates.defBreak = true;
-        updates.defBreakAmt = sk.defReduce;
-        log.push(`💢 ${skillName}: Monster DEF reduced by ${Math.round(sk.defReduce*100)}%!`);
-      }
-      break;
-    }
-    case "summon": {
-      // Leviathan can only be summoned once per battle
-      if (sk.unique && b.leviathanSummoned) {
-        log.push(`🐉 ${skillName}: Already summoned — can only call once per battle!`);
-        break;
-      }
-      const intVal = getStat('int');
-      // Apply Beast Empowerment summon buff if active
-      const summonBuff = b.summonBuff || 0;
-      const effectiveDmgPct = sk.summonDmgPct * (1 + summonBuff);
-      dmg = Math.round(intVal * effectiveDmgPct);
-      monHp = Math.max(0, monHp - dmg);
-      updates.summonActive = true;
-      updates.summonDmgPct = effectiveDmgPct;
-      if (sk.unique) {
-        updates.summonTurns = 999;  // Leviathan persists indefinitely (1 per battle)
-        updates.leviathanSummoned = true;
-        log.push(`🐉 ${skillName}: Leviathan rises! Deals ${dmg} damage and will attack every turn!`);
-      } else {
-        updates.summonTurns = sk.summonTurns;
-        log.push(`🐉 ${skillName}: Summon deals ${dmg} damage! Active for ${sk.summonTurns} turns.`);
-      }
-      break;
-    }
-    case "offering": {
-      // Offering — sacrifice one active summon to gain HP
-      if (!b.summonActive || b.summonTurns <= 0) {
-        log.push(`🐉 Offering: No active summons to sacrifice!`);
-        break;
-      }
-      const _glimmerM = healingReceivedMult(_charData);
-      const healed = Math.round(playerHpMax * sk.healPct * _glimmerM);
-      playerHp = Math.min(playerHpMax, playerHp + healed);
-      // Reduce summon count by 1 (Leviathan cannot be sacrificed)
-      if (!b.leviathanSummoned) {
-        const newTurns = Math.max(0, b.summonTurns - 1);
-        updates.summonTurns = newTurns;
-        updates.summonActive = newTurns > 0;
-      }
-      log.push(`🩸 Offering: Sacrificed a summon → +${healed} HP restored!`);
-      break;
-    }
-    case "profanelord": {
-      // Profane Lord — destroy ALL active summons (including Leviathan) → 200% INT damage
-      if (!b.summonActive && !b.leviathanSummoned) {
-        log.push(`🌑 Profane Lord: No summons to sacrifice — cast fails!`);
-        break;
-      }
-      updates.summonActive        = false;
-      updates.summonTurns         = 0;
-      updates.leviathanSummoned   = false;
-      // Diminishing-returns mitigation for skill damage (prevents 1-damage at high rank)
-    const rawEffDefS = Math.floor(monster.def * defBreakFactor);
-    const _skillDefRatio = rawEffDefS / (rawEffDefS + 50);
-    const effectiveDef = Math.round(primaryVal * _skillDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * sk.mult) - effectiveDef);
-      if (b.echoActive) { dmg *= 2; updates.echoActive = false; log.push(`🔁 Echo-strike doubles the hit!`); }
-      monHp = Math.max(0, monHp - dmg);
-      log.push(`🌑 Profane Lord: All summons destroyed → ${dmg} damage!`);
-      break;
-    }
-    case "summonbuff": {
-      // Beast Empowerment — boosts summon damage
-      const prevBuff = b.summonBuff || 0;
-      updates.summonBuff = prevBuff + sk.summonBuffMult;
-      // Also boost active summon dmgPct immediately if summons are out
-      if (b.summonActive) {
-        updates.summonDmgPct = (b.summonDmgPct || 0) * (1 + sk.summonBuffMult);
-      }
-      log.push(`🐉 ${skillName}: Summon damage boosted by +${Math.round(sk.summonBuffMult*100)}%!`);
-      break;
-    }
-    default: {
-      // Diminishing-returns mitigation for skill damage (prevents 1-damage at high rank)
-    const rawEffDefS = Math.floor(monster.def * defBreakFactor);
-    const _skillDefRatio = rawEffDefS / (rawEffDefS + 50);
-    const effectiveDef = Math.round(primaryVal * _skillDefRatio);
-      dmg = Math.max(1, Math.round(primaryVal * 1.05) - effectiveDef);
-      monHp = Math.max(0, monHp - dmg);
-      log.push(`⚔️ ${skillName}: ${dmg} damage.`);
-    }
-  }
-
-  return { playerDmg: dmg, playerHp, playerMana, monsterHp: monHp, log, updates };
+function _applySkill(skillName, playerHp, playerMana, playerHpMax, monster, stats, battleState) {
+  return applySharedBattleSkill(skillName, playerHp, playerMana, playerHpMax, monster, stats, battleState, _charData);
 }
- 
+
 let _currentBattle = null;
  
 // ── Encounter popup: shown before battle starts ──
@@ -10596,369 +7872,144 @@ window._toggleAutoBattleMelee = function() {
 
 function _launchAutoBattleLoop(grade, zoneName) {
   _autoBattleRunning = true;
-
-  const char          = _charData;
-  const poolSize      = (zoneName && ZONE_POOL_SIZE_BY_NAME[zoneName]) || ZONE_POOL_SIZE[grade] || 40;
-  const stats         = _resolveCombatStats(char);
-  const primary       = _getPrimaryStat(char.charClass, stats);
-  const classSkills   = _getActiveBattleSkills();
-
-  let killCount    = 0; // tracks kills THIS session only (for in-memory pool guard)
-  // Totals for the summary popup shown when this auto-battle ends
-  window._autoSession = { zone: zoneName, grade, kills: 0, gold: 0, xp: 0, items: {}, levelUps: 0, startedAt: Date.now(), reason: '', shown: false };
-  let skillIdx     = 0;
-  let playerHp     = char.hp    ?? effectiveMaxHp(char);
-  let playerMana   = char.mana  ?? effectiveMaxMana(char);
-  const playerHpMax   = effectiveMaxHp(char);
-  const playerManaMax = effectiveMaxMana(char);
-
-  // Read existing kill count so HUD reflects real state (e.g. resuming after manual fights)
+  const char = _charData;
+  const poolSize = (zoneName && ZONE_POOL_SIZE_BY_NAME[zoneName]) || ZONE_POOL_SIZE[grade] || 40;
+  const rankIdx = Math.max(0, ['Wanderer','Follower','Disciple','Master','Exalted','Crown','Supreme','Legend','Myth','Eternal'].indexOf(char.rank || 'Wanderer'));
+  const unlocked = new Set((BATTLE_SKILLS[char.charClass] || []).slice(0, Math.max(2, rankIdx * 2 + 2)));
+  const classSkills = _getActiveBattleSkills().filter(sk => unlocked.has(sk.name));
+  let killCount = 0;
+  let currentBattle = null;
   const existingKills = _getZoneKills(zoneName).count || 0;
-  // Remaining capacity this session = how many more can be killed before pool exhausts
   const sessionCap = Math.max(0, poolSize - existingKills);
+  window._autoSession = { zone:zoneName, grade, kills:0, gold:0, xp:0, items:{}, levelUps:0, startedAt:Date.now(), reason:'', shown:false };
 
-  // Switch to battle arena, show auto HUD, hide manual actions
-  console.log('[BATTLE] Auto-battle: setting arena to display=block');
-  document.getElementById('battle-zone-select').style.display   = 'none';
-  document.getElementById('zone-pool-exhausted').style.display  = 'none';
-  document.getElementById('battle-result').style.display        = 'none';
-  document.getElementById('battle-arena').style.display         = 'block';
-  document.getElementById('battle-actions').style.display       = 'none';
-  document.getElementById('auto-battle-bar').style.display      = 'none';
-  document.getElementById('auto-battle-hud').style.display      = 'block';
-  // Scroll to top so arena is visible on mobile
-  const _mcAuto = document.querySelector('.main-content');
-  if (_mcAuto) _mcAuto.scrollTop = 0;
-  console.log('[BATTLE] Auto-battle arena setup complete');
-
-  // Seed HUD pool counter with real existing count
+  document.getElementById('battle-zone-select').style.display = 'none';
+  document.getElementById('zone-pool-exhausted').style.display = 'none';
+  document.getElementById('battle-result').style.display = 'none';
+  document.getElementById('battle-arena').style.display = 'block';
+  document.getElementById('battle-actions').style.display = 'none';
+  document.getElementById('auto-battle-bar').style.display = 'none';
+  document.getElementById('auto-battle-hud').style.display = 'block';
   const poolSizeEl = document.getElementById('auto-pool-size');
   if (poolSizeEl) poolSizeEl.textContent = poolSize;
   document.getElementById('auto-kill-count').textContent = existingKills;
-  const initPct = Math.min(100, Math.round((existingKills / poolSize) * 100));
-  document.getElementById('auto-pool-fill').style.width = initPct + '%';
-
-  // Player identity
-  set('battle-player-name', char.name || '—');
-  set('battle-player-rank', `${char.rank||'Wanderer'} Lv.${_displayLevel(char.level||1)}`);
-  const playerAvatarEl = document.getElementById('player-battle-avatar');
-  if (playerAvatarEl && char) {
-    const av = char.avatarUrl;
-    playerAvatarEl.innerHTML = av?.startsWith('http')
-      ? `<img src="${av}" style="width:60px;height:60px;border-radius:50%;border:2px solid var(--gold-dim);object-fit:cover;"/>`
-      : `<span style="font-size:2.2rem">${av || '⚔️'}</span>`;
-  }
-  updateBattleBars(0, 1, playerHp, playerHpMax, playerMana, playerManaMax);
-  _renderBattlePotionStrip(); // show potions at battle start
-
+  const fill = document.getElementById('auto-pool-fill');
+  if (fill) fill.style.width = Math.min(100, Math.round(existingKills / poolSize * 100)) + '%';
   const logEl = document.getElementById('battle-log');
-  if (logEl) logEl.innerHTML = ''; _clearBattleStatus();
-  addBattleLog(`🔄 Auto-battle started in <b>${zoneName}</b> — ${poolSize} monsters await!`);
+  if (logEl) logEl.innerHTML = '';
+  _clearBattleStatus();
+  addBattleLog('🔄 Auto-battle started in <b>' + (zoneName || 'the wilds') + '</b> — ' + poolSize + ' monsters await!');
 
-  async function fightOneMonster() {
+  const updateHud = (state) => {
+    if (!state) return;
+    updateBattleBars(state.monster.hp, state.monster.maxHp || state.monster.hp, state.playerHp, effectiveMaxHp(_charData), state.playerMana, effectiveMaxMana(_charData));
+    window._autoBattleLiveHp = state.playerHp;
+    window._autoBattleLiveMana = state.playerMana;
+    if (state.monster) {
+      set('monster-name', state.monster.name);
+      set('monster-grade', state.monster.levelBand ? 'Lv. ' + state.monster.levelBand : 'Grade ' + state.monster.grade);
+      _renderMonsterAvatar('monster-avatar-emoji', state.monster);
+    }
+  };
+  const chooseAction = (state) => {
+    if (_autoBattleForceMelee) return { action:'melee' };
+    const affordable = classSkills.filter(sk => (sk.mana || 0) <= state.playerMana);
+    const byType = type => affordable.filter(sk => sk.type === type);
+    const b = state.battle || {};
+    const lowHp = state.playerHp / effectiveMaxHp(_charData) < 0.25;
+    const manaPct = state.playerMana / Math.max(1, effectiveMaxMana(_charData));
+    let used = lowHp ? (byType('heal')[0] || byType('hpbuff')[0] || byType('hot')[0]) : null;
+    if (!used && !(b.buff_str || b.buff_int || b.buff_dex)) used = byType('buff')[0];
+    if (!used && !b.monsterStunned && !b.monsterSkillLocked && manaPct > 0.3 && Math.random() < 0.3) used = byType('stun')[0] || byType('skillock')[0];
+    if (!used && !b.dotActive) used = byType('dot')[0];
+    if (!used && (b.buff_str || b.buff_int || b.buff_dex) && b.dotActive && manaPct > 0.4) {
+      used = affordable.filter(sk => ['damage','execute','multihit'].includes(sk.type)).sort((a,b) => (b.mult || b.multPerHit || 1) - (a.mult || a.multPerHit || 1))[0];
+    }
+    if (!used) {
+      const pool = affordable.filter(sk => manaPct >= 0.6 || (sk.mana || 0) < 40).sort((a,b) => (b.mult || 1) - (a.mult || 1));
+      used = pool.find(sk => sk.type !== 'sacrificial') || pool[0];
+    }
+    return used ? { action:'skill', skillName:used.name, skill:used } : { action:'melee' };
+  };
+
+  async function nextMonster() {
     if (!_autoBattleRunning) return;
-    // Also guard against lingering calls when player HP already hit 0
-    if (playerHp <= 0) { _autoBattleRunning = false; return; }
-
-    // killCount is in-memory this session; sessionCap is how many remain before pool exhausts
     if (killCount >= sessionCap) {
       _autoBattleRunning = false;
-      await _stopAutoBattleCleanup(playerHp, playerMana);
+      await _stopAutoBattleCleanup(_charData.hp || 0, _charData.mana || 0);
       window._showPoolExhausted(zoneName, grade);
       return;
     }
-
-    const monster    = _generateMonster(grade, zoneName);
-    let   monHp      = monster.hp;
-
-    set('monster-name',  monster.name);
-    set('monster-grade', monster.levelBand ? `Lv. ${monster.levelBand}` : `Grade ${monster.grade}`);
-    _renderMonsterAvatar('monster-avatar-emoji', monster);
-    addBattleLog(`👹 ${monster.name} appears! (${monHp} HP)`);
-
-    // ── Per-monster battle state (buffs, DoT, stun, etc.) ──
-    let battleState = {};  // tracks buffs/debuffs across turns for this monster
-
-    // Combat loop for this monster
-    while (monHp > 0 && playerHp > 0 && _autoBattleRunning) {
-      // Pull potion heal from _charData only when a potion was actually just used
-      if (_autoBattlePotionPending) {
-        // BUG FIX: use the exact healed values stored by _useBattlePotion instead of
-        // Math.max(playerHp, _charData.hp). The old approach could revert to pre-battle
-        // HP if _charData was refreshed from Firestore mid-battle (which writes the
-        // character's out-of-battle HP). _autoBattleHealedHp/_Mana are set atomically
-        // by _useBattlePotion right after the heal is computed, before any async ops.
-        if (_autoBattleHealedHp   !== null) playerHp   = _autoBattleHealedHp;
-        if (_autoBattleHealedMana !== null) playerMana = _autoBattleHealedMana;
-        _autoBattlePotionPending = false;
-        _autoBattleHealedHp      = null;
-        _autoBattleHealedMana    = null;
-      }
-      // No mana regen during combat — skills have real cost.
-      // Out-of-battle passive regen (_regenTick) handles mana recovery.
-
-      // ── Tick DoT on monster ──
-      if (battleState.dotActive && battleState.dotTurns > 0) {
-        const dotDmg = Math.round((monster.maxHp || monster.hp) * battleState.dotPct);
-        monHp = Math.max(0, monHp - dotDmg);
-        battleState.dotTurns--;
-        if (battleState.dotTurns <= 0) battleState.dotActive = false;
-        if (battleState.dotLifesteal) playerHp = Math.min(playerHpMax, playerHp + dotDmg);
-        addBattleLog(`🩸 ${battleState.dotLabel||'Bleed'}: ${dotDmg} dmg to monster!`);
-        if (monHp <= 0) break;
-      }
-
-      // ── Tick summon on monster ──
-      if (battleState.summonActive && battleState.summonTurns > 0) {
-        const intBuff = Math.round((stats.int || 10) * (1 + (battleState.buff_int || 0)));
-        const sumDmg = Math.round(intBuff * (battleState.summonDmgPct || 0.40));
-        monHp = Math.max(0, monHp - sumDmg);
-        if (!battleState.leviathanSummoned) battleState.summonTurns--;
-        if (battleState.summonTurns <= 0) battleState.summonActive = false;
-        addBattleLog(`🐉 Summon: ${sumDmg} dmg!`);
-        if (monHp <= 0) break;
-      }
-
-      // ── Tick HoT on player ──
-      if (battleState.hotActive && battleState.hotTurns > 0) {
-        const hotHeal = Math.round(playerHpMax * battleState.hotPct * healingReceivedMult(_charData));
-        playerHp = Math.min(playerHpMax, playerHp + hotHeal);
-        battleState.hotTurns--;
-        if (battleState.hotTurns <= 0) battleState.hotActive = false;
-      }
-
-      const _monHpBeforeAction = monHp;   // for Nibblit: damage dealt by this action
-      // ── Priority-based AI skill selection (spec Section 7) ──────────────
-      // P1 Survival: heal if HP < 25%
-      // P2 Buff maintenance: buff if no offensive buff active
-      // P3 Stun: 30% chance to stun if no control on monster
-      // P4 DoT: apply if no DoT active
-      // P5 Heavy damage: hardest hitter if buffed + monster debuffed
-      // P6 Default: highest-damage affordable skill
-      let usedSkill = null;
-      if (!_autoBattleForceMelee) {
-        const affordable = classSkills.filter(sk => (sk.mana || 0) <= playerMana);
-        const byType     = t => affordable.filter(sk => sk.type === t);
-        const hasOffBuff = battleState.buff_str > 0 || battleState.buff_int > 0 || battleState.buff_dex > 0;
-        const hasControl = battleState.monsterStunned || battleState.monsterSkillLocked;
-        const hasDoT     = battleState.dotActive;
-        const isLowHp    = playerHp / playerHpMax < 0.25;
-        const manaPct    = playerMana / playerManaMax;
-
-        if (isLowHp) {
-          // P1 — heal
-          usedSkill = byType('heal')[0] || byType('hpbuff')[0] || byType('hot')[0] || null;
-        }
-        if (!usedSkill && !hasOffBuff) {
-          // P2 — buff up
-          usedSkill = byType('buff')[0] || null;
-        }
-        if (!usedSkill && !hasControl && manaPct > 0.3 && Math.random() < 0.30) {
-          // P3 — stun/silence
-          usedSkill = byType('stun')[0] || byType('skillock')[0] || null;
-        }
-        if (!usedSkill && !hasDoT) {
-          // P4 — apply DoT
-          usedSkill = byType('dot')[0] || null;
-        }
-        if (!usedSkill && hasOffBuff && hasDoT && manaPct > 0.4) {
-          // P5 — heavy damage
-          const heavy = affordable.filter(sk => sk.type === 'damage' || sk.type === 'execute' || sk.type === 'multihit');
-          heavy.sort((a, b) => (b.mult || b.multPerHit || 1) - (a.mult || a.multPerHit || 1));
-          usedSkill = heavy[0] || null;
-        }
-        if (!usedSkill) {
-          // P6 — default: highest multiplier affordable; avoid advanced if mana < 60%
-          const pool = affordable.filter(sk => manaPct >= 0.6 || (sk.mana || 0) < 40);
-          pool.sort((a, b) => (b.mult || 1) - (a.mult || 1));
-          usedSkill = pool.find(sk => sk.type !== 'sacrificial') || pool[0] || null;
-        }
-      }
-
-      const skillEl = document.getElementById('auto-current-skill');
-      if (!usedSkill) {
-        // No affordable skill — auto-switched to melee. Show clear indicator.
-        const reason = _autoBattleForceMelee ? 'MELEE ONLY' : 'MP exhausted';
-        if (skillEl) skillEl.textContent = `⚔ Melee Strike (${reason})`;
-      } else {
-        // Show skill name and MP cost so player can see mana being consumed
-        const manaCost = usedSkill.mana || 0;
-        if (skillEl) skillEl.textContent = manaCost > 0
-          ? `${usedSkill.name} (-${manaCost} MP)`
-          : usedSkill.name;
-      }
-
-      let dmg = 0;
-      if (usedSkill) {
-        // Deduct mana cost before applying skill (mirrors manual battle path)
-        playerMana = Math.max(0, playerMana - (usedSkill.mana || 0));
-        // Clone monster with correct hp for _applySkill
-        const monsterSnap = { ...monster, hp: monHp };
-        const result = _applySkill(usedSkill.name, playerHp, playerMana, playerHpMax, monsterSnap, stats, battleState);
-        dmg        = result.playerDmg;
-        playerHp   = result.playerHp;
-        // _applySkill doesn't re-deduct mana; keep our already-deducted value
-        // (result.playerMana is passed-through unchanged inside _applySkill)
-        monHp      = result.monsterHp;
-        // Merge skill updates into battleState
-        Object.assign(battleState, result.updates);
-      } else {
-        // Melee — apply defBreak if active
-        const defBreakFact = battleState.defBreak ? (1 - (battleState.defBreakAmt || 0)) : 1;
-        const effectiveDef = Math.floor(monster.def * defBreakFact * 0.5);
-        dmg = Math.max(1, primary - effectiveDef);
-        if (battleState.defBreak) { battleState.defBreak = false; battleState.defBreakAmt = 0; }
-        // Death Mark
-        if (battleState.deathMark) { dmg = Math.round(dmg * (1 + (battleState.deathMarkBonus || 0.60))); battleState.deathMark = false; }
-        // Crit
-        const _mCrit = _rollCrit(_calcCritChance(char, battleState));
-        if (_mCrit.isCrit) { dmg = Math.round(dmg * 1.5); addBattleLog(`⚡ CRITICAL HIT!`); _spawnDmgFloat('monster-hp-fill', dmg, 'crit'); }
-        else { _spawnDmgFloat('monster-hp-fill', dmg, 'normal'); }
-        monHp = Math.max(0, monHp - dmg);
-      }
-
-      // Nibblit: chance to lifesteal the damage this action dealt
-      {
-        const _dealt = _monHpBeforeAction - monHp;
-        if (_dealt > 0 && Math.random() < lifestealChance(char)) {
-          const _ls = Math.min(_dealt, playerHpMax - playerHp);
-          if (_ls > 0) { playerHp += _ls; addBattleLog(`🩸 Nibblit siphons ${_ls} HP!`); }
-        }
-      }
-      // Monster counter-attack (skip if stunned or skip-on-killed)
-      if (monHp > 0) {
-        if (battleState.monsterStunned) {
-          battleState.monsterStunned = false;
-          addBattleLog(`💫 Monster stunned — skips attack!`);
-          _spawnDmgFloat('player-hp-fill', 'STUNNED!', 'stun');
-        } else {
-          const _mit3 = Math.min(Math.floor((stats.def||10) * 0.3), Math.floor(monster.atk * 0.75));
-          const buffDefFact = battleState.buff_def ? (1 + battleState.buff_def) : 1;
-          let mdmg = Math.max(Math.ceil(monster.atk * 0.25), Math.round((monster.atk - _mit3) / buffDefFact));
-          if (battleState.monsterSkillLocked) { mdmg = Math.max(1, Math.round(mdmg * 0.50)); battleState.monsterSkillLocked = false; }
-          if (battleState.shieldPct) { const blocked = Math.round(mdmg * battleState.shieldPct); mdmg = Math.max(0, mdmg - blocked); battleState.shieldPct = 0; }
-          const _raceAB = (char.race || '').toLowerCase();
-          if (_raceAB.includes('elder dragon')) mdmg = Math.round(mdmg * 0.80);
-          else if (_raceAB.includes('dragonborn')) mdmg = Math.round(mdmg * 0.90);
-          // Dodge roll
-          const _dodgeChance = _calcDodgeChance(stats.dex || 10, monster.dex || 10);
-          if (_rollDodge(_dodgeChance)) {
-            addBattleLog(`💨 You dodged the attack!`);
-            _spawnDmgFloat('player-hp-fill', 'DODGE', 'dodge');
-          } else {
-            playerHp = Math.max(0, playerHp - mdmg);
-            _spawnDmgFloat('player-hp-fill', mdmg, 'normal');
-          }
-        }
-        // ── Buff duration expiry (end of round, after monster acts) ──
-        _tickBuffDurations(battleState);
-        // ── Update status HUD ──
-        _renderBattleStatus(battleState, true);
-      }
-
-      // Spriglet: HP regen at the end of each combat turn
-      if (playerHp > 0) {
-        const _reg = Math.min(combatRegenAmount(char, playerHpMax), playerHpMax - playerHp);
-        if (_reg > 0) { playerHp += _reg; addBattleLog(`🌿 Spriglet restores ${_reg} HP.`); }
-      }
-      updateBattleBars(monHp, monster.hp, playerHp, playerHpMax, playerMana, playerManaMax);
-      // Keep live values accessible so _useBattlePotion can sync _charData before healing
-      window._autoBattleLiveHp   = playerHp;
-      window._autoBattleLiveMana = playerMana;
-      await new Promise(r => setTimeout(r, 420));
-    }
-
-    if (!_autoBattleRunning) return;
-
-    // ── Player defeated ──
-    if (playerHp <= 0) {
-      // Set flag FIRST before any awaits — prevents recursive fightOneMonster() slipping through
+    try {
+      const started = (await httpsCallable(functions, 'startBattle')({ grade, zoneName:zoneName || null, mode:'auto' })).data;
+      currentBattle = { ...started, grade, zoneName, mode:'auto', status:'active' };
+      updateHud(currentBattle);
+      addBattleLog('👹 ' + started.monster.name + ' appears! (' + started.monster.hp + ' HP)');
+      await fightMonster();
+    } catch (err) {
       _autoBattleRunning = false;
-      addBattleLog('💀 You were defeated during auto-battle!');
-      // Capture uid before async state changes
-      const defeatedUid = _uid;
-      await _gameAction('die');   // server halves the inventory and marks the character dead
-      // Write activity directly — bypass logActivity() to avoid any global state issues post-death
-      try {
-        await addDoc(collection(db, 'activity', defeatedUid, 'events'), {
-          icon: '💀',
-          message: '<b>Defeated in auto-battle.</b> Inventory halved. Resurrection available in 5 hours.',
-          color: '#e05555',
-          timestamp: serverTimestamp(),
-        });
-        _pushActivityUI('💀', '<b>Defeated in auto-battle.</b> Inventory halved. Resurrection available in 5 hours.', '#e05555', new Date());
-      } catch(e) { console.warn('[Death] Failed to log activity:', e); }
-      await refreshCharData();
-      window._autoBattleLiveHp   = undefined;
-      window._autoBattleLiveMana = undefined;
-      document.getElementById('auto-battle-hud').style.display = 'none';
-      showBattleResult({ status:'defeat', log:['💀 You were defeated during auto-battle!'] });
-      if (window._autoSession) window._autoSession.reason = 'You were defeated. Your inventory was halved and you can resurrect in 5 hours.';
-      window._showAutoBattleSummary?.('defeat');
-      return;
-    }
-
-    // ── Monster defeated — award rewards ──
-    killCount++;
-    const _kr = await _claimKill({ grade, zoneName, source: 'auto', hp: playerHp, mana: playerMana });
-    const drops   = _kr?.drops || { gold: 0, items: [] };
-    const expGain = _kr?.expGain || 0;
-    let leveledUp = false;
-    if (_kr) {
-      const { newLevel, newRank } = _kr.px;
-      leveledUp = _kr.px.leveledUp;
-      _applyKillRewardLocal(_kr, drops);   // char === _charData, so HUD/char stay in sync
-      const _as = window._autoSession;
-      if (_as) {
-        _as.kills++; _as.gold += (drops.gold || 0); _as.xp += (expGain || 0);
-        if (leveledUp) _as.levelUps++;
-        (drops.items || []).forEach(it => { const nm = typeof it === 'string' ? it : it?.name; if (nm) _as.items[nm] = (_as.items[nm] || 0) + ((typeof it === 'object' && it.qty) || 1); });
-      }
-      if (leveledUp) {
-        addBattleLog(`🎉 LEVEL UP! Now Level ${newLevel} ${newRank}!`);
-        window.showToast(`🎉 LEVEL UP! Now Level ${newLevel} ${newRank}!`, 'success');
-      }
-    } else {
-      _toastKillClaimFailure();
-      if (_lastKillClaimError?.message?.includes('Hourly kill limit')) {
-        addBattleLog('⛔ Hourly kill limit reached — auto-battle stopped.');
-        if (window._autoSession) window._autoSession.reason = 'You hit the hourly kill limit.';
-        window._stopAutoBattle?.();
-        return;
-      }
-      if (_lastKillClaimError?.details?.zone) {
-        addBattleLog('⛔ The zone is empty — auto-battle stopped.');
+      const message = err?.message || 'Auto-battle failed.';
+      addBattleLog('⛔ ' + message);
+      if (/respawn|zone|monsters/i.test(message)) {
         if (window._autoSession) window._autoSession.reason = 'The zone is empty. Its monsters respawn soon.';
-        window._stopAutoBattle?.();
+        await _stopAutoBattleCleanup(_charData.hp || 0, _charData.mana || 0);
         window._showPoolExhausted?.(zoneName, grade);
-        return;
+      } else {
+        if (window._autoSession) window._autoSession.reason = message;
+        await httpsCallable(functions, 'stopBattle')({}).catch(() => {});
+        await _stopAutoBattleCleanup(_charData.hp || 0, _charData.mana || 0);
+        window.showToast(message, 'error');
       }
     }
-    addBattleLog(`✅ ${monster.name} defeated! +${drops.gold}💰 +${expGain} EXP`);
-
-    // Update HUD kill counter — show total kills in zone (existing + this session)
-    const totalKills = existingKills + killCount;
-    document.getElementById('auto-kill-count').textContent = totalKills;
-    const pct = Math.min(100, Math.round((totalKills / poolSize) * 100));
-    document.getElementById('auto-pool-fill').style.width = pct + '%';
-
-    // Persist kill + incremental rewards to Firestore
-    // FIXED: Use increment() for gold/xp so this write merges with any concurrent
-    // change (bestow, trade, etc.) rather than overwriting it with a stale value.
-    // Inventory is written directly because it's already built on top of _charData
-    // which was refreshed at battle start; for long sessions this is still safer
-    // because at least gold/xp won't stomp concurrent changes.
-    const isElite = ['B','A','S'].includes(grade);
-    await window._recordZoneKill(zoneName, grade);
-    await _incrementQuest('kill', 1);
-    logActivity('⚔️', `<b>Auto: Defeated ${monster.name}</b>${isElite?' <span style="color:#e8d070">[Elite]</span>':''} · +${drops.gold}💰 +${expGain} EXP`, isElite ? '#e8d070' : '#e05555');
-
-    // Small pause between monsters, then continue
-    await new Promise(r => setTimeout(r, 600));
-    fightOneMonster();
   }
 
-  fightOneMonster();
+  async function fightMonster() {
+    while (_autoBattleRunning && currentBattle?.status === 'active') {
+      const picked = chooseAction(currentBattle);
+      const skillEl = document.getElementById('auto-current-skill');
+      if (skillEl) skillEl.textContent = picked.skill ? picked.skill.name + ((picked.skill.mana || 0) ? ' (-' + picked.skill.mana + ' MP)' : '') : '⚔ Melee Strike';
+      const result = await _clientBattleTurn(picked.action, picked.skillName || null);
+      currentBattle = result.battle || currentBattle;
+      for (const line of (result.log || [])) addBattleLog(line);
+      updateHud({ ...currentBattle, playerHp:result.hp, playerMana:result.mana, monster:result.monster || currentBattle.monster });
+      if (result.status === 'ongoing') {
+        await new Promise(resolve => setTimeout(resolve, 420));
+        continue;
+      }
+      if (result.status === 'victory') {
+        killCount++;
+        const rewards = result.rewards || {};
+        const drops = rewards.drops || { gold:0, items:[] };
+        const session = window._autoSession;
+        if (session) {
+          session.kills++; session.gold += drops.gold || 0; session.xp += rewards.expGain || 0;
+          if (rewards.px?.leveledUp) session.levelUps++;
+          for (const item of drops.items || []) { const name = typeof item === 'string' ? item : item?.name; if (name) session.items[name] = (session.items[name] || 0) + ((item && typeof item === 'object' && item.qty) || 1); }
+        }
+        const zoneState = result.battle?.zone;
+        if (zoneState && zoneName) _setZoneKillsLocal(zoneName, zoneState);
+        document.getElementById('auto-kill-count').textContent = (existingKills + killCount);
+        const poolFill = document.getElementById('auto-pool-fill');
+        if (poolFill) poolFill.style.width = Math.min(100, Math.round((existingKills + killCount) / poolSize * 100)) + '%';
+        if (result.leveledUp) window.showToast('🎉 LEVEL UP! Now Level ' + result.newLevel + ' ' + result.newRank + '!', 'success');
+        await new Promise(resolve => setTimeout(resolve, 850));
+        return nextMonster();
+      }
+      if (result.status === 'defeat') {
+        _autoBattleRunning = false;
+        await refreshCharData();
+        await _stopAutoBattleCleanup(0, 0);
+        if (window._autoSession) window._autoSession.reason = 'You were defeated. Your inventory was halved and you can resurrect in 5 hours.';
+        window._showAutoBattleSummary?.('defeat');
+        return;
+      }
+      _autoBattleRunning = false;
+      await _stopAutoBattleCleanup(_charData.hp || 0, _charData.mana || 0);
+      return;
+    }
+  }
+
+  nextMonster();
 }
 
 window._stopAutoBattle = function() {
@@ -10970,6 +8021,7 @@ window._stopAutoBattle = function() {
   if (meleeBtn) { meleeBtn.textContent = "⚔ MELEE ONLY: OFF"; meleeBtn.style.borderColor = ""; meleeBtn.style.color = ""; }
   const hp   = _charData?.hp   ?? 0;
   const mana = _charData?.mana ?? 0;
+  httpsCallable(functions, 'stopBattle')({}).catch(e => console.warn('[Battle] stop request failed:', e));
   _stopAutoBattleCleanup(hp, mana);
 };
 
@@ -10977,63 +8029,6 @@ window._stopAutoBattle = function() {
 // Without this, closing the tab or switching pages while auto-battle or a manual
 // fight is running leaves HP at full because the normal save only fires on
 // explicit stop/victory/defeat.  visibilitychange fires reliably on mobile too.
-(function _registerBattleExitSave() {
-  function _flushHp() {
-    try {
-      const uid = window._uid || _uid;
-      if (!uid) return;
-      // Auto-battle: live HP is tracked in _autoBattleLiveHp
-      const abHp   = window._autoBattleLiveHp;
-      const abMana = window._autoBattleLiveMana;
-      if (_autoBattleRunning && abHp !== undefined) {
-        // Use sendBeacon for reliability during page unload
-        const payload = JSON.stringify({ hp: abHp, mana: abMana ?? (_charData?.mana ?? 0) });
-        // Can't await here — best-effort via sendBeacon to a no-op endpoint isn't possible
-        // with Firestore SDK during unload. Instead we mark _charData and rely on the
-        // next session's refreshCharData to pick up the doc written by _stopAutoBattleCleanup.
-        // The real fix is: stop the loop cleanly and write synchronously.
-        _autoBattleRunning = false;
-        if (uid && window.db) {
-          import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js")
-            .then(({ doc, updateDoc }) => updateDoc(doc(window.db, 'characters', uid), { hp: abHp, mana: abMana ?? (_charData?.mana ?? 0) }))
-            .catch(() => {});
-        }
-      } else if (!_autoBattleRunning && window._charData) {
-        // Manual fight: save current HP from the battle doc (which has live playerHp)
-        // _charData.hp is only updated on victory/defeat, so read from battles doc instead.
-        const arena = document.getElementById('battle-arena');
-        if (arena && arena.style.display !== 'none') {
-          if (uid && window.db) {
-            import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js")
-              .then(async ({ doc, getDoc, updateDoc }) => {
-                try {
-                  const bSnap = await getDoc(doc(window.db, 'battles', uid));
-                  if (bSnap.exists() && bSnap.data().status === 'active') {
-                    const { playerHp, playerMana } = bSnap.data();
-                    if (playerHp !== undefined) {
-                      await updateDoc(doc(window.db, 'characters', uid), {
-                        hp: playerHp, mana: playerMana ?? (window._charData?.mana ?? 0)
-                      });
-                    }
-                  }
-                } catch(e2) { /* best-effort */ }
-              }).catch(() => {});
-          }
-        }
-      }
-    } catch(e) { /* best-effort */ }
-  }
-
-  // visibilitychange fires when the tab is hidden (switch tab, phone lock, app switch)
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') _flushHp();
-  });
-  // pagehide fires on navigation away / back-forward cache
-  window.addEventListener('pagehide', _flushHp);
-  // beforeunload as final fallback (some browsers block async ops here)
-  window.addEventListener('beforeunload', _flushHp);
-})();
-
 async function _stopAutoBattleCleanup(playerHp, playerMana) {
   window._autoBattleLiveHp   = undefined;
   window._autoBattleLiveMana = undefined;
@@ -11042,9 +8037,6 @@ async function _stopAutoBattleCleanup(playerHp, playerMana) {
   document.getElementById('battle-arena').style.display       = 'none';
   if (_battleMode !== 'boss') document.getElementById('battle-zone-select').style.display = 'block';
   updateZoneLocks();
-  try {
-    if (_uid) await updateDoc(doc(db, 'characters', _uid), { hp: playerHp, mana: playerMana });
-  } catch(e) { console.warn('Auto-battle stop save failed:', e); }
   await refreshCharData();
   _syncAllDisplays(_charData);
   logActivity('🛑', `Auto-battle stopped · ${playerHp} HP remaining`, '#aaa');
@@ -11433,6 +8425,7 @@ window._battleTurn = async function(action, skillName) {
 
     } else if (d.status === 'fled') {
       window.showToast('🐔 YOU CAN NEVER BE STRONG — You fled! (-10 gold)', 'error');
+      _currentBattle = null;
       await refreshCharData();
       // Return to zone select
       document.getElementById('battle-arena').style.display       = 'none';
@@ -11441,6 +8434,7 @@ window._battleTurn = async function(action, skillName) {
 
     } else {
       // victory or defeat
+      _currentBattle = null;
       await refreshCharData();
       showBattleResult(d);
     }
@@ -11614,49 +8608,20 @@ window._useBattlePotion = async function(itemName, kind) {
   updateBattleBars(monCur, monMax || 1, newHp, hpMax, newMana, manaMax);
   _renderBattlePotionStrip();
 
-  // ── Step 7: Write to Firestore in the background (non-blocking) ───────────
-  // _invWrite uses a transaction so it reads fresh server inventory and deducts
-  // exactly one potion regardless of any concurrent writes. We fire-and-forget
-  // from the battle loop's perspective — the player already sees the result.
-  // The SERVER takes the potion out of the real inventory (a potion you don't have is refused).
-  // The heal itself is applied above for instant feedback — battle HP lives in the fight, not on
-  // the character document, and the kill payout carries it to the server at the end.
+  // Battle potions are consumed and applied to the server-owned battle atomically.
   const capturedItemName = itemName;
-  _itemAction('useItem', { name: capturedItemName, kind: isHpPotion ? 'hp' : 'mana', inBattle: true }).then(() => {
-    // After the write settles, keep the live HP/Mana and the locally-decremented inventory
-    // (the server copy is only pulled when the battle ends).
-    if (_charData) {
-      if (_autoBattleRunning || document.getElementById('battle-arena')?.style.display !== 'none') {
-        const curLiveHp   = window._autoBattleLiveHp;
-        const curLiveMana = window._autoBattleLiveMana;
-        if (curLiveHp   !== undefined) _charData.hp   = curLiveHp;
-        if (curLiveMana !== undefined) _charData.mana = curLiveMana;
-        _charData.inventory = localInv;
-        window._allInvItems = localInv;
-      }
-    }
-    _renderBattlePotionStrip();
-  }).catch(e => {
+  const potionWrite = httpsCallable(functions, 'useBattlePotion')({ name:capturedItemName }).then(({ data }) => {
+        if (_charData) {
+          _charData.inventory = data.inventory;
+          _charData.hp = data.playerHp;
+          _charData.mana = data.playerMana;
+          window._allInvItems = data.inventory;
+        }
+      });
+  potionWrite.then(() => _renderBattlePotionStrip()).catch(e => {
     if (e && e.userAbort) window.showToast(e.message, 'error');
     else console.warn('[BattlePotion] server write failed:', e);
   });
-
-  // Manual fight mode: update the battles doc so _clientBattleTurn reads the
-  // correct value on the next turn. Only write the field that actually changed —
-  // writing both was resetting the untouched stat to a stale snapshot value.
-  if (!_autoBattleRunning) {
-    try {
-      const uid = auth.currentUser?.uid;
-      if (uid) {
-        const battleUpdate = isHpPotion   ? { playerHp:   newHp   }
-                           : isManaPotion ? { playerMana: newMana }
-                           : {};
-        if (Object.keys(battleUpdate).length) {
-          await updateDoc(doc(db, 'battles', uid), battleUpdate);
-        }
-      }
-    } catch(_) {}
-  }
 
   await _incrementQuest(kind === 'hp' ? 'potion' : kind === 'mana' ? 'potion' : 'potion', 1);
   logActivity('🧪', `Used <b>${itemName}</b> during battle.`, '#888');
@@ -12237,14 +9202,13 @@ document.addEventListener('DOMContentLoaded', function() {
   const _duelInitPoller = setInterval(() => {
     if (_uid && _charData) {
       clearInterval(_duelInitPoller);
-      if (document.getElementById('panel-battle')) checkActivePvpMatch();
       if (window.initDuelSystem)  window.initDuelSystem(_uid, _charData);
       if (window.initTradeSystem) window.initTradeSystem(_uid, _charData);
     }
   }, 200);
 });
 
-// Example: call setBattleMode('boss') or setBattleMode('pvp') to switch
+// Example: call setBattleMode('boss') to switch to boss raids.
 
 // Boss Raid State
 let _bossRaidParty = [];
@@ -12253,11 +9217,6 @@ let _bossRaidBoss = null;
 let _bossRaidState = null;
 let _suppressRaidAutoLaunch = false; // member-side guard: ignore snapshot re-trigger after leaving raid
 let _raidLaunchInProgress = false;  // dedup guard: prevent double-init when Firestore fires multiple snapshots
-
-// PVP State
-let _pvpPlayers = [];
-let _pvpTurnIdx = 0;
-let _pvpState = null;
 
 // ═══════════════════════════════════════════════════
 //  BOSS RAID — ARENA + TURN LOGIC
@@ -13145,633 +10104,6 @@ window.forceEndRaid = async function() {
   window.showBossSelect();
 };
 
-// ═══════════════════════════════════════════════════
-//  PVP SYSTEM — FULL IMPLEMENTATION
-// ═══════════════════════════════════════════════════
-
-let _pvpMatchUnsub    = null;
-let _pvpChalUnsub     = null;
-let _pvpCurrentMatch  = null;
-let _pvpAmChallenger  = false;
-
-// Called when player switches to PVP mode
-window.initPvpMode = function() {
-  if (_charData) {
-    document.getElementById('pvp-my-name').textContent = _charData.name || '—';
-    document.getElementById('pvp-my-rank').textContent = `${_charData.rank||'Wanderer'} Lv.${_displayLevel(_charData.level||1)}`;
-    const av = _charData.avatarUrl;
-    document.getElementById('pvp-my-avatar').innerHTML = av?.startsWith('http')
-      ? `<img src="${av}" style="width:40px;height:40px;border-radius:50%;object-fit:cover"/>`
-      : `<span style="font-size:1.6rem">${av||'⚔️'}</span>`;
-  }
-  _loadPvpPlayers();
-  _listenForChallenges();
-  _showPvpView('hub');
-};
-
-async function _loadPvpPlayers() {
-  const listEl = document.getElementById('pvp-player-list');
-  if (!listEl) return;
-  try {
-    const snap = await getDocs(collection(db, 'characters'));
-    const others = snap.docs.map(d => d.data()).filter(p => p.uid !== _uid && !p.isDeity && !p.isDead);
-    if (!others.length) {
-      listEl.innerHTML = `<div style="color:var(--text-dim);font-style:italic;font-size:0.85rem;padding:10px">No other players available right now.</div>`;
-      return;
-    }
-    listEl.innerHTML = others.map(p => {
-      const av = p.avatarUrl?.startsWith('http')
-        ? `<img src="${p.avatarUrl}" style="width:34px;height:34px;border-radius:50%;object-fit:cover"/>`
-        : `<span style="font-size:1.3rem">${p.avatarUrl||'⚔️'}</span>`;
-      return `<div class="pvp-player-row">
-        <div class="pvp-player-avatar">${av}</div>
-        <div style="flex:1">
-          <div style="font-size:0.86rem;color:var(--text)">${p.name||'Unknown'}</div>
-          <div style="font-family:var(--font-mono);font-size:0.6rem;color:var(--text-dim)">${p.rank||'Wanderer'} Lv.${_displayLevel(p.level||1)} · ${p.charClass||'—'}</div>
-        </div>
-        <div style="font-family:var(--font-mono);font-size:0.6rem;color:#5dbe85;margin-right:8px">HP ${p.hp??p.hpMax??100}</div>
-        <button class="btn-secondary" style="font-size:0.7rem;padding:5px 10px" onclick="window.challengePlayer('${p.uid}','${(p.name||'').replace(/'/g,"\'")}')">CHALLENGE</button>
-      </div>`;
-    }).join('');
-  } catch(e) { console.error('PVP player list:', e); }
-}
-
-function _listenForChallenges() {
-  if (_pvpChalUnsub) { _pvpChalUnsub(); _pvpChalUnsub = null; }
-  const q = query(collection(db, 'pvpChallenges'), where('targetId','==',_uid), where('status','==','pending'));
-  _pvpChalUnsub = onSnapshot(q, snap => {
-    if (snap.empty) { document.getElementById('pvp-incoming').style.display = 'none'; return; }
-    const ch = snap.docs[0].data();
-    window._pendingChallenge = ch;
-    document.getElementById('pvp-incoming').style.display = 'block';
-    document.getElementById('pvp-challenger-info').textContent = `⚔️ ${ch.challengerName} wants to fight you!`;
-    document.getElementById('pvp-challenge-wager-label').textContent = ch.wager > 0
-      ? `💰 Wager: ${ch.wager} gold (winner takes all)`
-      : 'Casual spar — no wager';
-  });
-}
-
-// Add participants array to PvP challenge doc for easier querying
-window.challengePlayer = async function(targetUid, targetName) {
-  const wager = parseInt(document.getElementById('pvp-wager')?.value||'0')||0;
-  if (wager > (_charData?.gold||0)) return window.showToast("Not enough gold for that wager", 'error');
-
-  const matchId = `${_uid}_vs_${targetUid}_${Date.now()}`;
-  const myData  = _buildFighter(_charData);
-
-  // Debug logging for permission troubleshooting
-  console.log("AUTH UID:", _uid);
-  console.log("PvP Challenge DATA:", {
-    matchId,
-    challengerId: _uid,
-    challengerName: _charData.name,
-    targetId: targetUid,
-    targetName,
-    wager,
-    status: 'pending',
-    challengerData: myData,
-    targetData: null,
-    createdAt: serverTimestamp ? serverTimestamp() : new Date(),
-  });
-
-  await setDoc(doc(db, 'pvpChallenges', matchId), {
-    matchId, challengerId:_uid, challengerName:_charData.name,
-    targetId:targetUid, targetName, wager,
-    status:'pending', challengerData:myData, targetData:null,
-    createdAt: serverTimestamp ? serverTimestamp() : new Date(),
-    participants: [_uid, targetUid],
-  });
-
-  // Send notification to challenged player
-  try {
-    await addDoc(collection(db, 'notifications'), {
-      uid: targetUid,
-      message: `⚔️ ${_charData.name} challenged you to a PvP duel!`,
-      read: false,
-      type: 'pvp-challenge',
-      timestamp: serverTimestamp ? serverTimestamp() : new Date(),
-      fromUid: _uid,
-      fromName: _charData.name,
-      matchId: matchId
-    });
-  } catch (e) {
-    console.warn('Failed to send PvP notification:', e);
-  }
-
-  window._myPvpMatchId = matchId;
-  window.showToast(`Challenge sent to ${targetName}! Waiting...`, 'info');
-
-  // Listen for response
-  _pvpMatchUnsub = onSnapshot(doc(db, 'pvpChallenges', matchId), snap => {
-    if (!snap.exists()) return;
-    const m = snap.data();
-    if (m.status === 'declined') { window.showToast(`${targetName} declined.`, 'error'); _pvpMatchUnsub?.(); return; }
-    if (m.status === 'active')   { _pvpAmChallenger = true; _enterPvpArena(m); }
-    if (m.status === 'complete') { _onPvpComplete(m); }
-  });
-};
-
-window.acceptPvpChallenge = async function() {
-  const ch = window._pendingChallenge;
-  if (!ch) return;
-  if ((ch.wager||0) > (_charData?.gold||0)) return window.showToast("Not enough gold to match wager", 'error');
-
-  const myData = _buildFighter(_charData);
-
-  await updateDoc(doc(db, 'pvpChallenges', ch.matchId), {
-    status:'active', targetData:myData,
-    currentTurnUid: ch.challengerId,
-    challengerHp: ch.challengerData.hp, challengerMana: ch.challengerData.mana,
-    targetHp: myData.hp, targetMana: myData.mana,
-    log: [`⚔️ ${ch.challengerName} vs ${_charData.name} — FIGHT!`],
-  });
-
-  // Notify challenger that their challenge was accepted
-  try {
-    await addDoc(collection(db, 'notifications'), {
-      uid: ch.challengerId,
-      message: `✅ ${_charData.name} accepted your PvP challenge!`,
-      read: false,
-      type: 'pvp-challenge-accepted',
-      timestamp: serverTimestamp ? serverTimestamp() : new Date(),
-      fromUid: _uid,
-      fromName: _charData.name,
-      matchId: ch.matchId
-    });
-  } catch (e) {
-    console.warn('Failed to notify challenger (accepted):', e);
-  }
-
-  window._myPvpMatchId = ch.matchId;
-  _pvpAmChallenger = false;
-  document.getElementById('pvp-incoming').style.display = 'none';
-
-  _pvpMatchUnsub = onSnapshot(doc(db, 'pvpChallenges', ch.matchId), snap => {
-    if (!snap.exists()) return;
-    const m = snap.data();
-    if (m.status === 'active')   _enterPvpArena(m);
-    if (m.status === 'complete') _onPvpComplete(m);
-  });
-};
-
-window.declinePvpChallenge = async function() {
-  const ch = window._pendingChallenge;
-  if (!ch) {
-    // _pendingChallenge lost (e.g. page refresh) — hide panel and bail
-    document.getElementById('pvp-incoming').style.display = 'none';
-    return;
-  }
-  try {
-    await updateDoc(doc(db, 'pvpChallenges', ch.matchId), { status:'declined' });
-  } catch(e) { console.warn('PVP decline write:', e); }
-  try {
-    await addDoc(collection(db, 'notifications'), {
-      uid: ch.challengerId,
-      message: `❌ ${_charData.name} declined your PvP challenge.`,
-      read: false,
-      type: 'pvp-challenge-declined',
-      timestamp: serverTimestamp ? serverTimestamp() : new Date(),
-      fromUid: _uid,
-      fromName: _charData.name,
-      matchId: ch.matchId
-    });
-  } catch (e) { console.warn('PVP decline notif:', e); }
-  document.getElementById('pvp-incoming').style.display = 'none';
-  window._pendingChallenge = null;
-};
-
-function _enterPvpArena(match) {
-  _pvpCurrentMatch = match;
-  _showPvpView('arena');
-  _refreshPvpArena(match);
-}
-
-function _refreshPvpArena(match) {
-  const isChallenger = match.challengerId === _uid;
-  const me  = isChallenger ? match.challengerData : match.targetData;
-  const opp = isChallenger ? match.targetData     : match.challengerData;
-  if (!me || !opp) return;
-
-  const myHp   = isChallenger ? (match.challengerHp  ?? me.hp)  : (match.targetHp    ?? me.hp);
-  const oppHp  = isChallenger ? (match.targetHp      ?? opp.hp) : (match.challengerHp ?? opp.hp);
-  const myMana = isChallenger ? (match.challengerMana ?? me.mana): (match.targetMana   ?? me.mana);
-
-  // Opponent
-  const oppAv = opp.avatarUrl?.startsWith('http')
-    ? `<img src="${opp.avatarUrl}" style="width:100%;height:100%;border-radius:50%;object-fit:cover"/>`
-    : `<span style="font-size:1.8rem">${opp.avatarUrl||'⚔️'}</span>`;
-  document.getElementById('pvp-opp-avatar').innerHTML  = oppAv;
-  document.getElementById('pvp-opp-name').textContent  = opp.name;
-  document.getElementById('pvp-opp-rank').textContent  = `${opp.rank} Lv.${_displayLevel(opp.level||1)}`;
-  document.getElementById('pvp-opp-hp-text').textContent = `${oppHp}/${opp.maxHp}`;
-  document.getElementById('pvp-opp-hp-fill').style.width = `${Math.max(0,(oppHp/opp.maxHp)*100)}%`;
-
-  // Me
-  const myAv = me.avatarUrl?.startsWith('http')
-    ? `<img src="${me.avatarUrl}" style="width:100%;height:100%;border-radius:50%;object-fit:cover"/>`
-    : `<span style="font-size:1.8rem">${me.avatarUrl||'🧑'}</span>`;
-  document.getElementById('pvp-me-avatar').innerHTML  = myAv;
-  document.getElementById('pvp-me-name').textContent  = me.name;
-  document.getElementById('pvp-me-rank').textContent  = `${me.rank} Lv.${_displayLevel(me.level||1)}`;
-  document.getElementById('pvp-me-hp-text').textContent = `${myHp}/${me.maxHp}`;
-  document.getElementById('pvp-me-hp-fill').style.width = `${Math.max(0,(myHp/me.maxHp)*100)}%`;
-  document.getElementById('pvp-me-mp-text').textContent = `${myMana}/${me.maxMana}`;
-  document.getElementById('pvp-me-mp-fill').style.width = `${Math.max(0,(myMana/me.maxMana)*100)}%`;
-
-  // Log
-  const logEl = document.getElementById('pvp-log');
-  if (logEl && match.log) {
-    logEl.innerHTML = match.log.slice(-20).map(l => `<div class="battle-log-entry">${l}</div>`).join('');
-    logEl.scrollTop = logEl.scrollHeight;
-  }
-
-  // Turn state
-  const isMyTurn = match.currentTurnUid === _uid;
-  document.getElementById('pvp-turn-actions').style.display = isMyTurn ? 'flex' : 'none';
-  document.getElementById('pvp-waiting-msg').style.display  = isMyTurn ? 'none' : 'block';
-}
-
-// ── PvP skill processor — full skill parity with farming battle ──
-function _getPrimaryStatKey(charClass) {
-  const map = { Warrior:'str', Guardian:'def', Arcanist:'int', Cleric:'int',
-                Hunter:'dex', Assassin:'dex', Summoner:'int' };
-  return map[charClass] || 'str';
-}
-
-function _applyPvpSkill(skillName, me, opp, myHp, oppHp, myMana, myState, oppState) {
-  const sk = SKILL_DATA[skillName];
-  if (!sk) return { myHp, oppHp, myMana, log:[`❓ Unknown skill: ${skillName}`], myStateUpd:{}, oppStateUpd:{} };
-
-  const log = [], myStateUpd = {}, oppStateUpd = {};
-  const BUFF_CAP = 1.60;
-
-  const getStat = (s) => {
-    const base = me[s] || 10;
-    return Math.round(base * (1 + Math.min(myState[`buff_${s}`] || 0, BUFF_CAP)));
-  };
-
-  const primary    = getStat(sk.stat || _getPrimaryStatKey(me.charClass));
-  const effOppDef  = Math.max(0, Math.floor((opp.def||5) * 0.5 * (oppState.defBreak ? (1-(oppState.defBreakAmt||0.40)) : 1)));
-
-  const dealDmg = (raw) => {
-    let d = Math.max(1, raw);
-    if ((oppState.shield||0) > 0) {
-      const abs = Math.min(oppState.shield, d);
-      oppStateUpd.shield = oppState.shield - abs;
-      d -= abs;
-      if (abs > 0) log.push(`🛡️ ${opp.name}'s shield absorbed ${abs}!`);
-    }
-    return Math.max(0, d);
-  };
-
-  let dmg = 0;
-
-  switch (sk.type) {
-    case 'damage':
-    case 'backstab': {
-      dmg = dealDmg(Math.round(primary*(sk.mult||1)) - effOppDef);
-      log.push(`✨ ${me.name} uses ${skillName} for ${dmg} damage!`);
-      break;
-    }
-    case 'stun': {
-      dmg = dealDmg(Math.round(primary*(sk.mult||1.0)) - effOppDef);
-      oppStateUpd.stunned = true;
-      log.push(`💫 ${me.name} uses ${skillName} — ${dmg} dmg + STUNS ${opp.name} next turn!`);
-      break;
-    }
-    case 'dot': {
-      oppStateUpd.dotActive = true;
-      oppStateUpd.dotPct = sk.dotPct||0.10;
-      oppStateUpd.dotTurns = sk.dotTurns||3;
-      oppStateUpd.dotLifesteal = sk.lifesteal||false;
-      log.push(`🩸 ${me.name} afflicts ${opp.name} with ${sk.dotLabel||'Bleed'} (${Math.round((sk.dotPct||0.10)*100)}%×${sk.dotTurns||3} turns)!`);
-      break;
-    }
-    case 'heal': {
-      const h = Math.round(me.maxHp*(sk.healPct||0.15));
-      myHp = Math.min(me.maxHp, myHp+h);
-      log.push(`💚 ${me.name} uses ${skillName} — heals ${h} HP!`);
-      break;
-    }
-    case 'hot': {
-      myStateUpd.hotActive = true;
-      myStateUpd.hotPct = sk.hotPct||0.10;
-      myStateUpd.hotTurns = sk.hotTurns||3;
-      log.push(`💚 ${me.name} uses ${skillName} — regen ${Math.round((sk.hotPct||0.10)*100)}%×${sk.hotTurns||3} turns!`);
-      break;
-    }
-    case 'buff': {
-      if (sk.stat === 'all') {
-        ['str','int','def','dex'].forEach(s => {
-          const bk = `buff_${s}`;
-          myStateUpd[bk] = Math.min((myState[bk]||0)+(sk.buffMult||0.20), BUFF_CAP);
-        });
-        log.push(`⬆️ ${me.name} uses ${skillName} — ALL STATS +${Math.round((sk.buffMult||0.20)*100)}%!`);
-      } else {
-        const bKey = `buff_${sk.stat}`;
-        myStateUpd[bKey] = Math.min((myState[bKey]||0)+(sk.buffMult||0.20), BUFF_CAP);
-        log.push(`⬆️ ${me.name} uses ${skillName} — ${sk.stat.toUpperCase()} +${Math.round((sk.buffMult||0.20)*100)}%!`);
-      }
-      break;
-    }
-    case 'sacrificial': {
-      const cost = Math.round(me.maxHp*(sk.selfHpCost||0.15));
-      myHp = Math.max(1, myHp-cost);
-      if (sk.buffStat === 'all') {
-        ['str','int','def','dex'].forEach(s => {
-          const bk = `buff_${s}`;
-          myStateUpd[bk] = Math.min((myState[bk]||0)+(sk.buffMult||0.20), BUFF_CAP);
-        });
-        log.push(`💉 ${me.name} uses ${skillName} — paid ${cost} HP for ALL STATS +${Math.round((sk.buffMult||0.20)*100)}%!`);
-      } else {
-        const bKey = `buff_${sk.buffStat}`;
-        myStateUpd[bKey] = Math.min((myState[bKey]||0)+(sk.buffMult||0.50), BUFF_CAP);
-        if (sk.buffStat2) myStateUpd[`buff_${sk.buffStat2}`] = Math.min((myState[`buff_${sk.buffStat2}`]||0)+(sk.buffMult2||0.20), BUFF_CAP);
-        log.push(`💉 ${me.name} uses ${skillName} — paid ${cost} HP, ${sk.buffStat.toUpperCase()} +${Math.round((sk.buffMult||0.50)*100)}%!`);
-      }
-      break;
-    }
-    case 'shield': {
-      const sh = Math.round(me.maxHp*(sk.shieldPct||0.15));
-      myStateUpd.shield = (myState.shield||0)+sh;
-      log.push(`🛡️ ${me.name} uses ${skillName} — absorbs up to ${sh} damage!`);
-      break;
-    }
-    case 'hpbuff': {
-      const bonus = Math.round(me.maxHp*(sk.hpMult||0.50));
-      myHp = Math.min(me.maxHp+bonus, myHp+bonus);
-      myStateUpd.hpBuffBonus = (myState.hpBuffBonus||0)+bonus;
-      log.push(`❤️ ${me.name} uses ${skillName} — max HP +${bonus}!`);
-      break;
-    }
-    case 'cleanse': {
-      myStateUpd.dotActive = false; myStateUpd.deathMark = false;
-      myStateUpd.defBreak = false;  myStateUpd.stunned = false;
-      log.push(`✨ ${me.name} cleanses all debuffs!`);
-      break;
-    }
-    case 'debuff': {
-      if (sk.debuffType === 'deathmark') {
-        oppStateUpd.deathMark = true;
-        oppStateUpd.deathMarkBonus = sk.dmgBonus||0.60;
-        log.push(`☠️ ${me.name} marks ${opp.name} for death — next hit +${Math.round((sk.dmgBonus||0.60)*100)}% dmg!`);
-      } else if (sk.debuffType === 'defbreak') {
-        oppStateUpd.defBreak = true;
-        oppStateUpd.defBreakAmt = sk.defReduce||0.40;
-        log.push(`💢 ${me.name} shatters ${opp.name}'s DEF by ${Math.round((sk.defReduce||0.40)*100)}%!`);
-      }
-      break;
-    }
-    case 'multihit': {
-      let total = 0;
-      for (let i = 0; i < (sk.hits||3); i++)
-        total += Math.max(1, Math.round(primary*(sk.multPerHit||0.65)) - effOppDef);
-      dmg = dealDmg(total);
-      log.push(`⚡ ${me.name} uses ${skillName} — ${sk.hits||3} hits for ${dmg} total!`);
-      break;
-    }
-    case 'execute': {
-      if (oppHp <= opp.maxHp*(sk.threshold||0.40)) {
-        dmg = dealDmg(oppHp+1);
-        log.push(`💀 ${me.name} EXECUTES ${opp.name}!`);
-      } else {
-        dmg = dealDmg(Math.round(primary*(sk.mult||2.0)) - effOppDef);
-        log.push(`⚔️ ${me.name} uses ${skillName} for ${dmg} dmg (target above threshold)!`);
-      }
-      break;
-    }
-    case 'condDamage': {
-      const hasDebuff = oppState.dotActive||oppState.deathMark||oppState.defBreak;
-      dmg = dealDmg(Math.round(primary*(sk.mult||2.0)*(hasDebuff?1.30:1.0)) - effOppDef);
-      log.push(`${hasDebuff?'💥':'⚔️'} ${me.name} uses ${skillName} for ${dmg} dmg${hasDebuff?' (debuff bonus!)':''}!`);
-      break;
-    }
-    case 'echo': {
-      const base = myState.lastDmg || Math.round(primary*1.0);
-      dmg = dealDmg(Math.max(1, base - effOppDef));
-      log.push(`🔁 ${me.name} echoes last hit for ${dmg} damage!`);
-      break;
-    }
-    case 'priority': {
-      dmg = dealDmg(Math.round(primary*1.0) - effOppDef);
-      log.push(`⚡ ${me.name} uses ${skillName} — quick attack for ${dmg} damage!`);
-      break;
-    }
-    case 'skillock': {
-      oppStateUpd.skillLocked = true;
-      log.push(`📢 ${me.name} uses ${skillName} — ${opp.name}'s skills locked next turn!`);
-      break;
-    }
-    default: {
-      dmg = dealDmg(Math.round(primary*(sk.mult||1.0)) - effOppDef);
-      log.push(`✨ ${me.name} uses ${skillName} for ${dmg} damage!`);
-    }
-  }
-
-  // Death mark bonus
-  if (dmg > 0 && oppState.deathMark) {
-    dmg = Math.round(dmg*(1+(oppState.deathMarkBonus||0.60)));
-    oppStateUpd.deathMark = false;
-    log.push(`☠️ Death Mark detonates — bonus damage!`);
-  }
-
-  if (dmg > 0) myStateUpd.lastDmg = dmg;
-  oppHp = Math.max(0, oppHp - dmg);
-  myMana = Math.max(0, myMana - (sk.mana||0));
-
-  return { myHp, oppHp, myMana, log, myStateUpd, oppStateUpd };
-}
-
-window.doPvpTurn = async function(action, skillName) {
-  const matchId = window._myPvpMatchId;
-  if (!matchId) return;
-  const snap = await getDoc(doc(db, 'pvpChallenges', matchId));
-  if (!snap.exists()) return;
-  const match = snap.data();
-  if (match.currentTurnUid !== _uid || match.status !== 'active') return;
-
-  const isChallenger = match.challengerId === _uid;
-  const me  = isChallenger ? match.challengerData : match.targetData;
-  const opp = isChallenger ? match.targetData     : match.challengerData;
-  const myKey  = isChallenger ? 'challenger' : 'target';
-  const oppKey = isChallenger ? 'target' : 'challenger';
-
-  let myHp   = match[`${myKey}Hp`]   ?? me.hp;
-  let oppHp  = match[`${oppKey}Hp`]  ?? opp.hp;
-  let myMana = match[`${myKey}Mana`] ?? me.mana;
-  let myState  = match[`${myKey}State`]  || {};
-  let oppState = match[`${oppKey}State`] || {};
-
-  const log = [...(match.log||[])];
-
-  // ── Tick DoT on ME (applied by opponent) ──
-  if (myState.dotActive && myState.dotTurns > 0) {
-    const dotDmg = Math.round((me.maxHp) * (myState.dotPct||0.10));
-    myHp = Math.max(0, myHp - dotDmg);
-    const turnsLeft = myState.dotTurns - 1;
-    myState = { ...myState, dotTurns: turnsLeft, dotActive: turnsLeft > 0 };
-    log.push(`🩸 ${me.name} takes ${dotDmg} DoT damage! (${turnsLeft} turns left)`);
-    if (myState.dotLifesteal) {
-      oppHp = Math.min(opp.maxHp, oppHp + dotDmg);
-      log.push(`🧛 ${opp.name} leeches ${dotDmg} HP!`);
-    }
-  }
-
-  // ── Tick HoT on ME ──
-  if (myState.hotActive && myState.hotTurns > 0) {
-    const hotHeal = Math.round(me.maxHp * (myState.hotPct||0.10));
-    myHp = Math.min(me.maxHp, myHp + hotHeal);
-    const hTurnsLeft = myState.hotTurns - 1;
-    myState = { ...myState, hotTurns: hTurnsLeft, hotActive: hTurnsLeft > 0 };
-    log.push(`💚 ${me.name} regenerates ${hotHeal} HP!`);
-  }
-
-  // ── Stunned — lose turn ──
-  if (myState.stunned) {
-    log.push(`💫 ${me.name} is stunned and loses their turn!`);
-    myState = { ...myState, stunned: false };
-    await updateDoc(doc(db, 'pvpChallenges', matchId), {
-      log, currentTurnUid: isChallenger ? match.targetId : match.challengerId,
-      [`${myKey}Hp`]: myHp, [`${myKey}Mana`]: myMana,
-      [`${oppKey}Hp`]: oppHp,
-      [`${myKey}State`]: myState, [`${oppKey}State`]: oppState,
-    });
-    return;
-  }
-
-  let myStateUpd = {}, oppStateUpd = {};
-
-  if (action === 'melee') {
-    const buffedPrim = Math.round(_getPrimaryStat(me.charClass, me) * (1 + Math.min(myState[`buff_${_getPrimaryStatKey(me.charClass)}`]||0, 1.60)));
-    const effDef = Math.max(0, Math.floor((opp.def||5)*0.5*(oppState.defBreak?(1-(oppState.defBreakAmt||0.40)):1)));
-    let dmg = Math.max(1, buffedPrim - effDef + _randInt(-2,3));
-    if ((oppState.shield||0) > 0) {
-      const abs = Math.min(oppState.shield, dmg);
-      oppStateUpd.shield = oppState.shield - abs; dmg -= abs;
-      if (abs > 0) log.push(`🛡️ ${opp.name}'s shield absorbed ${abs}!`);
-    }
-    if (oppState.deathMark) {
-      dmg = Math.round(dmg*(1+(oppState.deathMarkBonus||0.60)));
-      oppStateUpd.deathMark = false;
-      log.push(`☠️ Death Mark detonates!`);
-    }
-    oppHp = Math.max(0, oppHp - dmg);
-    myStateUpd.lastDmg = dmg;
-    log.push(`⚔️ ${me.name} strikes ${opp.name} for ${dmg} damage!`);
-
-  } else if (action === 'skill' && skillName) {
-    const sk = SKILL_DATA[skillName];
-    if (!sk) {
-      log.push(`❓ Unknown skill: ${skillName}`);
-    } else if (myMana < (sk.mana||0)) {
-      log.push(`❌ Not enough mana for ${skillName}!`);
-    } else if (oppState.skillLocked && (sk.mana||0) > 0) {
-      log.push(`📢 ${me.name}'s skills are locked this turn!`);
-    } else {
-      const res = _applyPvpSkill(skillName, me, opp, myHp, oppHp, myMana, myState, oppState);
-      myHp = res.myHp; oppHp = res.oppHp; myMana = res.myMana;
-      log.push(...res.log);
-      myStateUpd  = { ...myStateUpd,  ...res.myStateUpd };
-      oppStateUpd = { ...oppStateUpd, ...res.oppStateUpd };
-    }
-  }
-
-  // Merge & clear consumed states
-  myState  = { ...myState,  ...myStateUpd };
-  oppState = { ...oppState, ...oppStateUpd };
-  if (!oppStateUpd.skillLocked) delete oppState.skillLocked; // consumed after 1 turn
-
-  // If opponent was just stunned, skip their turn — keep turn with current player
-  const justStunned = oppStateUpd.stunned === true;
-  if (justStunned) {
-    oppState = { ...oppState, stunned: false };
-    log.push(`💫 ${opp.name} is stunned and loses their turn!`);
-  }
-
-  const nextTurnUid = justStunned ? _uid : (isChallenger ? match.targetId : match.challengerId);
-  const updates = {
-    log, currentTurnUid: nextTurnUid,
-    [`${myKey}Hp`]: myHp, [`${myKey}Mana`]: myMana,
-    [`${oppKey}Hp`]: oppHp,
-    [`${myKey}State`]: myState, [`${oppKey}State`]: oppState,
-  };
-
-  if (oppHp <= 0) {
-    const wager = match.wager||0;
-    updates.status   = 'complete';
-    updates.winnerId = _uid;
-    updates.resultLog = [
-      `🏆 ${me.name} wins!`,
-      wager > 0 ? `💰 ${me.name} earns ${wager} gold from ${opp.name}` : 'Casual spar — no gold exchanged.',
-    ];
-    // The wager itself is moved by the SERVER (pvpSettle) once the match is saved
-    // as complete — see _settlePvpWager, called below and from _onPvpComplete.
-  }
-
-  await updateDoc(doc(db, 'pvpChallenges', matchId), updates);
-  if (updates.status === 'complete' && (match.wager || 0) > 0) await _settlePvpWager(matchId);
-};
-
-window.openPvpSkillMenu = function() {
-  const menu = document.getElementById('pvp-skill-menu');
-  const list = document.getElementById('pvp-skill-list');
-  if (!menu || !list) return;
-  _fillSkillMenu(list, (s) => { window.doPvpTurn('skill', s); window.closePvpSkillMenu(); });
-  menu.style.display = 'block';
-};
-window.closePvpSkillMenu = function() {
-  const m = document.getElementById('pvp-skill-menu');
-  if (m) m.style.display = 'none';
-};
-
-// Asks the server to move the wager. Safe to call from both duelists and repeatedly:
-// the server pays each match exactly once.
-async function _settlePvpWager(matchId) {
-  if (!matchId) return;
-  try {
-    await _gameAction('pvpSettle', { matchId });
-    await refreshCharData();
-    set('stat-gold', _charData?.gold ?? 0); set('s-gold', _charData?.gold ?? 0);
-  } catch (e) { console.warn('PVP wager settle:', e); }
-}
-
-function _onPvpComplete(match) {
-  if (_pvpMatchUnsub) { _pvpMatchUnsub(); _pvpMatchUnsub = null; }
-  if ((match.wager || 0) > 0) _settlePvpWager(match.matchId);
-  _showPvpView('result');
-  const iWon = match.winnerId === _uid;
-  document.getElementById('pvp-result-icon').textContent  = iWon ? '🏆' : '💀';
-  document.getElementById('pvp-result-title').textContent = iWon ? 'VICTORY!' : 'DEFEATED';
-  const detail = match.wager > 0
-    ? (iWon ? `You gained ${match.wager} gold!` : `You lost ${match.wager} gold.`)
-    : 'No wager — bragging rights only.';
-  document.getElementById('pvp-result-detail').textContent = detail;
-  // Log to activity feed
-  const opponentName = match.participants?.find(p => p !== _uid) || 'an opponent';
-  if (iWon) {
-    logActivity('🏆', `<b>PVP Victory!</b> Defeated <b>${match.challengerName && match.targetName ? (match.challengerId === _uid ? match.targetName : match.challengerName) : 'an opponent'}</b>${match.wager > 0 ? ` · +${match.wager}💰` : ''}.`, '#e8d070');
-  } else {
-    logActivity('💀', `<b>PVP Defeat.</b> Lost to <b>${match.challengerName && match.targetName ? (match.challengerId === _uid ? match.targetName : match.challengerName) : 'an opponent'}</b>${match.wager > 0 ? ` · -${match.wager}💰` : ''}.`, '#e05555');
-  }
-}
-
-window.resetPvp = function() {
-  if (_pvpMatchUnsub) { _pvpMatchUnsub(); _pvpMatchUnsub = null; }
-  window._myPvpMatchId = null;
-  _pvpCurrentMatch = null;
-  document.getElementById('pvp-log').innerHTML = '<div class="battle-log-entry">🏆 PVP match begins...</div>';
-  _showPvpView('hub');
-  _loadPvpPlayers();
-};
-
-function _showPvpView(view) {
-  ['hub','arena','result'].forEach(v => {
-    const el = document.getElementById(`pvp-${v}`);
-    if (el) el.style.display = v === view ? 'block' : 'none';
-  });
-}
-
-// ── Shared skill menu builder ──
 function _fillSkillMenu(listEl, onSelect, liveMana) {
   if (!_charData) return;
   const RANK_ORDER_B = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"];
@@ -13810,13 +10142,6 @@ function _fillSkillMenu(listEl, onSelect, liveMana) {
     el.addEventListener('click', () => onSelect(el.dataset.skill));
   });
 }
-
-// ── Wire PVP mode init to setBattleMode ──
-const _origUpdateBattleModeUI = window.updateBattleModeUI;
-window.updateBattleModeUI = function(mode) {
-  _origUpdateBattleModeUI?.(mode);
-};
- 
 
 // ═══════════════════════════════════════════════════
 //  CRAFTING UI
@@ -14512,8 +10837,34 @@ function _getActiveFoodDesc(c) {
   return lines.join(' · ');
 }
 
+// Keep the allocation controls current without replacing an unsaved draft.
+function _syncStatAllocation(c) {
+  const sync = getStatAllocationSync(c, window._baseStats, window._pendingStats);
+  if (!sync) return;
+  const stats = sync.stats;
+  window._baseStats = { ...stats };
+  window._pendingStats = { ...stats };
+  window._statPoints = sync.points;
+  const bonus = calcEquipBonus(c);
+  for (const key of ['str', 'int', 'def', 'dex']) {
+    const el = document.getElementById('a-' + key);
+    if (!el) continue;
+    el.textContent = stats[key] ?? 10;
+    if (bonus[key] > 0) {
+      const span = document.createElement('span');
+      span.className = 'stat-equip-bonus';
+      span.textContent = '+' + bonus[key];
+      el.append(' ', span);
+    }
+  }
+  set('s-points', window._statPoints);
+  const hint = document.getElementById('alloc-hint');
+  if (hint) hint.style.display = window._statPoints > 0 ? 'block' : 'none';
+}
+
 function _syncAllDisplays(c) {
   if (!c) return;
+  _syncStatAllocation(c);
   const hpMax   = effectiveMaxHp(c);   // incl. armor HP — raw hpMax made the sidebar flip between two maxima
   const manaMax = effectiveMaxMana(c);
   // During auto-battle, the battle loop tracks live HP/mana separately from
@@ -14545,7 +10896,7 @@ function _syncAllDisplays(c) {
   set('stat-rank',      rank);
   set('stat-loc',       loc);
   set('stat-continent', cont);
-  set('stat-points',    c.statPoints ?? 0);
+  set('stat-points',    window._statPoints ?? c.statPoints ?? 0);
   // Overview card max labels (dynamic)
   set('stat-hp-max',   `/ ${hpMax}`);
   set('stat-mana-max', `/ ${manaMax}`);
@@ -14612,7 +10963,7 @@ async function refreshCharData() {
 //   • No regen while dead, or while an auto-battle is running
 //   • On login: calculate minutes elapsed since lastActive, apply bulk catch-up
 //   • While online: client interval ticks every 60 s for the same rates
-//   • lastActive is written to Firestore every tick and on login
+//   • lastActive is written when vitals change and when recovery is applied
 // ═══════════════════════════════════════════════════
 const _REGEN_HP_PER_MIN   = 10;
 const _REGEN_MANA_PER_MIN =  5;
@@ -14675,17 +11026,7 @@ async function _initPassiveRegen() {
           `💤 Rested for ${mins} min — +${regenHp} HP, +${regenMana} Mana`,
           'success'
         );
-      } else {
-        // Still update lastActive even if already at max
-        try {
-          await updateDoc(doc(db, 'characters', _uid), { lastActive: now });
-        } catch(e) {}
       }
-    } else {
-      // Less than a minute — just stamp lastActive
-      try {
-        await updateDoc(doc(db, 'characters', _uid), { lastActive: now });
-      } catch(e) {}
     }
   }
 
@@ -14703,11 +11044,7 @@ async function _regenTick() {
   const curMana = _charData.mana    ?? manaMax;
 
   // Nothing to do if already full
-  if (curHp >= hpMax && curMana >= manaMax) {
-    // Still stamp lastActive so offline catch-up stays accurate
-    try { await updateDoc(doc(db, 'characters', _uid), { lastActive: Date.now() }); } catch(e) {}
-    return;
-  }
+  if (curHp >= hpMax && curMana >= manaMax) return;
 
   const newHp   = Math.min(hpMax,   curHp   + _REGEN_HP_PER_MIN);
   const newMana = Math.min(manaMax, curMana + _REGEN_MANA_PER_MIN);
