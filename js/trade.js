@@ -898,7 +898,12 @@ function _getTradableItems(charData) {
 export function openTradeItemPicker() {
   const picker = document.getElementById('trade-item-picker');
   if (!picker) return;
-  picker.style.display = 'block';
+  // 'flex', not 'block': the picker is a flex column (header / search / scrolling grid). Forcing
+  // 'block' made the grid grow past the modal and be clipped, so the list could not be scrolled.
+  picker.style.display = 'flex';
+  // Start every opening with an empty search box, so the box and the list always agree.
+  const _sbox = document.getElementById('trade-picker-search-input');
+  if (_sbox) _sbox.value = '';
 
   const npcCtx = _getNpcContext();
   if (npcCtx) {
@@ -931,7 +936,9 @@ window._filterTradeItems = function(query) {
 function _renderTradePickerItems(items, filter) {
   const grid = document.getElementById('trade-picker-grid');
   if (!grid) return;
-  const filtered = filter ? items.filter(i => i.name.toLowerCase().includes(filter)) : items;
+  const _byName = (i) => String(i.name || '').replace(/\s*\+\d+$/, '').trim();
+  const filtered = (filter ? items.filter(i => i.name.toLowerCase().includes(filter)) : items.slice())
+    .sort((a, b) => _byName(a).localeCompare(_byName(b), undefined, { sensitivity: 'base', numeric: true }));   // A-Z
   if (!filtered.length) {
     grid.innerHTML = `<div class="trade-picker-empty">No items found.</div>`;
     return;

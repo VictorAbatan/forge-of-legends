@@ -1354,6 +1354,53 @@ window._onTravelArrival = function(destName) {
   else renderContinent(dest.cid);
 };
 
+// ═══════════════════════════════
+//  TRAVEL STATE (shown on every map layer)
+// ═══════════════════════════════
+// While a trip is under way every travel button is locked and shows "Traveling — m:ss left", and a
+// banner names the destination. It re-draws once a second and clears itself on arrival.
+let _travelDecorTimer = null;
+function _travelInfo() {
+  const cd = window._charData, tu = cd?.travelingUntil;
+  const end = tu?.toDate ? tu.toDate().getTime() : (tu ? new Date(tu).getTime() : 0);
+  return (end && end > Date.now()) ? { dest: cd.travelDest || "", end } : null;
+}
+function _fmtLeft(ms) { const s = Math.max(0, Math.ceil(ms / 1000)), m = Math.floor(s / 60); return m > 0 ? `${m}m ${s % 60}s` : `${s}s`; }
+function _decorateTravel() {
+  document.getElementById("lmap-travel-banner")?.remove();
+  const info = _travelInfo();
+  if (!info) { if (_travelDecorTimer) { clearInterval(_travelDecorTimer); _travelDecorTimer = null; } return; }
+  const left = _fmtLeft(info.end - Date.now());
+  const destShort = (String(info.dest).split("—")[0].trim() || "your destination").replace(/[<>&"']/g, "");
+  const c = _c();
+  if (c) {
+    if (getComputedStyle(c).position === "static") c.style.position = "relative";
+    const b = document.createElement("div");
+    b.id = "lmap-travel-banner";
+    b.style.cssText = "position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:40;background:rgba(18,15,8,.93);border:1px solid #c9a84c;color:#f2d98a;padding:7px 14px;border-radius:20px;font-size:.78rem;letter-spacing:.04em;white-space:nowrap;box-shadow:0 2px 12px rgba(0,0,0,.5);pointer-events:none";
+    b.innerHTML = `🚶 Traveling to <b>${destShort}</b> · ${left} left`;
+    c.appendChild(b);
+  }
+  document.querySelectorAll('.lmap-travel-btn, .lmap-wpin-travel-btn, [data-action="travel"], [data-action="travel-capital"]').forEach(btn => {
+    const target = btn.dataset?.dest || "";
+    const toHere = target && info.dest && (info.dest === target || info.dest.includes(target) || target.includes(info.dest));
+    btn.disabled = true;
+    btn.style.opacity = ".6"; btn.style.pointerEvents = "none"; btn.style.cursor = "default";
+    btn.textContent = toHere || !target ? `🚶 TRAVELING — ${left} left` : "🚶 Traveling…";
+  });
+  if (!_travelDecorTimer) _travelDecorTimer = setInterval(_decorateTravel, 1000);
+}
+// Re-draw every layer through one wrapper so the travel state is applied no matter which map you are on.
+{ const _o = renderWorldMap;         renderWorldMap         = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderContinent;        renderContinent        = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderWildlands;        renderWildlands        = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderVorthakOverview;  renderVorthakOverview  = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderVorthakSubRegion; renderVorthakSubRegion = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderCapital;          renderCapital          = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+{ const _o = renderSettlement;       renderSettlement       = function (...a) { const r = _o.apply(this, a); _decorateTravel(); return r; }; }
+// The dashboard calls this when a trip starts or ends.
+window._mapTravelChanged = function () { _decorateTravel(); };
+
 window._initLayeredMap  = initLayeredMap;
 window._renderWorldMap  = renderWorldMap;
 window._renderContinent = renderContinent;

@@ -1470,7 +1470,8 @@ button,
           </div>
         </div>
 
-        <div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap;align-items:center">
+        <!-- The Fight / Auto-battle buttons: moved by _dockZoneActions() to sit right under the tapped zone card -->
+        <div id="zone-action-dock" style="display:none;gap:12px;margin-top:8px;flex-wrap:wrap;align-items:center">
           <button class="btn-primary" style="max-width:180px" id="btn-start-battle" onclick="startBattle()" disabled>⚔️ FIGHT</button>
           <button class="btn-secondary" style="max-width:180px" id="btn-start-auto-battle" onclick="startAutoBattle()" disabled>🔄 AUTO-BATTLE</button>
           <div id="zone-pool-status" style="display:none;font-family:var(--font-mono);font-size:0.65rem;color:var(--gold-dim)"></div>
@@ -2496,6 +2497,14 @@ button,
 
   let _travelTarget = null;
   function openTravelModal(dest, continent, cost, seconds) {
+    // No second trip while one is under way: say how long is left instead of opening the form.
+    const _tu = window._charData?.travelingUntil;
+    const _end = _tu?.toDate ? _tu.toDate().getTime() : (_tu ? new Date(_tu).getTime() : 0);
+    if (_end && _end > Date.now()) {
+      const _s = Math.ceil((_end - Date.now()) / 1000);
+      window.showToast?.(`You are already traveling to ${window._charData?.travelDest || 'your destination'} — ${_s >= 60 ? Math.floor(_s / 60) + 'm ' + (_s % 60) + 's' : _s + 's'} left.`, 'info');
+      return;
+    }
     _travelTarget = { dest, continent, cost, seconds };
     const mins = seconds >= 60 ? Math.floor(seconds/60) + 'm ' + (seconds%60>0?seconds%60+'s':'') : seconds + 's';
     document.getElementById('travel-modal-dest').textContent  = `Traveling to ${dest}`;
@@ -2786,8 +2795,32 @@ button,
   let _selectedZoneName = null;
   let _battleActive     = false;
 
+  // Puts the Fight / Auto-battle buttons (and the zone-empty banner) directly under the selected zone
+  // card so nobody has to scroll to the bottom of the list. No selected card = the buttons are hidden.
+  window._dockZoneActions = function () {
+    const dock = document.getElementById('zone-action-dock');
+    if (!dock) return;
+    const banner = document.getElementById('zone-pool-exhausted');
+    const card = document.querySelector('.zone-card.selected');
+    if (!card) { dock.style.display = 'none'; return; }
+    card.insertAdjacentElement('afterend', dock);
+    dock.style.display = 'flex';
+    dock.style.gridColumn = '1 / -1'; dock.style.width = '100%'; dock.style.margin = '6px 0 12px';
+    if (banner) {
+      dock.insertAdjacentElement('afterend', banner);
+      banner.style.gridColumn = '1 / -1'; banner.style.width = '100%';
+    }
+    try { dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+  };
+
   function selectZone(el, grade, zoneName) {
-    if (el.classList.contains('zone-locked')) return;
+    if (el.classList.contains('zone-locked')) {
+      // Tapping a locked zone closes the buttons instead of leaving the old zone selected.
+      document.querySelectorAll('.zone-card.selected').forEach(c => c.classList.remove('selected'));
+      _selectedGrade = null; _selectedZoneName = null; window._selectedZoneName = null;
+      window._dockZoneActions();
+      return;
+    }
     document.querySelectorAll('.zone-card:not(.zone-locked)').forEach(c => c.classList.remove('selected'));
     el.classList.add('selected');
     _selectedGrade    = grade;
@@ -2797,6 +2830,7 @@ button,
     const autoBtn = document.getElementById('btn-start-auto-battle');
     if (autoBtn) autoBtn.disabled = false;
     window._updateZonePoolStatus?.(zoneName);
+    window._dockZoneActions();
   }
 
   function startBattle() {
@@ -2901,10 +2935,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
 <script type="module">
   // Bump the ?v= number on EVERY deploy so browsers fetch the new files instead of cached copies
-  import { initDashboard } from '../js/dashboard.js?v=3';
-  import '../js/map.js?v=2';
+  import { initDashboard } from '../js/dashboard.js?v=4';
+  import '../js/map.js?v=3';
   import '../js/duel.js?v=2';
-  import '../js/trade.js?v=2';
+  import '../js/trade.js?v=3';
   import '../js/pub.js?v=2';
   // Small delay ensures the regular <script> block above has fully executed
   // and window.showToast / window.renderInventory are defined before dashboard.js runs

@@ -2926,6 +2926,35 @@ const _DEITY_INGREDIENTS_MAP = {
   "Veil":      ["Ink of Time","Eye of All-knowing"],
 };
 
+// Brings a dead player back at full HP and Mana (the deity's write is allowed by the Firestore rules).
+window._deityRevivePlayer = async function(playerUid, playerName) {
+  if (!playerUid) return;
+  if (!confirm(`Revive ${playerName || 'this player'}? They return to life at full HP and Mana.`)) return;
+  try {
+    const ref  = doc(db, 'characters', playerUid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) { window.showToast('Player not found.', 'error'); return; }
+    const c = snap.data();
+    if (!c.isDead) {
+      window.showToast('That player is not dead.', 'info');
+      window._openPlayerProfile(playerUid, playerName);
+      return;
+    }
+    await updateDoc(ref, { isDead: false, hp: c.hpMax || 100, mana: c.manaMax || 50, resurrectAt: null });
+    try {
+      await addDoc(collection(db, 'notifications'), {
+        uid: playerUid, type: 'divine', message: '✨ A deity has restored you to life.',
+        timestamp: serverTimestamp(), read: false,
+      });
+    } catch (e) { console.warn('Revive notification failed:', e); }
+    window.showToast(`${playerName || 'The player'} has been revived.`, 'success');
+    window._openPlayerProfile(playerUid, playerName);
+  } catch (e) {
+    console.error(e);
+    window.showToast('Revive failed: ' + (e.message || e), 'error');
+  }
+};
+
 window._openPlayerProfile = async function(playerUid, playerName) {
   // Remove any existing profile modal
   document.getElementById('player-profile-modal')?.remove();
@@ -3020,6 +3049,11 @@ window._openPlayerProfile = async function(playerUid, playerName) {
       <div id="pp-activity-log" style="max-height:180px;overflow-y:auto;background:var(--ink1);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-top:6px">
         <span style="color:var(--text-dim);font-style:italic;font-size:0.8rem">Loading activity…</span>
       </div>
+
+      ${charData.isDead ? `<div style="margin-top:14px;padding:10px 12px;border:1px solid #c03b2b;border-radius:6px;background:rgba(192,59,43,.12);display:flex;align-items:center;justify-content:space-between;gap:10px">
+        <span style="color:#e07060;font-size:0.85rem">☠️ This player is dead.</span>
+        <button class="btn-primary" style="padding:7px 14px;font-size:0.78rem" data-uid="${playerUid}" data-name="${String(playerName || '').replace(/"/g, '&quot;')}" onclick="window._deityRevivePlayer(this.dataset.uid, this.dataset.name)">✨ REVIVE</button>
+      </div>` : ''}
 
       <div style="display:flex;gap:10px;margin-top:16px">
         <button class="btn-primary" style="flex:1" onclick="_openModalForWorshipper('bestow','${playerUid}','${playerName.replace(/'/g,"\\'")}');document.getElementById('player-profile-modal')?.remove()">✦ Bestow Ingredient</button>

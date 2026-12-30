@@ -4720,6 +4720,7 @@ async function startTravel({ dest, continent, cost, seconds }) {
     set("s-gold",    newGold);
     document.getElementById("travel-modal").style.display = "none";
     startTravelCountdown(arrivalTime, dest);
+    window._mapTravelChanged?.();
     window.showToast(`Traveling to ${dest}...`, "");
     logActivity('🚶', `<b>Departed</b> for <b>${dest}</b>${travelCost > 0 ? ` · -${travelCost}💰` : ''}.`, '#5b9fe0');
   } catch(err) {
@@ -4747,32 +4748,8 @@ function startTravelCountdown(arrivalDate, dest) {
     if (remaining <= 0) {
       clearInterval(_travelInterval);
       statusEl.classList.remove("active");
-      // Arrival — update location
-      try {
-        // The SERVER lands the character and rolls the exploring event (gold / gift).
-        const _ar = await _gameAction('travelArrive');
-        if (_charData) {
-          _charData.location  = _charData.travelDest;
-          _charData.kingdom   = _charData.travelDest;
-          _charData.continent = _charData.travelContinent;
-        }
-        const shortLoc = _charData.travelDest?.split('—')[0]?.trim() || _charData.travelDest;
-        _syncAllDisplays(_charData);
-        set("chat-loc-name",  _charData.travelDest);
-        window.showToast(`Arrived at ${_charData.travelDest}!`, "success");
-        const _tShort = _charData.travelDest?.split('—')[0]?.trim() || _charData.travelDest;
-        logActivity('🗺️', `<b>Arrived at ${_tShort}.</b> You completed your journey.`, '#5b9fe0');
-        await _showExploreEvent(_ar?.event);
-        // Quest tracking
-        await _incrementQuest("location", _charData.travelDest);
-        // Auto-switch map to new location
-        window._onTravelArrival?.(_charData.travelDest);
-        // Switch chat to new location
-        if (_chatUnsub) { _chatUnsub(); _chatUnsub = null; }
-        if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
-        set("chat-loc-name", _charData.travelDest);
-        initChat();
-      } catch(e) { console.error(e); }
+      // Arrival — the SERVER lands the character; see _completeTravelArrival
+      await _completeTravelArrival();
       return;
     }
     const secs = Math.ceil(remaining / 1000);
@@ -4782,12 +4759,52 @@ function startTravelCountdown(arrivalDate, dest) {
   }, 1000);
 }
 
+// Lands the character at the destination. Written so that ONE failing step can never leave the map
+// stuck on "Travel here": the server call is retried (this device's clock can run a little ahead of the
+// server's, so it may say "not yet" for a second or two), the map is redrawn BEFORE any pop-up that
+// waits for the player, and each later step runs on its own.
+async function _completeTravelArrival() {
+  const dest = _charData?.travelDest, cont = _charData?.travelContinent;
+  let ar = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try { ar = await _gameAction('travelArrive'); break; }
+    catch (e) {
+      if (attempt >= 7) { console.error('[travelArrive] gave up:', e); break; }
+      // "not traveling" / "already there" means the trip is already finished (e.g. in another tab): stop retrying
+      if (e?.userAbort && /not (currently |actively )?travel|already|no (active )?(trip|journey)|nothing to/i.test(e.message || '')) break;
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+  try { await refreshCharData(); } catch (e) { console.warn('[travelArrive] refresh failed:', e); }
+  if (_charData && dest) {
+    _charData.location = dest; _charData.kingdom = dest;
+    if (cont) _charData.continent = cont;
+    _charData.travelingUntil = null;
+  }
+  const shortLoc = (dest || '').split('—')[0].trim() || dest;
+  try { _syncAllDisplays(_charData); set("chat-loc-name", dest); } catch (e) { console.warn(e); }
+  try { updateZoneLocks(); } catch (e) { console.warn(e); }
+  window.showToast(`Arrived at ${dest}!`, "success");
+  logActivity('🗺️', `<b>Arrived at ${shortLoc}.</b> You completed your journey.`, '#5b9fe0');
+  // Map and travel buttons first: the explore-event pop-up below can wait for a tap.
+  try { window._onTravelArrival?.(dest); window._mapTravelChanged?.(); } catch (e) { console.warn(e); }
+  try { await _showExploreEvent(ar?.event); } catch (e) { console.warn('[explore event]', e); }
+  try { await _incrementQuest("location", dest); } catch (e) { console.warn('[quest]', e); }
+  try {
+    if (_chatUnsub) { _chatUnsub(); _chatUnsub = null; }
+    if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
+    set("chat-loc-name", dest);
+    initChat();
+  } catch (e) { console.warn('[chat switch]', e); }
+}
+
 function checkTravelStatus() {
   if (!_charData?.travelingUntil) return;
   const arrival = _charData.travelingUntil?.toDate?.() || new Date(_charData.travelingUntil);
   // Also when the arrival time has already passed (e.g. the page was closed mid-trip):
   // the countdown then fires at once and the server completes the arrival.
   startTravelCountdown(arrival, _charData.travelDest || "destination");
+  window._mapTravelChanged?.();
 }
 
 // ═══════════════════════════════════════════════════
@@ -11872,6 +11889,7 @@ window._showPoolExhausted = function(zoneName, grade) {
   const banner = document.getElementById('zone-pool-exhausted');
   if (!banner) return;
   banner.style.display = 'block';
+  window._dockZoneActions?.();   // the banner sits right under the zone buttons
   const nameEl = document.getElementById('pool-exhausted-zone-name');
   if (nameEl) nameEl.textContent = zoneName || 'this zone';
 
@@ -11915,12 +11933,14 @@ window._poolExhaustedChoice = function(choice) {
     document.querySelectorAll('.zone-card.selected').forEach(c => c.classList.remove('selected'));
     const btn = document.getElementById('btn-start-battle');
     if (btn) btn.disabled = true;
+    window._dockZoneActions?.();
     document.getElementById('battle-zone-select')?.scrollIntoView({ behavior: 'smooth' });
   } else if (choice === 'stop') {
     if (banner) banner.style.display = 'none';
     document.querySelectorAll('.zone-card.selected').forEach(c => c.classList.remove('selected'));
     const btn = document.getElementById('btn-start-battle');
     if (btn) btn.disabled = true;
+    window._dockZoneActions?.();
   }
 };
 
@@ -12036,6 +12056,7 @@ window._autoSelectZoneByName = function(zoneName) {
   const btn = document.getElementById('btn-start-battle');
   if (btn) btn.disabled = false;
   window._updateZonePoolStatus?.(zoneName);
+  window._dockZoneActions?.();
   card.scrollIntoView({ behavior: 'smooth', block: 'center' });
 };
 
