@@ -23,6 +23,66 @@ function createRaidHandlers({ db, HttpsError }) {
   async function handle(uid, data) {
     const action = data?.action;
     const partyId = String(data?.partyId || "");
+    if (action === "startSolo") {
+      const boss = await findBoss(db, data.bossId);
+      if (!boss) throw fail("invalid-argument", "Unknown boss.");
+      const charRef = db.collection("characters").doc(uid);
+      const sessionRef = db.collection("raidSessions").doc(uid);
+      return db.runTransaction(async (tx) => {
+        const [charSnap, sessionSnap] = await tx.getAll(charRef, sessionRef);
+        if (!charSnap.exists) throw fail("not-found", "Character not found.");
+        const char = charSnap.data();
+        if (char.isDead) throw fail("failed-precondition", "Dead characters cannot start a raid.");
+        const rankIdx = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].indexOf(char.rank || "Wanderer");
+        if (rankIdx < 1) throw fail("failed-precondition", "Solo boss raids require Follower rank or higher.");
+        if (sessionSnap.exists && ["victory", "defeat"].includes(sessionSnap.data().state?.status)) {
+          return { state:sessionSnap.data().state, gold:Number(char.gold) || 0, resumed:true };
+        }
+        if (sessionSnap.exists && sessionSnap.data().active && sessionSnap.data().state?.status === "active") {
+          return { state:sessionSnap.data().state, gold:Number(char.gold) || 0, resumed:true };
+        }
+        if (Number(char.gold) < 20000) throw fail("failed-precondition", "Not enough gold for solo boss raid (20,000 required).");
+        const state = buildRaidState([{ uid, ...char }], boss);
+        tx.update(charRef, { gold:Number(char.gold) - 20000 });
+        tx.set(sessionRef, { active:true, serverOwned:true, state, startedAt:Date.now() });
+        return { state, gold:Number(char.gold) - 20000 };
+      });
+    }
+
+    if (action === "turn" && !partyId) {
+      const characterRef = db.collection("characters").doc(uid);
+      const sessionRef = db.collection("raidSessions").doc(uid);
+      return db.runTransaction(async (tx) => {
+        const [sessionSnap, charSnap] = await tx.getAll(sessionRef, characterRef);
+        if (!sessionSnap.exists || !charSnap.exists) throw fail("not-found", "Solo raid session not found.");
+        const session = sessionSnap.data();
+        const state = session.state;
+        if (!session.active || session.serverOwned !== true || !state || state.runId !== data.runId || state.status !== "active") {
+          throw fail("failed-precondition", "There is no active server-owned solo raid.");
+        }
+        const char = charSnap.data();
+        if (char.isDead) throw fail("failed-precondition", "Dead characters cannot take raid turns.");
+        let next;
+        try { next = applyRaidTurn(structuredClone(state), char, uid, data.move, data.skillName, Number.isInteger(data.stanceIndex) ? data.stanceIndex : null); }
+        catch (error) { throw fail(error.code || "failed-precondition", error.message); }
+        tx.update(sessionRef, { state:next, active:next.status === "active" });
+        if (next.status === "victory") tx.set(db.collection("raidRuns").doc(next.runId), { partyId:null, state:next, serverOwned:true, completedAt:Date.now() });
+        return { state:next };
+      });
+    }
+
+    if (action === "clearSolo") {
+      const sessionRef = db.collection("raidSessions").doc(uid);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(sessionRef);
+        if (!snap.exists) return;
+        const session = snap.data();
+        if (session.state?.runId !== data.runId) throw fail("failed-precondition", "That solo raid has changed.");
+        tx.update(sessionRef, { active:false, state:null, clearedAt:Date.now() });
+      });
+      return { cleared:true };
+    }
+
     if (!partyId || partyId.length > 128 || partyId.includes("/")) throw fail("invalid-argument", "Invalid party.");
     const partyRef = db.collection("parties").doc(partyId);
     const partySnap = await partyRef.get();

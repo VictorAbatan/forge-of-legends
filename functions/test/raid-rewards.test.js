@@ -26,8 +26,9 @@ test("raid victory claims server rewards and updates the local character", async
     const rewards = createRaidRewards({
       getRaidState:() => ({ status:"victory", runId:"run-1", boss:{ id:"boss-1", name:"Boss One" }, log:[] }),
       getUid:() => "u1", getCharData:() => char, getPartyId:() => "party-1",
-      claimReward:async partyId => {
+      claimReward:async (partyId, runId) => {
         assert.equal(partyId, "party-1");
+        assert.equal(runId, "run-1");
         claims++;
         return { gold:350, expGain:400, px:{ leveledUp:false }, local:{ gold:370 } };
       },

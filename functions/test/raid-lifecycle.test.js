@@ -29,7 +29,7 @@ test("leader force-end clears raid state for the whole party", async () => {
     assert.equal(guards.launch, false);
     assert.equal(guards.suppress, false);
     assert.equal(updates.length, 1);
-    assert.deepEqual(updates[0], ["clear", "party-1"]);
+    assert.deepEqual(updates[0], ["clear", { partyId:"party-1" }]);
     assert.ok(toasts.some(args => args[1] === "success"));
   } finally {
     global.window = originalWindow;

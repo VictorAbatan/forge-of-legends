@@ -1,5 +1,6 @@
-export function createRaidLifecycle({ partyState, getUid, setRaidState, resetLaunchGuard, resetSuppressGuard, suppressNextSnapshot, db, doc, updateDoc, raidAction }) {
+export function createRaidLifecycle({ partyState, getUid, getRaidRunId, setRaidState, resetLaunchGuard, resetSuppressGuard, suppressNextSnapshot, db, doc, updateDoc, raidAction }) {
 window.resetBossRaid = function() {
+  const runId = getRaidRunId?.();
   setRaidState(null);
   resetLaunchGuard(); // allow a new raid to launch cleanly
   // Robustly hide all raid-related UI
@@ -23,12 +24,14 @@ window.resetBossRaid = function() {
   if (partyState.id && partyState.party) {
     if (partyState.party.leader === getUid()) {
       // Leader clears Firestore for everyone
-      raidAction?.('clear', partyState.id).catch(() => {});
+      raidAction?.('clear', { partyId:partyState.id }).catch(() => {});
     } else {
       // Member: Firestore still shows raid.active=true until the leader clears it.
       // Suppress the next snapshot re-trigger so we don't get bounced back in.
       suppressNextSnapshot();
     }
+  } else if (runId) {
+    raidAction?.('clearSolo', { runId }).catch(() => {});
   }
 
   window.showBossSelect();
@@ -36,7 +39,8 @@ window.resetBossRaid = function() {
 
 // ── Force-end a stuck raid (any member can call; leader clears Firestore for all) ──
 window.forceEndRaid = async function() {
-  if (!partyState.id) {
+  const runId = getRaidRunId?.();
+  if (!partyState.id && !runId) {
     window.showToast('No active party found.', 'error');
     return;
   }
@@ -55,10 +59,17 @@ window.forceEndRaid = async function() {
 
   if (isLeader) {
     try {
-      await raidAction('clear', partyState.id);
+      await raidAction('clear', { partyId:partyState.id });
       window.showToast('Raid ended and cleared for all members.', 'success');
     } catch (e) {
       window.showToast('Failed to clear raid from server: ' + e.message, 'error');
+    }
+  } else if (!partyState.id && runId) {
+    try {
+      await raidAction('clearSolo', { runId });
+      window.showToast('Solo raid ended.', 'success');
+    } catch (e) {
+      window.showToast('Failed to clear solo raid: ' + e.message, 'error');
     }
   } else {
     // Non-leader: suppress re-trigger and return to party screen

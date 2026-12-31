@@ -1622,16 +1622,9 @@ exports.claimKill = onCall(CALL_OPTS, async (request) => {
 
 
 // ═══════════════════════════════════════════════════════════════
-//  RAID REWARDS — claimRaidReward  (server decides amounts, once per raid, with a cooldown)
-//  The raid itself is played in the browsers and its state is synced through the party
-//  document, which any signed-in user can write the 'raid' field of. So the server cannot
-//  PROVE a raid happened. What it does instead:
-//    - the caller must be a member of that party AND a fighter in the raid state,
-//    - the party's raid state must show a victory with the boss at 0 HP,
-//    - the same raid (runId) can only be claimed once per player,
-//    - and a player can claim at most one raid every RAID_MIN_GAP_MS, which caps what a
-//      forged "victory" can ever earn.
-//  Amounts are the game's own: 200-500 gold and 300-600 EXP, chosen here, never by the browser.
+//  RAID REWARDS — claimRaidReward (server-confirmed run, one claim per run, cooldown)
+//  Party and solo victories are copied to raidRuns by raidAction in the same transaction
+//  that resolves the final turn. Reward amounts are selected here, never by the browser.
 // ═══════════════════════════════════════════════════════════════
 // RAID-REWARDS-BEGIN
 const RAID_MIN_GAP_MS = 3 * 60 * 1000;
@@ -1641,7 +1634,7 @@ exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
   const { partyId, runId } = request.data || {};
-  if (typeof partyId !== "string" || !partyId || partyId.length > 128 || partyId.includes("/")) {
+  if (partyId !== null && partyId !== undefined && (typeof partyId !== "string" || !partyId || partyId.length > 128 || partyId.includes("/"))) {
     throw new HttpsError("invalid-argument", "Invalid party.");
   }
   if (typeof runId !== "string" || !runId || runId.length > 80 || runId.includes("/")) {
@@ -1655,7 +1648,8 @@ exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
   return await db.runTransaction(async (tx) => {
     const [cSnap, lSnap, completedSnap] = await tx.getAll(charRef, limitRef, completedRef);
     if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
-    if (!completedSnap.exists || completedSnap.data().serverOwned !== true || completedSnap.data().partyId !== partyId) {
+    const expectedPartyId = partyId || null;
+    if (!completedSnap.exists || completedSnap.data().serverOwned !== true || (completedSnap.data().partyId || null) !== expectedPartyId) {
       throw new HttpsError("failed-precondition", "That raid has no server-confirmed victory.");
     }
     const rewardState = completedSnap.data().state;
@@ -1690,7 +1684,7 @@ exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
 
     tx.update(charRef, upd);
     tx.set(limitRef, { lastAt: now, lastRunId: runId });
-    tx.create(runRef, { partyId, runId, claimedAt: now });
+    tx.create(runRef, { partyId:expectedPartyId, runId, claimedAt: now });
 
     const { inventory, ...local } = upd;
     return { success: true, gold, expGain, px, local };

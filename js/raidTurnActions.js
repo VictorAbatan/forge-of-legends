@@ -10,9 +10,15 @@ async function doRaidTurn(action, skillName) {
   const _bossHpBeforeAction = s.boss.hp;   // for Nibblit: damage dealt by this action
   if (!me || me.status === 'defeated') return;
 
-  if (serverTurn && getPartyId()) {
+  if (serverTurn) {
     try {
-      await serverTurn({ partyId:getPartyId(), move:action, skillName:skillName || null, stanceIndex:getStanceIndex?.() ?? 0 });
+      const result = await serverTurn({ partyId:getPartyId() || null, runId:s.runId, move:action, skillName:skillName || null, stanceIndex:getStanceIndex?.() ?? null });
+      if (result?.state) {
+        for (const key of Object.keys(s)) delete s[key];
+        Object.assign(s, result.state);
+        s.myIdx = s.party.findIndex(p => p.uid === getUid());
+        refreshRaidUI();
+      }
     } catch (error) {
       window.showToast?.(error?.message || 'Raid turn could not be saved.', 'error');
     }

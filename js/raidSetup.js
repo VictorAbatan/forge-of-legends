@@ -1,4 +1,4 @@
-export function createRaidSetup({ partyState, getUid, getCharData, bossList, canSoloBoss, isValidParty, getRankIdx, gameAction, raidAction, updateDoc, doc, db, showPartyLoader }) {
+export function createRaidSetup({ partyState, getUid, getCharData, bossList, canSoloBoss, isValidParty, getRankIdx, gameAction, raidAction, onSoloStarted, updateDoc, doc, db, showPartyLoader }) {
   const _partyState = partyState;
   const BOSS_LIST = bossList;
   const _gameAction = gameAction;
@@ -113,15 +113,14 @@ window.tryStartBossRaid = function(bossId) {
     });
     return;
   }
-  if (canSoloBoss(char)) {
+  if (getRankIdx(char.rank) >= 1) {
     showPartyLoader('raid');
-    // Fee is checked against the SERVER balance and charged with increment().
-    _gameAction('fee', { kind: 'soloRaid' }).then((r0) => ({ local: { gold: r0.gold } })).then((r) => {
-      char.gold = r.local.gold;
-      if (getCharData()) getCharData().gold = r.local.gold;
-      window.showToast('20,000 gold paid for solo raid.', 'info');
-      setTimeout(() => window.startBossRaid([char], boss), 800);
-    }).catch((e) => { window.showToast(e?.userAbort ? e.message : 'Failed to deduct gold. Try again.', 'error'); window.showBossSelect(); });
+    raidAction('startSolo', { bossId:boss.id }).then((result) => {
+      char.gold = result.gold;
+      if (getCharData()) getCharData().gold = result.gold;
+      window.showToast(result.resumed ? 'Resuming your solo raid.' : '20,000 gold paid for solo raid.', 'info');
+      onSoloStarted(result.state);
+    }).catch((e) => { window.showToast(e?.message || 'Could not start solo raid.', 'error'); window.showBossSelect(); });
     return;
   }
   if (getRankIdx(char.rank) < 1) { window.showToast('Solo boss raids require Follower rank or higher.', 'error'); return; }

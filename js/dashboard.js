@@ -473,6 +473,7 @@ const _raidSetup = createRaidSetup({
   partyState:_partyState, getUid:() => _uid, getCharData:() => _charData, bossList:BOSS_LIST,
   canSoloBoss, isValidParty, getRankIdx, gameAction:_gameAction,
   raidAction:async (action, data) => (await httpsCallable(functions, 'raidAction')({ action, ...data })).data,
+  onSoloStarted:state => { _battleMode = 'boss'; _bossRaidState = state; _showBossRaidArena(); },
   updateDoc, doc, db,
   showPartyLoader:type => _partyActions.showPartyLoader(type),
 });
@@ -8540,13 +8541,13 @@ const _raidRewards = createRaidRewards({
 });
 const _showRaidResult = _raidRewards.showRaidResult;
 const _raidLifecycle = createRaidLifecycle({
-  partyState:_partyState, getUid:() => _uid,
+  partyState:_partyState, getUid:() => _uid, getRaidRunId:() => _bossRaidState?.runId,
   setRaidState:state => { _bossRaidState = state; },
   resetLaunchGuard:() => { _raidLaunchInProgress = false; },
   resetSuppressGuard:() => { _suppressRaidAutoLaunch = false; },
   suppressNextSnapshot:() => { _suppressRaidAutoLaunch = true; },
   db, doc, updateDoc,
-  raidAction:async (action, partyId) => (await httpsCallable(functions, 'raidAction')({ action, partyId })).data,
+  raidAction:async (action, data) => (await httpsCallable(functions, 'raidAction')({ action, ...data })).data,
 });
 window.resetBossRaid = _raidLifecycle.resetBossRaid;
 window.forceEndRaid = _raidLifecycle.forceEndRaid;
