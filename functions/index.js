@@ -21,6 +21,7 @@ const { createChatDuelHandler } = require("./chatDuels");
 // Server-side gold / death / travel / party / PvP-wager actions (./gameActions.js)
 const { createGameHandlers } = require("./gameActions");
 const { createItemHandlers } = require("./itemActions");
+const { createRaidHandlers } = require("./raidActions");
 const { levelBonuses, RANK_ORDER: progressionRanks } = require("./progression");
 const { createDailyQuestProgress, dailyDateKey } = require("./dailyQuestProgress");
 const bumpDailyProgress = createDailyQuestProgress({ db });
@@ -31,6 +32,8 @@ const { computeKillReward, VALID_GRADES, VALID_ZONES, ZONE_LEVEL_SLACK, zoneMinL
         LEVEL_BAND_STATS, ZONE_LEVEL_BAND, ZONE_MONSTER_POOLS, ZONE_GRADE } = require("./rewardTables");
 const { resolveTurn: resolveServerBattleTurn, createMonster: createServerMonster } = require("./battleEngine");
 const { effectiveMaxHp, effectiveMaxMana } = require("./combatStats");
+const { oneTimeQuestClaimBlock } = require("./questSubmissionRules");
+const { raidClaimDenial } = require("./raidRewardClaims");
 
 // ═══════════════════════════════════════════════════════════════
 //  STATIC DATA (mirrors docs)
@@ -147,6 +150,12 @@ const CORS_ORIGINS = [
 const CALL_OPTS = { cors: CORS_ORIGINS, region: "europe-west1", invoker: "public" };
 
 exports.chatDuelAction = onCall(CALL_OPTS, createChatDuelHandler({ db, fieldValue: FieldValue }));
+const raidHandlers = createRaidHandlers({ db, HttpsError });
+exports.raidAction = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  return raidHandlers.handle(uid, request.data || {});
+});
 
 // ═══════════════════════════════════════════════════════════════
 //  HELPERS
@@ -1631,48 +1640,46 @@ exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
-  const { partyId } = request.data || {};
+  const { partyId, runId } = request.data || {};
   if (typeof partyId !== "string" || !partyId || partyId.length > 128 || partyId.includes("/")) {
     throw new HttpsError("invalid-argument", "Invalid party.");
   }
+  if (typeof runId !== "string" || !runId || runId.length > 80 || runId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Invalid raid run.");
+  }
 
-  const partyRef = db.collection("parties").doc(partyId);
   const charRef  = db.collection("characters").doc(uid);
   const limitRef = db.collection("raidClaims").doc(uid);
+  const completedRef = db.collection("raidRuns").doc(runId);
 
   return await db.runTransaction(async (tx) => {
-    const [pSnap, cSnap, lSnap] = await tx.getAll(partyRef, charRef, limitRef);
-    if (!pSnap.exists) throw new HttpsError("not-found", "Party not found.");
+    const [cSnap, lSnap, completedSnap] = await tx.getAll(charRef, limitRef, completedRef);
     if (!cSnap.exists) throw new HttpsError("not-found", "Character not found.");
-    const party = pSnap.data();
-    const state = party.raid?.state;
-
-    const members = Array.isArray(party.members) ? party.members : [];
-    if (!members.some(m => m && m.uid === uid)) {
-      throw new HttpsError("permission-denied", "You are not in that party.");
+    if (!completedSnap.exists || completedSnap.data().serverOwned !== true || completedSnap.data().partyId !== partyId) {
+      throw new HttpsError("failed-precondition", "That raid has no server-confirmed victory.");
     }
-    if (!state || state.status !== "victory") {
+    const rewardState = completedSnap.data().state;
+    if (!rewardState || rewardState.status !== "victory" || Number(rewardState.boss?.hp) > 0) {
       throw new HttpsError("failed-precondition", "There is no completed raid to claim.");
     }
-    const runId = state.runId;
-    if (typeof runId !== "string" || !runId || runId.length > 80) {
-      throw new HttpsError("failed-precondition", "That raid cannot be claimed.");
-    }
-    if (!Array.isArray(state.party) || !state.party.some(f => f && f.uid === uid)) {
+    if (!rewardState.party?.some(f => f && f.uid === uid)) {
       throw new HttpsError("permission-denied", "You were not a fighter in this raid.");
     }
-    if (!(Number(state.boss?.hp) <= 0)) {
-      throw new HttpsError("failed-precondition", "The boss is still standing.");
-    }
+    const runRef = limitRef.collection("runs").doc(runId);
+    const runSnap = await tx.get(runRef);
 
     const now = Date.now();
     const lim = lSnap.exists ? lSnap.data() : {};
-    if (lim.lastRunId === runId) {
-      throw new HttpsError("already-exists", "You already claimed this raid's reward.");
-    }
-    if (lim.lastAt && now - lim.lastAt < RAID_MIN_GAP_MS) {
-      throw new HttpsError("resource-exhausted", "Raid rewards are limited to one every few minutes.");
-    }
+    const denial = raidClaimDenial({
+      runClaimed: runSnap.exists,
+      lastRunId: lim.lastRunId,
+      requestedRunId: runId,
+      lastAt: lim.lastAt,
+      now,
+      minGapMs: RAID_MIN_GAP_MS,
+    });
+    if (denial === "already-exists") throw new HttpsError(denial, "You already claimed this raid's reward.");
+    if (denial) throw new HttpsError(denial, "Raid rewards are limited to one every few minutes.");
 
     const char    = cSnap.data();
     const gold    = rewardRandInt(200, 500);
@@ -1683,6 +1690,7 @@ exports.claimRaidReward = onCall(CALL_OPTS, async (request) => {
 
     tx.update(charRef, upd);
     tx.set(limitRef, { lastAt: now, lastRunId: runId });
+    tx.create(runRef, { partyId, runId, claimedAt: now });
 
     const { inventory, ...local } = upd;
     return { success: true, gold, expGain, px, local };
@@ -1839,6 +1847,12 @@ exports.claimQuestSubmissionReward = onCall(CALL_OPTS, async (request) => {
     if (!qSnap.exists) throw new HttpsError("not-found", "Quest not found.");
 
     const quest = qSnap.data();
+    const oneTimeBlock = oneTimeQuestClaimBlock(
+      quest,
+      uid,
+      subSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() })),
+    );
+    if (oneTimeBlock) throw new HttpsError("already-exists", oneTimeBlock);
     const char  = cSnap.data();
     const rw    = _cleanQuestReward(quest.reward);
     const px = rewardProcessExp(char.xp || 0, char.xpMax || 100, char.level || 1,

@@ -324,8 +324,8 @@ service cloud.firestore {
     //   - leader:        any change, and only the leader can delete
     //   - join:          only 'members' changes, it grows by one, and the new
     //                    entry (arrayUnion appends it last) is the caller's own
-    //   - leave:         only 'members' changes and it shrinks by one
-    //   - raid sync:     only 'raid' changes (members write raid.state on their turn)
+    //   - join/leave changes only the membership arrays
+    //   - raid state is server-owned and is written only by the raidAction callable.
     match /parties/{partyId} {
       allow read: if isAuth();
 
@@ -336,18 +336,25 @@ service cloud.firestore {
         && request.resource.data.members[0].uid == request.auth.uid;
 
       allow update: if isAuth() && (
-        resource.data.leader == request.auth.uid
+        (
+          resource.data.leader == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'profilePic', 'memberOrder', 'leader', 'memberUids', 'members'])
+        )
         || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberUids'])
           && request.resource.data.members.size() == resource.data.members.size() + 1
           && request.resource.data.members[request.resource.data.members.size() - 1].uid
               == request.auth.uid
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
+          && request.auth.uid in request.resource.data.memberUids
         )
         || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberUids'])
           && request.resource.data.members.size() == resource.data.members.size() - 1
+          && request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1
+          && !(request.auth.uid in request.resource.data.memberUids)
         )
-        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['raid'])
       );
 
       allow delete: if isAuth() && resource.data.leader == request.auth.uid;

@@ -27,7 +27,13 @@ setTimeout(async () => {
     equipment: typeof window.openEquipModal === "function",
     market: typeof window._loadPlayerListings === "function",
     quests: typeof window._loadQuestSubmissions === "function",
-    consumables: typeof window.useItem === "function"
+    consumables: typeof window.useItem === "function",
+    partyUi: typeof window.renderPartyUI === "function",
+    raidStart: typeof window.startBossRaid === "function",
+    raidTurn: typeof window.doRaidTurn === "function",
+    raidSkills: typeof window.openRaidSkillMenu === "function",
+    raidReset: typeof window.resetBossRaid === "function",
+    raidForceEnd: typeof window.forceEndRaid === "function"
   };
   try {
     window.renderInventory([{ name: "Iron", qty: 3 }]);

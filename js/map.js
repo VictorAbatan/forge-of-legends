@@ -2,6 +2,8 @@
 //  FORGE OF LEGENDS — LAYERED MAP SYSTEM  v4
 // ═══════════════════════════════════════════════════
 
+import travelRouteData from "../travelRoutes.json" with { type: "json" };
+
 const MAP_IMAGES = {
   world:               "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/maps%2Fworld-map%2Fworld-map.jpg?alt=media&token=07a9110a-8dee-43ba-a83f-509602552dcc",
   frostspire:          "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/maps%2Ffrostveil%2Ffrostspire.jpeg?alt=media&token=02a9f440-6dc2-4d30-b6dd-3393c156e6ca",
@@ -197,6 +199,21 @@ const CONTINENTS = {
 
 // Populate vorthak.explore from subRegions for sidebar lists and zone resolution
 CONTINENTS.vorthak.explore = CONTINENTS.vorthak.subRegions.flatMap(sr => sr.zones);
+
+// Prices and durations are shared with Functions through generated route data.
+for (const route of travelRouteData.continents) {
+  const continent = CONTINENTS[route.id];
+  if (!continent) continue;
+  continent.travelCost = route.cost;
+  continent.travelTime = route.seconds;
+  for (const routeType of ["settlements", "explore"]) {
+    const byId = new Map((route[routeType] || []).map((entry) => [entry.id, entry]));
+    for (const entry of continent[routeType] || []) {
+      const canonical = byId.get(entry.id);
+      if (canonical) { entry.travelCost = canonical.cost; entry.travelTime = canonical.seconds; }
+    }
+  }
+}
 
 // ── State ──
 let _mapLayer="world", _mapBreadcrumbs=[];

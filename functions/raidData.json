@@ -1,0 +1,645 @@
+{
+  "bosses": [
+    {
+      "id": "frost_wyrm",
+      "name": "Frost Wyrm",
+      "desc": "An ancient ice dragon that freezes the battlefield.",
+      "abilities": [
+        {
+          "name": "Frost Breath",
+          "type": "aoe"
+        },
+        {
+          "name": "Ice Armor",
+          "type": "shield"
+        },
+        {
+          "name": "Tail Swipe",
+          "type": "aoe"
+        }
+      ],
+      "base": {
+        "hp": 1200,
+        "atk": 80,
+        "def": 40
+      }
+    },
+    {
+      "id": "abyssal_presbyter",
+      "name": "Abyssal Presbyter",
+      "desc": "A void priest who manipulates shadows and drains life.",
+      "abilities": [
+        {
+          "name": "Shadow Drain",
+          "type": "drain"
+        },
+        {
+          "name": "Dark Pulse",
+          "type": "aoe"
+        },
+        {
+          "name": "Curse of Weakness",
+          "type": "weaken"
+        }
+      ],
+      "base": {
+        "hp": 1000,
+        "atk": 70,
+        "def": 35
+      }
+    },
+    {
+      "id": "rampage_bull",
+      "name": "Rampage Bull",
+      "desc": "A colossal beast that tramples everything in its path.",
+      "abilities": [
+        {
+          "name": "Stampede",
+          "type": "aoe"
+        },
+        {
+          "name": "Enrage",
+          "type": "enrage"
+        },
+        {
+          "name": "Earthquake",
+          "type": "aoe"
+        }
+      ],
+      "base": {
+        "hp": 1400,
+        "atk": 90,
+        "def": 30
+      }
+    },
+    {
+      "id": "void_lurker",
+      "name": "Void Lurker",
+      "desc": "A horror from the abyss, warping reality.",
+      "abilities": [
+        {
+          "name": "Void Rift",
+          "type": "aoe"
+        },
+        {
+          "name": "Abyssal Gaze",
+          "type": "instakill"
+        },
+        {
+          "name": "Reality Tear",
+          "type": "drain"
+        }
+      ],
+      "base": {
+        "hp": 1100,
+        "atk": 85,
+        "def": 45
+      }
+    },
+    {
+      "id": "revenant_bishop",
+      "name": "Revenant Bishop",
+      "desc": "An undead bishop who commands spirits and curses.",
+      "abilities": [
+        {
+          "name": "Spirit Swarm",
+          "type": "aoe"
+        },
+        {
+          "name": "Unholy Blessing",
+          "type": "heal"
+        },
+        {
+          "name": "Doom Curse",
+          "type": "weaken"
+        }
+      ],
+      "base": {
+        "hp": 1050,
+        "atk": 75,
+        "def": 38
+      }
+    }
+  ],
+  "skills": {
+    "Cleave": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.05,
+      "stat": "str"
+    },
+    "Battle Cry": {
+      "mana": 10,
+      "type": "buff",
+      "stat": "str",
+      "buffMult": 0.2
+    },
+    "Crushing Blow": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.1,
+      "stat": "str",
+      "defPen": 0.1
+    },
+    "War Stomp": {
+      "mana": 0,
+      "type": "stun",
+      "mult": 1,
+      "stat": "str"
+    },
+    "Bleeding Edge": {
+      "mana": 20,
+      "type": "dot",
+      "dotPct": 0.15,
+      "dotTurns": 3,
+      "dotLabel": "Bleed",
+      "stat": "str"
+    },
+    "Iron Momentum": {
+      "mana": 20,
+      "type": "buff",
+      "stat": "str",
+      "buffMult": 0.3
+    },
+    "Blood Gamble": {
+      "mana": 25,
+      "type": "sacrificial",
+      "selfHpCost": 0.15,
+      "buffStat": "str",
+      "buffMult": 0.5
+    },
+    "Titan Breaker": {
+      "mana": 50,
+      "type": "damage",
+      "mult": 1.7,
+      "stat": "str",
+      "defPen": 0.5
+    },
+    "Berserker's Oath": {
+      "mana": 40,
+      "type": "sacrificial",
+      "selfHpCost": 0.25,
+      "buffStat": "str",
+      "buffMult": 0.6,
+      "buffStat2": "dex",
+      "buffMult2": 0.2
+    },
+    "War God's Fury": {
+      "mana": 50,
+      "type": "buff",
+      "stat": "str",
+      "buffMult": 0.8
+    },
+    "Shield Bash": {
+      "mana": 0,
+      "type": "stun",
+      "mult": 1,
+      "stat": "def"
+    },
+    "Fortify": {
+      "mana": 10,
+      "type": "buff",
+      "stat": "def",
+      "buffMult": 0.2
+    },
+    "Iron Guard": {
+      "mana": 0,
+      "type": "shield",
+      "shieldPct": 0.15
+    },
+    "Stone Skin": {
+      "mana": 25,
+      "type": "buff",
+      "stat": "def",
+      "buffMult": 0.4
+    },
+    "Reinforced Core": {
+      "mana": 20,
+      "type": "hot",
+      "hotPct": 0.1,
+      "hotTurns": 3
+    },
+    "Taunting Roar": {
+      "mana": 20,
+      "type": "skillock"
+    },
+    "Pain Conversion": {
+      "mana": 25,
+      "type": "sacrificial",
+      "selfHpCost": 0.2,
+      "buffStat": "def",
+      "buffMult": 0.5
+    },
+    "Aegis of Eternity": {
+      "mana": 40,
+      "type": "hpbuff",
+      "hpMult": 0.5
+    },
+    "Colossus Form": {
+      "mana": 50,
+      "type": "buff",
+      "stat": "def",
+      "buffMult": 0.6,
+      "hpBonus": 0.3
+    },
+    "Unbreakable Will": {
+      "mana": 50,
+      "type": "cleanse"
+    },
+    "Arcane Bolt": {
+      "mana": 5,
+      "type": "damage",
+      "mult": 1.05,
+      "stat": "int"
+    },
+    "Mana Pulse": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1,
+      "stat": "int"
+    },
+    "Robust Mind": {
+      "mana": 10,
+      "type": "buff",
+      "stat": "int",
+      "buffMult": 0.2
+    },
+    "Astral Lance": {
+      "mana": 25,
+      "type": "damage",
+      "mult": 1.4,
+      "stat": "int"
+    },
+    "Mind Burn": {
+      "mana": 20,
+      "type": "dot",
+      "dotPct": 0.15,
+      "dotTurns": 3,
+      "dotLabel": "Mind Burn",
+      "stat": "int"
+    },
+    "Echo-strike": {
+      "mana": 25,
+      "type": "echo"
+    },
+    "Rune Sacrifice": {
+      "mana": 20,
+      "type": "sacrificial",
+      "selfHpCost": 0.2,
+      "buffStat": "int",
+      "buffMult": 0.5
+    },
+    "Meteorfall": {
+      "mana": 50,
+      "type": "damage",
+      "mult": 1.8,
+      "stat": "int"
+    },
+    "Arcane Shower": {
+      "mana": 50,
+      "type": "buff",
+      "stat": "int",
+      "buffMult": 0.8
+    },
+    "Hex": {
+      "mana": 50,
+      "type": "dot",
+      "dotPct": 0.05,
+      "dotTurns": 5,
+      "dotLabel": "Hex Curse",
+      "stat": "int"
+    },
+    "Pierce": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.05,
+      "stat": "dex"
+    },
+    "Hunter's Poison": {
+      "mana": 10,
+      "type": "dot",
+      "dotPct": 0.1,
+      "dotTurns": 3,
+      "dotLabel": "Poison",
+      "stat": "dex"
+    },
+    "Quick Shot": {
+      "mana": 0,
+      "type": "priority"
+    },
+    "Split Arrow": {
+      "mana": 20,
+      "type": "dot",
+      "dotPct": 0.15,
+      "dotTurns": 3,
+      "dotLabel": "Bleeding",
+      "stat": "dex"
+    },
+    "Ensnare": {
+      "mana": 0,
+      "type": "stun",
+      "mult": 0.8,
+      "stat": "dex"
+    },
+    "Falcon Sight": {
+      "mana": 20,
+      "type": "buff",
+      "stat": "dex",
+      "buffMult": 0.3
+    },
+    "Vital Shot": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.35,
+      "stat": "dex"
+    },
+    "Slayer": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.7,
+      "stat": "dex"
+    },
+    "Predator's Instinct": {
+      "mana": 40,
+      "type": "buff",
+      "stat": "dex",
+      "buffMult": 0.6
+    },
+    "Executioner": {
+      "mana": 50,
+      "type": "execute",
+      "mult": 2,
+      "stat": "dex",
+      "threshold": 0.4
+    },
+    "Backstab": {
+      "mana": 0,
+      "type": "backstab",
+      "mult": 1.2,
+      "multAfter": 1.1,
+      "stat": "dex"
+    },
+    "Scorching Blade": {
+      "mana": 10,
+      "type": "dot",
+      "dotPct": 0.15,
+      "dotTurns": 3,
+      "dotLabel": "Burn",
+      "stat": "dex"
+    },
+    "Shadow Step": {
+      "mana": 5,
+      "type": "priority"
+    },
+    "Thunder Strike": {
+      "mana": 0,
+      "type": "damage",
+      "mult": 1.35,
+      "stat": "dex"
+    },
+    "Venom Surge": {
+      "mana": 20,
+      "type": "dot",
+      "dotPct": 0.15,
+      "dotTurns": 3,
+      "dotLabel": "Poison",
+      "stat": "dex"
+    },
+    "Trickster": {
+      "mana": 20,
+      "type": "cleanse"
+    },
+    "Blood Pact": {
+      "mana": 25,
+      "type": "sacrificial",
+      "selfHpCost": 0.15,
+      "buffStat": "dex",
+      "buffMult": 0.5
+    },
+    "Death Mark": {
+      "mana": 40,
+      "type": "debuff",
+      "debuffType": "deathmark",
+      "dmgBonus": 0.6
+    },
+    "Phantom Assault": {
+      "mana": 50,
+      "type": "multihit",
+      "hits": 3,
+      "multPerHit": 0.65,
+      "stat": "dex"
+    },
+    "Predator": {
+      "mana": 50,
+      "type": "condDamage",
+      "mult": 2,
+      "stat": "dex",
+      "condDebuff": true
+    },
+    "Healing Light": {
+      "mana": 10,
+      "type": "heal",
+      "healPct": 0.15
+    },
+    "Sacred Spark": {
+      "mana": 5,
+      "type": "damage",
+      "mult": 1.05,
+      "stat": "int"
+    },
+    "Neptune's Embrace": {
+      "mana": 15,
+      "type": "buff",
+      "stat": "all",
+      "buffMult": 0.2
+    },
+    "Divine Barrier": {
+      "mana": 25,
+      "type": "shield",
+      "shieldPct": 0.8
+    },
+    "Purify": {
+      "mana": 25,
+      "type": "cleanse"
+    },
+    "Radiant Pulse": {
+      "mana": 20,
+      "type": "hot",
+      "hotPct": 0.1,
+      "hotTurns": 3
+    },
+    "Life Exchange": {
+      "mana": 20,
+      "type": "sacrificial",
+      "selfHpCost": 0.15,
+      "buffStat": "all",
+      "buffMult": 0.2
+    },
+    "Sanctuary": {
+      "mana": 40,
+      "type": "hpbuff",
+      "hpMult": 0.5
+    },
+    "Divine Ascension": {
+      "mana": 50,
+      "type": "buff",
+      "stat": "all",
+      "buffMult": 0.6
+    },
+    "Lazarus": {
+      "mana": 50,
+      "type": "heal",
+      "healPct": 0.5
+    },
+    "Lashing": {
+      "mana": 5,
+      "type": "damage",
+      "mult": 1.05,
+      "stat": "int"
+    },
+    "Soul Bind": {
+      "mana": 10,
+      "type": "stun",
+      "mult": 1,
+      "stat": "int"
+    },
+    "Essence Sap": {
+      "mana": 10,
+      "type": "dot",
+      "dotPct": 0.1,
+      "dotTurns": 4,
+      "dotLabel": "Essence Drain",
+      "stat": "int"
+    },
+    "Beastmaster": {
+      "mana": 25,
+      "type": "summon",
+      "summonDmgPct": 0.4,
+      "summonTurns": 3
+    },
+    "Beast Empowerment": {
+      "mana": 25,
+      "type": "summonbuff",
+      "summonBuffMult": 0.3
+    },
+    "Usurper": {
+      "mana": 25,
+      "type": "dot",
+      "dotPct": 0.05,
+      "dotTurns": 4,
+      "dotLabel": "Life Sap",
+      "lifesteal": true,
+      "stat": "int"
+    },
+    "Offering": {
+      "mana": 20,
+      "type": "offering",
+      "healPct": 0.2
+    },
+    "Leviathan": {
+      "mana": 50,
+      "type": "summon",
+      "summonDmgPct": 1.2,
+      "stat": "int",
+      "unique": true
+    },
+    "Abyssal-touch": {
+      "mana": 50,
+      "type": "debuff",
+      "debuffType": "defbreak",
+      "defReduce": 0.4
+    },
+    "Profane Lord": {
+      "mana": 50,
+      "type": "profanelord",
+      "mult": 2,
+      "stat": "int"
+    }
+  },
+  "battleSkills": {
+    "Warrior": [
+      "Cleave",
+      "Battle Cry",
+      "Crushing Blow",
+      "War Stomp",
+      "Bleeding Edge",
+      "Iron Momentum",
+      "Blood Gamble",
+      "Titan Breaker",
+      "Berserker's Oath",
+      "War God's Fury"
+    ],
+    "Guardian": [
+      "Shield Bash",
+      "Fortify",
+      "Iron Guard",
+      "Stone Skin",
+      "Reinforced Core",
+      "Taunting Roar",
+      "Pain Conversion",
+      "Aegis of Eternity",
+      "Colossus Form",
+      "Unbreakable Will"
+    ],
+    "Arcanist": [
+      "Arcane Bolt",
+      "Mana Pulse",
+      "Robust Mind",
+      "Astral Lance",
+      "Mind Burn",
+      "Echo-strike",
+      "Rune Sacrifice",
+      "Meteorfall",
+      "Arcane Shower",
+      "Hex"
+    ],
+    "Hunter": [
+      "Pierce",
+      "Hunter's Poison",
+      "Quick Shot",
+      "Split Arrow",
+      "Ensnare",
+      "Falcon Sight",
+      "Vital Shot",
+      "Slayer",
+      "Predator's Instinct",
+      "Executioner"
+    ],
+    "Assassin": [
+      "Backstab",
+      "Scorching Blade",
+      "Shadow Step",
+      "Thunder Strike",
+      "Venom Surge",
+      "Trickster",
+      "Blood Pact",
+      "Death Mark",
+      "Phantom Assault",
+      "Predator"
+    ],
+    "Cleric": [
+      "Healing Light",
+      "Sacred Spark",
+      "Neptune's Embrace",
+      "Divine Barrier",
+      "Purify",
+      "Radiant Pulse",
+      "Life Exchange",
+      "Sanctuary",
+      "Divine Ascension",
+      "Lazarus"
+    ],
+    "Summoner": [
+      "Lashing",
+      "Soul Bind",
+      "Essence Sap",
+      "Beastmaster",
+      "Beast Empowerment",
+      "Usurper",
+      "Offering",
+      "Leviathan",
+      "Abyssal-touch",
+      "Profane Lord"
+    ]
+  }
+}

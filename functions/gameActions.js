@@ -14,23 +14,20 @@
 //  below). It records who staked what, so refunds, pots and payouts never trust numbers
 //  stored on the pubGames document (which players' browsers can edit).
 //
-//  Known limit (by design for now): travel PRICE and TIME are sent by the client (the
-//  price table lives in map.js). The server caps them (cost <= 100, time <= 600 s), so
-//  nobody can mint gold with them, but a tampered browser could travel cheaper than
-//  the map says. Fix later = generate a price table from map.js like rewardTables.js.
+//  Travel prices, durations and route eligibility are resolved from generated
+//  travelRoutes.json data; browser-supplied prices and durations are ignored.
 // ═══════════════════════════════════════════════════════════════
 "use strict";
 
 const { createDhHandlers } = require("./devilsHand");
 const { createDailyQuestProgress } = require("./dailyQuestProgress");
+const { resolveTravelRoute } = require("./travelRoutes");
 
 const FEES = { soloRaid: 20000, flee: 10 };      // flee is clamped at 0, soloRaid must be affordable
 const PARTY_FEE = 5000;
 const NAME_CHANGE_COST = 100;                    // first change is free
 const NAME_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEATH_RESPAWN_MS = 5 * 60 * 60 * 1000;
-const MAX_TRAVEL_COST = 100;
-const MAX_TRAVEL_SECONDS = 600;
 const EXPLORE_EVENT_CHANCE = 0.30;
 const MAX_WAGER = 1000000000;
 const HOUSE_MULTIPLIER = 5;
@@ -180,20 +177,21 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
     const dest = String(d.dest || "").trim();
     const continent = String(d.continent || "").trim();
     if (!dest || dest.length > 120 || continent.length > 120) throw fail("invalid-argument", "Bad destination.");
-    const cost = Math.min(MAX_TRAVEL_COST, Math.max(0, Math.floor(Number(d.cost) || 0)));
-    const seconds = Math.min(MAX_TRAVEL_SECONDS, Math.max(0, Math.floor(Number(d.seconds) || 0)));
     return withChar(uid, (tx, c, ref) => {
+      const route = resolveTravelRoute(c, dest, continent);
+      if (!route) throw fail("failed-precondition", "That travel route is not available from your current location.");
+      const { cost, seconds } = route;
       if (c.isDead) throw fail("failed-precondition", "You cannot travel while dead.");
       const tu = c.travelingUntil?.toDate?.();
       if (tu && tu.getTime() > now()) throw fail("failed-precondition", "You're already traveling.");
-      if ((c.kingdom || c.location) === dest) throw fail("failed-precondition", "You're already there.");
+      if ((c.kingdom || c.location) === route.dest) throw fail("failed-precondition", "You're already there.");
       const g = gold(c);
       if (g < cost) throw fail("failed-precondition", `Not enough gold. You have ${g} coins.`);
       const arrivalMs = now() + seconds * 1000;
-      const upd = { travelingUntil: new Date(arrivalMs), travelDest: dest, travelContinent: continent };
+      const upd = { travelingUntil: new Date(arrivalMs), travelDest: route.dest, travelContinent: route.continent };
       if (cost > 0) upd.gold = g - cost;
       tx.update(ref, upd);
-      return { gold: g - cost, arrivalMs };
+      return { gold: g - cost, arrivalMs, cost, seconds, dest: route.dest, continent: route.continent };
     });
   }
 

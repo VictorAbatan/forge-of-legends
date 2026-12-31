@@ -1,0 +1,404 @@
+{
+  "continents": [
+    {
+      "id": "frostveil",
+      "name": "Frostveil",
+      "label": "Northern Continent · Capital: Frostspire",
+      "capital": "Frostspire — Gladys Kingdom",
+      "capitalId": "frostspire",
+      "cost": 100,
+      "seconds": 60,
+      "settlements": [
+        {
+          "id": "whitecrest",
+          "label": "Whitecrest Village",
+          "cost": 20,
+          "seconds": 10
+        },
+        {
+          "id": "icerun",
+          "label": "Icerun Hamlet",
+          "cost": 20,
+          "seconds": 10
+        },
+        {
+          "id": "paleglow",
+          "label": "Paleglow Town",
+          "cost": 30,
+          "seconds": 10
+        },
+        {
+          "id": "mistveil",
+          "label": "Mistveil Town",
+          "cost": 30,
+          "seconds": 10
+        }
+      ],
+      "explore": [
+        {
+          "id": "wisteria",
+          "label": "Wisteria Forest",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "silver_lake",
+          "label": "Silver Lake",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "hobbit_cave",
+          "label": "Hobbit Cave",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "arctic_willow",
+          "label": "Arctic Willow Grove",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "dream_river",
+          "label": "Dream River",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "suldan_mine",
+          "label": "Suldan Mine",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "shrine_secrets",
+          "label": "Shrine of Secrets",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "aurora_basin",
+          "label": "Aurora Basin",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "forgotten_est",
+          "label": "Forgotten Estuary",
+          "cost": 0,
+          "seconds": 10
+        }
+      ]
+    },
+    {
+      "id": "verdantis",
+      "name": "Verdantis",
+      "label": "Western Continent · Capital: Solmere",
+      "capital": "Solmere — Elaria Kingdom",
+      "capitalId": "solmere",
+      "cost": 100,
+      "seconds": 60,
+      "settlements": [
+        {
+          "id": "sunpetal",
+          "label": "Sunpetal Village",
+          "cost": 20,
+          "seconds": 10
+        },
+        {
+          "id": "basil",
+          "label": "Basil Village",
+          "cost": 20,
+          "seconds": 10
+        },
+        {
+          "id": "riverend",
+          "label": "Riverend Town",
+          "cost": 30,
+          "seconds": 10
+        },
+        {
+          "id": "verdance",
+          "label": "Verdance Town",
+          "cost": 30,
+          "seconds": 10
+        }
+      ],
+      "explore": [
+        {
+          "id": "asahi",
+          "label": "Asahi Valley",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "moss_stream",
+          "label": "Moss Stream",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "argent_grotto",
+          "label": "Argent Grotto",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "summer_willow_west",
+          "label": "Summer Willow Grove",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "golden_river",
+          "label": "Golden River",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "shiny_cavern",
+          "label": "Shiny Cavern",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "purgatory",
+          "label": "Purgatory of Light",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "temple_verdict",
+          "label": "Temple of Verdict",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "heart_garden",
+          "label": "Heart Garden",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "valley_over",
+          "label": "Valley of Overflowing",
+          "cost": 0,
+          "seconds": 10
+        }
+      ]
+    },
+    {
+      "id": "vorthak",
+      "name": "Vorthak",
+      "label": "Eastern Continent · Vorthak",
+      "capital": null,
+      "capitalId": null,
+      "cost": 100,
+      "seconds": 60,
+      "settlements": [],
+      "explore": [
+        {
+          "id": "lake_of_reflections",
+          "label": "Lake of Reflections",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "crystal_cave",
+          "label": "Crystal Cave",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "rainbow_valley",
+          "label": "Rainbow Valley",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "shimmering_peak",
+          "label": "Shimmering Peak",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "mirror_sky",
+          "label": "Mirror Sky",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "tempest_crown",
+          "label": "Tempest Crown",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "frostfall_exp",
+          "label": "Frostfall Expanse",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "ember_horizon",
+          "label": "Ember Horizon",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "veilwater_basin",
+          "label": "Veilwater Basin",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "titan_divide",
+          "label": "Titan Divide",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "crimson_fang",
+          "label": "Crimson Fang",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "root_grove",
+          "label": "Root Grove",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "serpent_mire",
+          "label": "Serpent Mire",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "burrowdeep",
+          "label": "Burrowdeep Basin",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "gremlin_hollows",
+          "label": "Gremlin Hollows",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "defiled_sanctum",
+          "label": "Defiled Sanctum",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "dark_cathedral",
+          "label": "Dark Cathedral",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "gravemarch_fields",
+          "label": "Gravemarch Fields",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "fallen_bastion",
+          "label": "Fallen Bastion",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "whispering_necropolis",
+          "label": "Whispering Necropolis",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "blighted_world",
+          "label": "Blighted World",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "infernal_reach",
+          "label": "Infernal Reach",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "sphinx_dominion",
+          "label": "Sphinx Dominion",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "ashwing_aerie",
+          "label": "Ashwing Aerie",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "leviathan_depths",
+          "label": "Leviathan Depths",
+          "cost": 0,
+          "seconds": 10
+        }
+      ]
+    },
+    {
+      "id": "nyx_abyss",
+      "name": "Nyx Abyss",
+      "label": "Southern Continent · Nyx Abyss",
+      "capital": null,
+      "capitalId": null,
+      "cost": 100,
+      "seconds": 60,
+      "settlements": [],
+      "explore": [
+        {
+          "id": "void_chasm",
+          "label": "Void Chasm",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "abyssal_depths",
+          "label": "Abyssal Depths",
+          "cost": 0,
+          "seconds": 10
+        },
+        {
+          "id": "fallen_heaven",
+          "label": "Fallen Heaven",
+          "cost": 0,
+          "seconds": 10
+        }
+      ]
+    }
+  ],
+  "pubs": [
+    {
+      "id": "frosty_flagon",
+      "label": "The Frosty Flagon",
+      "dest": "The Frosty Flagon — Frostspire",
+      "location": "Frostspire",
+      "continentId": "frostveil",
+      "cost": 10,
+      "seconds": 10
+    },
+    {
+      "id": "sunken_cask",
+      "label": "The Sunken Cask",
+      "dest": "The Sunken Cask — Solmere",
+      "location": "Solmere",
+      "continentId": "verdantis",
+      "cost": 10,
+      "seconds": 10
+    }
+  ]
+}

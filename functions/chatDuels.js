@@ -7,6 +7,24 @@ const SKILL_DATA = require("./duelSkills");
 const RANKS = ["Wanderer", "Follower", "Disciple", "Master", "Exalted", "Crown", "Supreme", "Legend", "Myth", "Eternal"];
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
 
+function characterLocationId(character) {
+  return String(character?.kingdom || character?.location || "")
+    .split("—")[0].trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function duelContextError(challenger, target, chatTab, chatLocationId) {
+  if (chatTab !== "rp" && chatTab !== "general") return "Choose a valid chat channel.";
+  if (challenger?.isDead || target?.isDead) return "Dead characters cannot duel.";
+  if (chatTab === "rp") {
+    const challengerLocation = characterLocationId(challenger);
+    const targetLocation = characterLocationId(target);
+    if (!challengerLocation || challengerLocation !== targetLocation || chatLocationId !== challengerLocation) {
+      return "Both players must be in the same location chat to duel.";
+    }
+  }
+  return null;
+}
+
 function combatant(c, uid) {
   const stats = resolveCombatStats(c || {});
   return {
@@ -160,11 +178,17 @@ function createChatDuelHandler({ db, fieldValue }) {
       if (!targetUid || targetUid === uid || String(targetUid).startsWith("npc_")) throw new HttpsError("invalid-argument", "Choose another player.");
       const [meSnap, targetSnap] = await Promise.all([db.doc(`characters/${uid}`).get(), db.doc(`characters/${targetUid}`).get()]);
       if (!meSnap.exists || !targetSnap.exists) throw new HttpsError("not-found", "Player not found.");
-      const me=combatant(meSnap.data(),uid), target=combatant(targetSnap.data(),targetUid);
+      const rawMe = meSnap.data(), rawTarget = targetSnap.data();
+      const tab = chatTab || "rp";
+      const locationId = String(chatLocationId || "").trim().toLowerCase();
+      if (locationId.length > 80) throw new HttpsError("invalid-argument", "Invalid chat location.");
+      const contextError = duelContextError(rawMe, rawTarget, tab, locationId);
+      if (contextError) throw new HttpsError("failed-precondition", contextError);
+      const me=combatant(rawMe,uid), target=combatant(rawTarget,targetUid);
       if (!Number.isInteger(stanceIndex) || stanceIndex < 0 || stanceIndex > 25) throw new HttpsError("invalid-argument", "Invalid stance selection.");
       const stance=me.stances?.[stanceIndex]||{};
       const ref=db.collection("chatDuels").doc();
-      const data={challengerId:uid,challengerName:me.name,challengerData:me,challengerHp:me.hp,challengerMana:me.mana,challengerMaxHp:me.maxHp,challengerMaxMana:me.maxMana,challengerStance:stance.name||"No Stance",challengerSkills:stance.skills||[],targetId:targetUid,targetName:target.name||targetName,targetData:target,targetHp:target.hp,targetMana:target.mana,targetMaxHp:target.maxHp,targetMaxMana:target.maxMana,targetStance:"No Stance",targetSkills:[],targetRank:target.rank,targetLevel:target.level,targetAvatar:target.avatarUrl,participants:[uid,targetUid],chatTab:chatTab||"rp",chatLocationId:chatLocationId||"",currentTurnUid:uid,round:1,status:"pending",log:[],serverOwned:true,createdAt:fieldValue.serverTimestamp()};
+      const data={challengerId:uid,challengerName:me.name,challengerData:me,challengerHp:me.hp,challengerMana:me.mana,challengerMaxHp:me.maxHp,challengerMaxMana:me.maxMana,challengerStance:stance.name||"No Stance",challengerSkills:stance.skills||[],targetId:targetUid,targetName:target.name||targetName,targetData:target,targetHp:target.hp,targetMana:target.mana,targetMaxHp:target.maxHp,targetMaxMana:target.maxMana,targetStance:"No Stance",targetSkills:[],targetRank:target.rank,targetLevel:target.level,targetAvatar:target.avatarUrl,participants:[uid,targetUid],chatTab:tab,chatLocationId:tab === "general" ? "global" : locationId,currentTurnUid:uid,round:1,status:"pending",log:[],serverOwned:true,createdAt:fieldValue.serverTimestamp()};
       await ref.create(data); return {duelId:ref.id, duel:data};
     }
     const ref=db.doc(`chatDuels/${duelId}`);
@@ -173,7 +197,10 @@ function createChatDuelHandler({ db, fieldValue }) {
       const duel=snap.data();
       if (action === "accept") {
         if (duel.targetId!==uid || duel.status!=="pending") throw new HttpsError("failed-precondition","This challenge is no longer pending for you.");
-        const cs=await tx.get(db.doc(`characters/${uid}`)); if(!cs.exists) throw new HttpsError("not-found","Character not found.");
+        const [cs, challengerSnap] = await tx.getAll(db.doc(`characters/${uid}`), db.doc(`characters/${duel.challengerId}`));
+        if(!cs.exists || !challengerSnap.exists) throw new HttpsError("not-found","Character not found.");
+        const contextError = duelContextError(challengerSnap.data(), cs.data(), duel.chatTab, duel.chatLocationId);
+        if (contextError) throw new HttpsError("failed-precondition", contextError);
         if (!Number.isInteger(stanceIndex) || stanceIndex < 0 || stanceIndex > 25) throw new HttpsError("invalid-argument", "Invalid stance selection.");
         const c=combatant(cs.data(),uid), stance=c.stances?.[stanceIndex]||{};
         const fields={targetData:c,targetHp:c.hp,targetMana:c.mana,targetMaxHp:c.maxHp,targetMaxMana:c.maxMana,targetStance:stance.name||"No Stance",targetSkills:stance.skills||[],targetRank:c.rank,targetLevel:c.level,targetAvatar:c.avatarUrl,status:"active",acceptedAt:fieldValue.serverTimestamp(),currentTurnUid:duel.challengerId,round:1,log:[],serverOwned:true};
@@ -199,4 +226,4 @@ function createChatDuelHandler({ db, fieldValue }) {
   };
 }
 
-module.exports={createChatDuelHandler,resolveTurn};
+module.exports={createChatDuelHandler,resolveTurn,characterLocationId,duelContextError};

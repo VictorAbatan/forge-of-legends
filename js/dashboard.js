@@ -4,6 +4,17 @@ import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
 import { createMarketSystem } from "./market.js?v=1";
 import { createQuestSystem } from "./quests.js?v=1";
 import { createChatMentionSystem } from "./chatMentions.js?v=1";
+import { BOSS_LIST, loadFirestoreBosses } from "./bosses.js?v=1";
+import { createPartyActions } from "./partyActions.js?v=1";
+import { createPartyUi } from "./partyUI.js?v=1";
+import { createRaidSetup } from "./raidSetup.js?v=1";
+import { createRaidMechanics } from "./raidMechanics.js?v=1";
+import { createRaidView } from "./raidView.js?v=1";
+import { createRaidSkillMenu } from "./raidSkillMenu.js?v=1";
+import { createRaidRewards } from "./raidRewards.js?v=1";
+import { createRaidLifecycle } from "./raidLifecycle.js?v=1";
+import { createRaidTurnActions } from "./raidTurnActions.js?v=1";
+import { createRaidStarter } from "./raidStarter.js?v=1";
 import { renderCharacterProfile, getStatAllocationSync } from "./characterProfile.js?v=2";
 import { auth, db, storage } from "../firebase/firebase.js";
 import {
@@ -297,101 +308,11 @@ window.bossRaidTurn = function(action) {
   state.log.push(...log);
   window.showBossRaidArena(state);
 };
-// ═══════════════════════════════════════════════════
-// ── Boss Definitions ──
-let BOSS_LIST = [
-  {
-    id: 'frost_wyrm',
-    name: 'Frost Wyrm',
-    desc: 'An ancient ice dragon that freezes the battlefield.',
-    abilities: [
-      { name: 'Frost Breath', type: 'aoe' },
-      { name: 'Ice Armor',    type: 'shield' },
-      { name: 'Tail Swipe',   type: 'aoe' },
-    ],
-    base: { hp: 1200, atk: 80, def: 40 }
-  },
-  {
-    id: 'abyssal_presbyter',
-    name: 'Abyssal Presbyter',
-    desc: 'A void priest who manipulates shadows and drains life.',
-    abilities: [
-      { name: 'Shadow Drain',      type: 'drain' },
-      { name: 'Dark Pulse',        type: 'aoe' },
-      { name: 'Curse of Weakness', type: 'weaken' },
-    ],
-    base: { hp: 1000, atk: 70, def: 35 }
-  },
-  {
-    id: 'rampage_bull',
-    name: 'Rampage Bull',
-    desc: 'A colossal beast that tramples everything in its path.',
-    abilities: [
-      { name: 'Stampede',  type: 'aoe' },
-      { name: 'Enrage',    type: 'enrage' },
-      { name: 'Earthquake', type: 'aoe' },
-    ],
-    base: { hp: 1400, atk: 90, def: 30 }
-  },
-  {
-    id: 'void_lurker',
-    name: 'Void Lurker',
-    desc: 'A horror from the abyss, warping reality.',
-    abilities: [
-      { name: 'Void Rift',    type: 'aoe' },
-      { name: 'Abyssal Gaze', type: 'instakill' },
-      { name: 'Reality Tear', type: 'drain' },
-    ],
-    base: { hp: 1100, atk: 85, def: 45 }
-  },
-  {
-    id: 'revenant_bishop',
-    name: 'Revenant Bishop',
-    desc: 'An undead bishop who commands spirits and curses.',
-    abilities: [
-      { name: 'Spirit Swarm',    type: 'aoe' },
-      { name: 'Unholy Blessing', type: 'heal' },
-      { name: 'Doom Curse',      type: 'weaken' },
-    ],
-    base: { hp: 1050, atk: 75, def: 38 }
-  }
-];
+// Boss definitions and Firestore catalog loading live in ./bosses.js.
 
 // Helper: get player rank index
 function getRankIdx(rank) {
   return RANK_ORDER.indexOf(rank || 'Wanderer');
-}
-
-// ── Load deity-created bosses from Firestore and merge into BOSS_LIST ──────
-// Active Firestore bosses override hardcoded ones with the same id, and
-// new ones are appended. Inactive bosses are removed from the list.
-async function loadFirestoreBosses() {
-  try {
-    const snap = await getDocs(collection(db, "bosses"));
-    if (snap.empty) return; // keep hardcoded list intact
-    snap.forEach(d => {
-      const b = d.data();
-      if (!b.name) return;
-      // Skip bosses explicitly deactivated; missing field = active by default
-      if (b.active === false) return;
-      const bossId = b.id || d.id;
-      const existing = BOSS_LIST.findIndex(x => x.id === bossId);
-      const entry = {
-        id:        bossId,
-        name:      b.name,
-        icon:      b.icon || "👹",
-        imageUrl:  b.imageUrl || "",
-        desc:      b.desc || "",
-        // Support both structured [{ name, type }] and legacy string arrays
-        abilities: Array.isArray(b.abilities) ? b.abilities : [],
-        base:      b.base || { hp: 1000, atk: 70, def: 35 },
-      };
-      if (existing >= 0) BOSS_LIST[existing] = entry;
-      else               BOSS_LIST.push(entry);
-    });
-  } catch(e) {
-    console.warn("[Bosses] Firestore load failed, using hardcoded list:", e.message);
-  }
 }
 
 // Helper: check if player can solo boss
@@ -404,228 +325,32 @@ function isValidParty(party) {
   return Array.isArray(party) && party.length >= 3;
 }
 
-let _party = null; // { id, leader, members: [{uid, name, avatar}], code }
-let _partyPicFile = null; // persists across re-renders so preview survives Firestore snapshots
-let _partyId = null;
-let _partyUnsub = null;
-
-// Party profile picture (URL)
-let _partyProfilePic = null;
-
-window.setPartyProfilePic = async function(url) {
-  if (!_partyId || !_party || _party.leader !== _charData.uid) return window.showToast('Only leader can set party picture.');
-  await updateDoc(doc(db, 'parties', _partyId), { profilePic: url });
-  window.showToast('Party picture updated!', 'success');
-};
-
-function generatePartyCode() {
-  return Math.random().toString(36).substring(2, 8).toUpperCase();
-}
-
-// ── Party / Raid loading overlay ─────────────────────
-const _PARTY_LOAD = {
-  create:  { icon:'🛡️', msg:'Creating Party...',    sub:'Setting up your banner in the realm' },
-  join:    { icon:'🤝', msg:'Joining Party...',      sub:'Crossing the realm to find your allies' },
-  enter:   { icon:'🚪', msg:'Entering Party...',     sub:'Locating your party' },
-  solo:    { icon:'💀', msg:'Entering Solo Raid...',  sub:'Preparing the battlefield' },
-  raid:    { icon:'⚔️', msg:'Starting Raid...',      sub:'Summoning the boss' },
-  party:   { icon:'⏳', msg:'Loading Party...',      sub:'Fetching party data from the realm' },
-};
-function _showPartyLoader(type) {
-  const ui = document.getElementById('boss-raid-ui');
-  if (!ui) return;
-  const { icon, msg, sub } = _PARTY_LOAD[type] || _PARTY_LOAD.party;
-  ui.style.display = 'block';
-  ui.innerHTML = `
-    <div class="party-loading-overlay">
-      <div class="party-loading-icon">${icon}</div>
-      <div class="party-loading-spinner"></div>
-      <div class="party-loading-msg">${msg}</div>
-      <div class="party-loading-sub">${sub}</div>
-    </div>`;
-}
-
-window.createParty = async function() {
-  if (_partyId) return window.showToast('Already in a party.', 'error');
-  _showPartyLoader('create');
-  try {
-    // The server charges the 5,000 gold fee and creates the party document in ONE
-    // transaction (so there is no "fee taken but party failed" case to refund).
-    const _pr = await _gameAction('partyCreate');
-    const code = _pr.party.code;
-    _charData.gold = _pr.gold;
-    _partyId = _pr.party.id;
-    _party = { ..._pr.party, createdAt: new Date() };
-    subscribeParty(_partyId);
-    window.showToast('Party created! Share code: ' + code, 'success');
-    window._raidState = 'party';
-    window.showBossSelect();
-  } catch(e) {
-    window.showToast(e?.userAbort ? e.message : 'Failed to create party. Try again.', 'error');
-    window._raidState = 'init'; window.showBossSelect();
-  }
-};
-
-window.joinParty = async function(code) {
-  if (_partyId) return window.showToast('Already in a party.', 'error');
-  _showPartyLoader('join');
-  try {
-    const q = collection(db, 'parties');
-    let found = null;
-    const snap = await getDocs(q);
-    snap.forEach(docSnap => { const d = docSnap.data(); if (d.code === code) found = d; });
-    if (!found) { window.showToast('Party not found.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
-    await updateDoc(doc(db, 'parties', found.id), {
-      memberUids: arrayUnion(_uid),
-      members: arrayUnion({ uid: _uid, name: _charData.name, avatar: _charData.avatarUrl, rank: _charData.rank || 'Wanderer', level: _charData.level || 1 })
-    });
-    _partyId = found.id;
-    subscribeParty(_partyId);
-    window.showToast('Joined party!', 'success');
-    window._raidState = 'party'; window.showBossSelect();
-  } catch(e) {
-    window.showToast('Failed to join party. Try again.', 'error');
-    window._raidState = 'init'; window.showBossSelect();
-  }
-};
-
-window.enterParty = async function() {
-  if (_partyId && _party) { window._raidState = 'party'; window.showBossSelect(); window.showToast('Entered party.', 'info'); return; }
-  _showPartyLoader('enter');
-  try {
-    const snap = await getDocs(collection(db, 'parties'));
-    let found = null;
-    snap.forEach(docSnap => { const d = docSnap.data(); if (d.members && d.members.some(m => m.uid === _uid)) found = d; });
-    if (!found) { window.showToast('Not in a party.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
-    _partyId = found.id;
-    subscribeParty(_partyId);
-    window._raidState = 'party'; window.showBossSelect();
-    window.showToast('Entered party.', 'info');
-  } catch(e) {
-    window.showToast('Failed to enter party. Try again.', 'error');
-    window._raidState = 'init'; window.showBossSelect();
-  }
-};
-
-window.leaveParty = async function() {
-  if (!_partyId || !_party) return;
-
-  const isLeader = _party.leader === _charData.uid;
-  const otherMembers = (_party.members || []).filter(m => m.uid !== _charData.uid);
-
-  // If leader and there are other members, show transfer picker first
-  if (isLeader && otherMembers.length > 0) {
-    const chosen = await _pickNewLeader(otherMembers);
-    if (chosen === null) return; // cancelled
-
-    const partyDoc = doc(db, 'parties', _partyId);
-    const selfMember = (_party.members || []).find(m => m.uid === _charData.uid) || { uid: _charData.uid, name: _charData.name, avatar: _charData.avatarUrl, rank: _charData.rank || 'Wanderer', level: _charData.level || 1 };
-    await updateDoc(partyDoc, {
-      leader: chosen.uid,
-      memberUids: arrayRemove(_charData.uid),
-      members: arrayRemove(selfMember),
-    });
-    _partyId = null; _party = null;
-    if (_partyUnsub) _partyUnsub();
-    window.showToast(`Left party. ${chosen.name} is the new leader.`, 'info');
-    window.renderPartyUI();
-    return;
-  }
-
-  // Non-leader, or leader leaving an empty party — simple confirm
-  const confirmed = await inkConfirm('Leave the party?');
-  if (!confirmed) return;
-
-  const partyDoc = doc(db, 'parties', _partyId);
-  const selfMember = (_party.members || []).find(m => m.uid === _charData.uid) || { uid: _charData.uid, name: _charData.name, avatar: _charData.avatarUrl, rank: _charData.rank || 'Wanderer', level: _charData.level || 1 };
-  await updateDoc(partyDoc, {
-    memberUids: arrayRemove(_charData.uid),
-    members: arrayRemove(selfMember),
-  });
-  _partyId = null; _party = null;
-  if (_partyUnsub) _partyUnsub();
-  window.showToast('Left party.', 'info');
-  window.renderPartyUI();
-};
-
-// Shows a modal letting the leader pick who inherits leadership
-function _pickNewLeader(members) {
-  return new Promise((resolve) => {
-    document.getElementById('_pick-leader-modal')?.remove();
-
-    const overlay = document.createElement('div');
-    overlay.id = '_pick-leader-modal';
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;';
-
-    const memberBtns = members.map(m => {
-      const av = m.avatar?.startsWith('http')
-        ? `<img src="${m.avatar}" style="width:36px;height:36px;border-radius:50%;object-fit:cover;border:1.5px solid var(--border);flex-shrink:0;">`
-        : `<span style="font-size:1.4rem;">${m.avatar || '👤'}</span>`;
-      return `<button class="_pick-leader-btn" data-uid="${m.uid}" data-name="${m.name}"
-        style="display:flex;align-items:center;gap:12px;width:100%;padding:10px 14px;background:rgba(255,255,255,0.04);border:1.5px solid var(--border);border-radius:10px;cursor:pointer;color:var(--text);font-size:0.95rem;transition:background 0.15s;text-align:left;">
-        ${av}
-        <span>${m.name}</span>
-      </button>`;
-    }).join('');
-
-    overlay.innerHTML = `
-      <div style="background:var(--ink2);border:1.5px solid var(--border);border-radius:18px;padding:30px 28px;max-width:360px;width:90%;box-shadow:0 8px 40px #0008;">
-        <div style="font-family:var(--font-display);font-size:0.8rem;letter-spacing:0.12em;color:var(--gold);margin-bottom:6px;">LEAVING PARTY</div>
-        <div style="font-size:1rem;color:var(--text);margin-bottom:18px;line-height:1.5;">You are the leader. Choose who takes over before you leave:</div>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px;">${memberBtns}</div>
-        <button id="_pick-leader-cancel" style="width:100%;padding:9px;background:transparent;border:1px solid var(--border);border-radius:8px;color:var(--text-dim);cursor:pointer;font-size:0.85rem;">Cancel</button>
-      </div>`;
-
-    document.body.appendChild(overlay);
-
-    overlay.querySelectorAll('._pick-leader-btn').forEach(btn => {
-      btn.onmouseenter = () => btn.style.background = 'rgba(201,168,76,0.08)';
-      btn.onmouseleave = () => btn.style.background = 'rgba(255,255,255,0.04)';
-      btn.onclick = () => {
-        overlay.remove();
-        resolve({ uid: btn.dataset.uid, name: btn.dataset.name });
-      };
-    });
-
-    document.getElementById('_pick-leader-cancel').onclick = () => { overlay.remove(); resolve(null); };
-    overlay.addEventListener('click', e => { if (e.target === overlay) { overlay.remove(); resolve(null); } });
-  });
-}
-
-window.deleteParty = async function() {
-  if (!_partyId || !_party || _party.leader !== _charData.uid) return window.showToast('Only leader can delete.');
-  await deleteDoc(doc(db, 'parties', _partyId));
-  _partyId = null; _party = null;
-  if (_partyUnsub) _partyUnsub();
-  window.showToast('Party deleted.', 'info');
-  window.renderPartyUI();
-};
-
-window.kickMember = async function(uid) {
-  if (!_partyId || !_party || _party.leader !== _charData.uid) return window.showToast('Only leader can kick.');
-  const partyDoc = doc(db, 'parties', _partyId);
-  const member = _party.members.find(m => m.uid === uid);
-  if (!member) return;
-  await updateDoc(partyDoc, {
-    memberUids: arrayRemove(uid),
-    members: arrayRemove(member)
-  });
-  window.showToast('Member kicked.', 'info');
-};
-
+const _partyState = { party:null, picFile:null, id:null, unsub:null, profilePic:null };
+const _partyActions = createPartyActions({
+  state:_partyState, db, doc, updateDoc, deleteDoc, collection, getDocs, arrayUnion, arrayRemove,
+  getUid:() => _uid, getCharData:() => _charData, gameAction:_gameAction,
+  subscribeParty:partyId => subscribeParty(partyId), inkConfirm,
+});
+window.setPartyProfilePic = _partyActions.setPartyProfilePic;
+window.createParty = _partyActions.createParty;
+window.joinParty = _partyActions.joinParty;
+window.enterParty = _partyActions.enterParty;
+window.leaveParty = _partyActions.leaveParty;
+window.deleteParty = _partyActions.deleteParty;
+window.kickMember = _partyActions.kickMember;
 function subscribeParty(partyId) {
-  if (_partyUnsub) _partyUnsub();
-  _partyUnsub = onSnapshot(doc(db, 'parties', partyId), (snap) => {
+  if (_partyState.unsub) _partyState.unsub();
+  _partyState.unsub = onSnapshot(doc(db, 'parties', partyId), (snap) => {
     if (!snap.exists()) {
-      _partyId = null; _party = null;
+      _partyState.id = null; _partyState.party = null;
       window.renderPartyUI();
       return;
     }
     // Fix: always include id and correct structure
-    _party = { ...snap.data(), id: snap.id };
+    _partyState.party = { ...snap.data(), id: snap.id };
     window.renderPartyUI();
     // If raid is active, pull members into the fight page
-    if (_party.raid && _party.raid.active && _party.raid.bossId) {
+    if (_partyState.party.raid && _partyState.party.raid.active && _partyState.party.raid.bossId) {
       // If this member just exited a raid (clicked Back to Raids), suppress the
       // immediate re-trigger that Firestore fires before the leader clears raid.active.
       if (_suppressRaidAutoLaunch) {
@@ -637,7 +362,7 @@ function subscribeParty(partyId) {
 
       // ── Mid-raid sync: state already exists ──────────────────────────────────
       // Never re-init (would wipe live state). Just sync and show the arena.
-      if (_party.raid.state) {
+      if (_partyState.party.raid.state) {
         const alreadyOnBattlePanel = !!document.getElementById('panel-battle')?.classList.contains('active');
         if (!onBossPanel && !alreadyOnBattlePanel) {
           // Auto-switch to boss panel so late/elsewhere member sees the live battle
@@ -657,7 +382,7 @@ function subscribeParty(partyId) {
         }
         // Already on boss panel — sync and show arena (do NOT call switchPanel here;
         // calling it while already in the battle panel resets the UI and ejects everyone).
-        _bossRaidState = _party.raid.state;
+        _bossRaidState = _partyState.party.raid.state;
         if (_bossRaidState && Array.isArray(_bossRaidState.party) && typeof _uid !== 'undefined') {
           _bossRaidState.myIdx = _bossRaidState.party.findIndex(p => p.uid === _uid);
         }
@@ -709,9 +434,9 @@ function subscribeParty(partyId) {
       if (_raidLaunchInProgress) return;
       _raidLaunchInProgress = true;
 
-      const boss = BOSS_LIST.find(b => b.id === _party.raid.bossId);
-      if (boss && Array.isArray(_party.members) && _party.members.length > 0) {
-        const memberUids = _party.members.map(m => m.uid);
+      const boss = BOSS_LIST.find(b => b.id === _partyState.party.raid.bossId);
+      if (boss && Array.isArray(_partyState.party.members) && _partyState.party.members.length > 0) {
+        const memberUids = _partyState.party.members.map(m => m.uid);
         console.debug('[RAID DEBUG] Fetching party member UIDs:', memberUids);
         Promise.all(memberUids.map(uid => getDoc(doc(db, 'characters', uid)).then(snap => {
           if (!snap.exists()) {
@@ -737,477 +462,23 @@ function subscribeParty(partyId) {
   });
 }
 
-window.renderPartyUI = function() {
-  const ui = document.getElementById('party-ui');
-  if (!ui) return;
-  if (!_partyId && !_party) { ui.innerHTML = ''; return; }
-  if (_partyId && !_party) {
-    ui.innerHTML = `<div class="party-loading-inline"><div class="party-loading-spinner"></div><div class="party-loading-msg" style="font-size:0.9rem">Loading party...</div></div>`;
-    return;
-  }
-
-  const isLeader = _party.leader === _uid;
-  const partyName = (_party.name || 'Unnamed Party').replace(/&/g,'&amp;').replace(/</g,'&lt;');
-
-  // ── Header ─────────────────────────────────────────
-  let html = `<div class="party-header">`;
-
-  // Banner / profile pic
-  html += `<div class="party-banner">`;
-  if (_party.profilePic) {
-    html += `<img src="${_party.profilePic}" class="party-banner-img" alt="Party banner">`;
-  } else {
-    html += `<div class="party-banner-placeholder">⚔️</div>`;
-  }
-  html += `</div>`;
-
-  // Party name + code
-  html += `<div class="party-identity">
-    <div class="party-name">${partyName}</div>
-    <div class="party-code-row">
-      <span class="party-code-label">Party Code</span>
-      <span class="party-code">${_party.code}</span>
-      <button class="party-copy-btn" onclick="navigator.clipboard.writeText('${_party.code}');window.showToast('Code copied!','success')">Copy</button>
-    </div>
-  </div>`;
-  html += `</div>`; // end party-header
-
-  // ── Leader controls ────────────────────────────────
-  if (isLeader) {
-    html += `<div class="party-leader-controls">
-      <div class="party-control-row">
-        <input id="party-name-input" type="text" maxlength="32" placeholder="Party name..." 
-          value="${_party.name ? _party.name.replace(/&/g,'&amp;').replace(/</g,'&lt;') : ''}" 
-          class="field-input party-name-input">
-        <button class="btn-secondary party-ctrl-btn" id="btn-set-party-name">Set Name</button>
-      </div>
-      <div class="party-control-row">
-        <input type="file" id="party-pic-file" accept="image/*" style="display:none">
-        <label for="party-pic-file" class="btn-secondary party-ctrl-btn" style="cursor:pointer">Upload Picture</label>
-        <span id="party-pic-filename" style="font-size:0.75rem;color:var(--text-dim);font-style:italic;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px"></span>
-        <button class="btn-secondary party-ctrl-btn" id="btn-set-party-pic">Set Picture</button>
-        <img id="party-pic-preview" src="" style="display:none;width:40px;height:40px;border-radius:50%;object-fit:cover;border:2px solid var(--gold);flex-shrink:0">
-      </div>
-    </div>`;
-  }
-
-  // ── Members grid ───────────────────────────────────
-  html += `<div class="party-section-label">Party Members (${_party.members.length})</div>`;
-  html += `<div class="party-members-grid">`;
-  _party.members.forEach(m => {
-    const isThisLeader = m.uid === _party.leader;
-    html += `<div class="party-member-card ${isThisLeader ? 'party-member-leader' : ''}">
-      <img src="${m.avatar||''}" class="party-member-avatar" onerror="this.src=''">
-      <div class="party-member-info">
-        <div class="party-member-name">${m.name}${isThisLeader ? ' <span class="party-leader-badge">Leader</span>' : ''}</div>
-        <div class="party-member-rank">${m.rank||'Wanderer'} · Lv.${_displayLevel(m.level||1)}</div>
-      </div>
-      ${isLeader && m.uid !== _uid ? `<button class="party-kick-btn" onclick="window.kickMember('${m.uid}')">Kick</button>` : ''}
-    </div>`;
-  });
-  html += `</div>`;
-
-  // ── Danger zone ────────────────────────────────────
-  html += `<div class="party-actions">`;
-  if (isLeader) {
-    html += `<button class="btn-secondary party-danger-btn" onclick="window.deleteParty()">🗑️ Delete Party</button>`;
-  }
-  html += `<button class="btn-secondary party-leave-btn" onclick="window.leaveParty()">🚪 Leave Party</button>`;
-  html += `</div>`;
-
-  ui.innerHTML = html;
-  // Party name and picture upload logic
-  if (_party.leader === _charData.uid) {
-    // Party name logic
-    const nameInput = document.getElementById('party-name-input');
-    const setNameBtn = document.getElementById('btn-set-party-name');
-    if (nameInput && setNameBtn) {
-      setNameBtn.onclick = async function() {
-        const newName = nameInput.value.trim();
-        if (!newName) return window.showToast('Party name cannot be empty.', 'error');
-        if (newName.length > 32) return window.showToast('Party name too long.', 'error');
-        try {
-          await updateDoc(doc(db, 'parties', _partyId), { name: newName });
-          window.showToast('Party name updated!', 'success');
-        } catch (e) {
-          window.showToast('Failed to update party name.', 'error');
-        }
-      };
-    }
-    // Party picture upload logic
-    const fileInput = document.getElementById('party-pic-file');
-    const setBtn = document.getElementById('btn-set-party-pic');
-    const fileNameSpan = document.getElementById('party-pic-filename');
-    const previewImg = document.getElementById('party-pic-preview');
-    let selectedFile = null;
-    // Restore any previously selected file across re-renders
-    if (_partyPicFile && previewImg && fileNameSpan) {
-      const reader = new FileReader();
-      reader.onload = ev => { previewImg.src = ev.target.result; previewImg.style.display = 'inline-block'; };
-      reader.readAsDataURL(_partyPicFile);
-      fileNameSpan.textContent = _partyPicFile.name;
-    }
-    if (fileInput && setBtn) {
-      fileInput.addEventListener('change', function() {
-        if (fileInput.files && fileInput.files[0]) {
-          _partyPicFile = fileInput.files[0];
-          selectedFile = _partyPicFile;
-          if (fileNameSpan) fileNameSpan.textContent = _partyPicFile.name;
-          const reader = new FileReader();
-          reader.onload = ev => {
-            if (previewImg) { previewImg.src = ev.target.result; previewImg.style.display = 'inline-block'; }
-          };
-          reader.readAsDataURL(_partyPicFile);
-        } else {
-          _partyPicFile = null;
-          selectedFile = null;
-          if (fileNameSpan) fileNameSpan.textContent = '';
-          if (previewImg) { previewImg.src = ''; previewImg.style.display = 'none'; }
-        }
-      });
-      setBtn.onclick = async function() {
-        if (!_partyPicFile) return window.showToast('Please select an image file.', 'error');
-        const orig = setBtn.textContent;
-        setBtn.disabled = true; setBtn.textContent = 'Uploading...';
-        try {
-          const { ref: storageRef, uploadBytes, getDownloadURL } = await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js");
-          const filePath = `party-pics/${_partyId}_${Date.now()}_${_partyPicFile.name}`;
-          const fileRef = storageRef(storage, filePath);
-          window.showToast('Uploading image...', 'info');
-          await uploadBytes(fileRef, _partyPicFile);
-          const url = await getDownloadURL(fileRef);
-          await window.setPartyProfilePic(url);
-          _partyPicFile = null;
-          selectedFile = null;
-          window.showToast('Party picture updated!', 'success');
-          window.renderPartyUI();
-        } catch (e) {
-          console.error('[PartyPicUpload] Upload failed:', e);
-          window.showToast('Upload failed.', 'error');
-        } finally {
-          setBtn.disabled = false; setBtn.textContent = orig;
-        }
-      };
-    }
-  }
-
-  // Re-render Start Raid button on every Firestore snapshot
-  const _raidSlot = document.getElementById('party-start-raid-slot');
-  if (_raidSlot) {
-    const _iAmLeader = _party && (_party.leader === _uid || _party.leader === _charData?.uid);
-    _raidSlot.innerHTML = _iAmLeader
-      ? `<div class="party-start-raid-wrap" style="display:flex;flex-direction:column;gap:10px;align-items:stretch">
-           <button class="btn-secondary" style="font-size:0.85rem;width:100%" onclick="window._openPartyArrangeModal()">🔀 Arrange Member Order</button>
-           <button class="btn-primary party-start-raid-btn" onclick="window._raidState='choose-boss';window.showBossSelect()">⚔️ Choose Boss & Start Raid</button>
-         </div>`
-      : '';
-  }
-};
-
-// ── Party Member Arrangement Modal ───────────────────────────────────────────
-// Leader drags/reorders members before starting — sets the turn order in the raid.
-window._openPartyArrangeModal = function() {
-  if (!_party || !_party.members) return;
-  document.getElementById('_party-arrange-modal')?.remove();
-
-  // Start from saved memberOrder if exists, else use current member array
-  const savedOrder = _party.memberOrder || _party.members.map(m => m.uid);
-  // Build sorted member array based on saved order
-  let ordered = savedOrder.map(uid => _party.members.find(m => m.uid === uid)).filter(Boolean);
-  // Append any members not yet in savedOrder (e.g. just joined)
-  _party.members.forEach(m => { if (!ordered.find(o => o.uid === m.uid)) ordered.push(m); });
-
-  const overlay = document.createElement('div');
-  overlay.id = '_party-arrange-modal';
-  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;';
-
-  function buildList() {
-    return ordered.map((m, i) => {
-      const isLeader = m.uid === _party.leader;
-      const av = m.avatar?.startsWith('http')
-        ? `<img src="${m.avatar}" style="width:32px;height:32px;border-radius:50%;object-fit:cover;border:1.5px solid var(--border);flex-shrink:0;">`
-        : `<span style="font-size:1.3rem">${m.avatar || '⚔️'}</span>`;
-      return `<div class="_arrange-row" data-uid="${m.uid}"
-        style="display:flex;align-items:center;gap:12px;padding:10px 14px;background:rgba(255,255,255,0.04);
-        border:1.5px solid var(--border);border-radius:10px;cursor:grab;user-select:none;
-        ${isLeader ? 'border-color:var(--gold);' : ''}">
-        <span style="font-size:1.1rem;color:var(--ash);min-width:20px;text-align:center">${i + 1}</span>
-        ${av}
-        <div style="flex:1">
-          <div style="font-size:0.9rem;font-weight:600;color:var(--text)">${m.name}${isLeader ? ' <span style="font-size:0.65rem;color:var(--gold);font-weight:700;letter-spacing:0.08em">LEADER</span>' : ''}</div>
-          <div style="font-size:0.72rem;color:var(--ash)">${m.rank || 'Wanderer'} · Lv.${_displayLevel(m.level || 1)}</div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:3px">
-          <button onclick="window._arrangeMoveUp(${i})" style="background:rgba(255,255,255,0.06);border:1px solid var(--border);border-radius:5px;padding:2px 8px;cursor:pointer;color:var(--text-dim);font-size:0.8rem" ${i === 0 ? 'disabled' : ''}>▲</button>
-          <button onclick="window._arrangeMoveDown(${i})" style="background:rgba(255,255,255,0.06);border:1px solid var(--border);border-radius:5px;padding:2px 8px;cursor:pointer;color:var(--text-dim);font-size:0.8rem" ${i === ordered.length - 1 ? 'disabled' : ''}>▼</button>
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  overlay.innerHTML = `
-    <div style="background:var(--ink2);border:1.5px solid var(--border);border-radius:18px;padding:28px 24px;max-width:400px;width:92%;box-shadow:0 8px 40px #0008;">
-      <div style="font-family:var(--font-display);font-size:0.78rem;letter-spacing:0.12em;color:var(--gold);margin-bottom:4px;">ARRANGE PARTY ORDER</div>
-      <div style="font-size:0.82rem;color:var(--text-dim);margin-bottom:16px;line-height:1.5;">Position 1 acts first in the raid. Use ▲ ▼ to reorder.</div>
-      <div id="_arrange-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px;">${buildList()}</div>
-      <div style="display:flex;gap:10px;">
-        <button id="_arrange-confirm" class="btn-primary" style="flex:1">✅ Confirm Order</button>
-        <button class="btn-secondary" style="flex:1" onclick="document.getElementById('_party-arrange-modal').remove()">Cancel</button>
-      </div>
-    </div>`;
-
-  document.body.appendChild(overlay);
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-
-  window._arrangeMoveUp = function(idx) {
-    if (idx <= 0) return;
-    [ordered[idx - 1], ordered[idx]] = [ordered[idx], ordered[idx - 1]];
-    document.getElementById('_arrange-list').innerHTML = buildList();
-  };
-  window._arrangeMoveDown = function(idx) {
-    if (idx >= ordered.length - 1) return;
-    [ordered[idx], ordered[idx + 1]] = [ordered[idx + 1], ordered[idx]];
-    document.getElementById('_arrange-list').innerHTML = buildList();
-  };
-
-  document.getElementById('_arrange-confirm').onclick = async function() {
-    this.disabled = true; this.textContent = 'Saving...';
-    try {
-      const newOrder = ordered.map(m => m.uid);
-      await updateDoc(doc(db, 'parties', _partyId), { memberOrder: newOrder });
-      window.showToast('Party order saved!', 'success');
-      overlay.remove();
-    } catch(e) {
-      this.disabled = false; this.textContent = '✅ Confirm Order';
-      window.showToast('Failed to save order. Try again.', 'error');
-    }
-  };
-};
-
-window.showJoinPartyModal = function() {
-  // Remove any existing modal
-  document.getElementById('party-join-modal')?.remove();
-  const modal = document.createElement('div');
-  modal.id = 'party-join-modal';
-  modal.style = 'position:fixed;z-index:10000;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.55);display:flex;align-items:center;justify-content:center;';
-  modal.innerHTML = `
-    <div style="background:var(--ink2);border-radius:14px;box-shadow:0 4px 32px #0008;max-width:370px;width:95vw;padding:32px 24px 24px 24px;display:flex;flex-direction:column;align-items:center;">
-      <h3 style="margin-bottom:18px;color:var(--gold)">Join a Party</h3>
-      <input id="party-code-input" type="text" maxlength="8" placeholder="Enter party code" style="padding:10px 16px;font-size:1.1em;border-radius:8px;border:2px solid var(--gold);background:var(--ink1);color:var(--gold);font-weight:600;width:180px;text-align:center;letter-spacing:2px;outline:none;box-shadow:0 1px 4px #0002;margin-bottom:16px;" autofocus>
-      <div id="party-join-error" style="color:#e05555;font-size:0.95em;margin-bottom:10px;min-height:22px"></div>
-      <div style="display:flex;gap:18px;justify-content:center;width:100%">
-        <button class="btn-primary" id="btn-party-code-next" style="padding:8px 22px;font-size:1.05em;">Next</button>
-        <button class="btn-secondary" id="btn-party-code-cancel" style="padding:8px 22px;font-size:1.05em;">Cancel</button>
-      </div>
-    </div>
-  `;
-  document.body.appendChild(modal);
-  document.getElementById('party-code-input').focus();
-  document.getElementById('btn-party-code-cancel').onclick = () => modal.remove();
-  document.getElementById('btn-party-code-next').onclick = async () => {
-    const code = document.getElementById('party-code-input').value.trim().toUpperCase();
-    const errorDiv = document.getElementById('party-join-error');
-    if (!code) { errorDiv.textContent = 'Enter a party code.'; return; }
-    // Fetch party by code
-    errorDiv.textContent = 'Searching...';
-    const q = collection(db, 'parties');
-    let found = null;
-    const snap = await getDocs(q);
-    snap.forEach(docSnap => {
-      const d = docSnap.data();
-      if (d.code === code) found = d;
-    });
-    if (!found) { errorDiv.textContent = 'Party not found.'; return; }
-    // Show preview
-    let leaderName = 'Unknown';
-    if (found.members && found.leader) {
-      const leader = found.members.find(m => m.uid === found.leader);
-      if (leader) leaderName = leader.name;
-    }
-    modal.querySelector('div').innerHTML = `
-      <h3 style="margin-bottom:18px;color:var(--gold)">Join Party?</h3>
-      <div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:18px;">
-        ${found.profilePic ? `<img src="${found.profilePic}" style="width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid var(--gold);margin-bottom:8px;">` : ''}
-        <div style="font-size:1.15em;font-weight:700;color:var(--gold)">${found.name ? found.name.replace(/</g,'&lt;').replace(/>/g,'&gt;') : '(No Name)'}</div>
-        <div style="font-size:1em;color:var(--ash);margin-bottom:2px;">Leader: <span style="color:var(--gold)">${leaderName}</span></div>
-        <div style="font-size:0.98em;color:var(--ash);margin-bottom:2px;">Code: <span style="font-family:monospace;letter-spacing:2px;">${found.code}</span></div>
-      </div>
-      <div id="party-join-error" style="color:#e05555;font-size:0.95em;margin-bottom:10px;min-height:22px"></div>
-      <div style="display:flex;gap:18px;justify-content:center;width:100%">
-        <button class="btn-primary" id="btn-party-code-join" style="padding:8px 22px;font-size:1.05em;">Join</button>
-        <button class="btn-secondary" id="btn-party-code-cancel" style="padding:8px 22px;font-size:1.05em;">Cancel</button>
-      </div>
-    `;
-    document.getElementById('btn-party-code-cancel').onclick = () => modal.remove();
-    document.getElementById('btn-party-code-join').onclick = async () => {
-      // Actually join
-      try {
-        console.debug('[JOIN DEBUG] Attempting to join party:', found);
-        console.debug('[JOIN DEBUG] Current user:', _charData);
-        if (_partyId) {
-          document.getElementById('party-join-error').textContent = 'Already in a party.';
-          console.warn('[JOIN DEBUG] Already in a party:', _partyId);
-          return;
-        }
-        const partyDoc = doc(db, 'parties', found.id);
-        await updateDoc(partyDoc, {
-          memberUids: arrayUnion(_charData.uid),
-          members: arrayUnion({ uid: _charData.uid, name: _charData.name, avatar: _charData.avatarUrl, rank: _charData.rank || 'Wanderer', level: _charData.level || 1 })
-        });
-        _partyId = found.id;
-        subscribeParty(_partyId);
-        modal.remove();
-        window.showToast('Joined party!', 'success');
-        window._raidState = 'party';
-        // Do NOT call showBossSelect here; let subscribeParty's Firestore snapshot update trigger UI rendering with up-to-date _party
-      } catch(e) {
-        document.getElementById('party-join-error').textContent = 'Failed to join party.';
-        console.error('[JOIN DEBUG] Failed to join party:', e);
-        if (e && e.message) {
-          document.getElementById('party-join-error').textContent += ' ' + e.message;
-        }
-      }
-    };
-  };
-  document.getElementById('party-code-input').onkeydown = (e) => { if (e.key === 'Enter') document.getElementById('btn-party-code-next').click(); };
-};
-
-window.goSolo = function() {
-  _partyId = null; _party = null;
-  if (_partyUnsub) _partyUnsub();
-  _showPartyLoader('solo');
-  setTimeout(() => { window._raidState = 'solo-boss'; window.showBossSelect(); window.showToast('Solo mode selected.', 'info'); }, 900);
-};
-
-// Show boss selection UI (with party info)
-window.showBossSelect = function() {
-  const ui = document.getElementById('boss-raid-ui');
-  if (!ui) return;
-
-  if (!window._raidState || window._raidState === 'init') {
-    ui.innerHTML = `
-      <div class="raid-setup-card">
-        <div class="raid-setup-title">⚔️ Boss Raid</div>
-        <p class="raid-setup-desc">Gather your party and face a mighty boss. Higher stakes, greater glory.</p>
-        <div class="raid-setup-options">
-          <button class="raid-option-btn raid-option-primary" onclick="window.createParty().then(()=>{window._raidState='party';window.showBossSelect();})">
-            <span class="raid-option-icon">🛡️</span>
-            <span class="raid-option-label">Create a Party</span>
-            <span class="raid-option-sub">You become leader · 5,000 gold</span>
-          </button>
-          <button class="raid-option-btn" onclick="window.showJoinPartyModal()">
-            <span class="raid-option-icon">🤝</span>
-            <span class="raid-option-label">Join Party</span>
-            <span class="raid-option-sub">Enter a party code</span>
-          </button>
-          <button class="raid-option-btn" onclick="window.enterParty()">
-            <span class="raid-option-icon">🚪</span>
-            <span class="raid-option-label">Enter My Party</span>
-            <span class="raid-option-sub">Rejoin existing party</span>
-          </button>
-          <button class="raid-option-btn" onclick="window.goSolo()">
-            <span class="raid-option-icon">💀</span>
-            <span class="raid-option-label">Go Solo</span>
-            <span class="raid-option-sub">Follower+ · 20,000 gold</span>
-          </button>
-        </div>
-      </div>`;
-    ui.style.display = 'block';
-    return;
-  }
-
-  if (window._raidState === 'party' || window._raidState === 'join' || window._raidState === 'enter') {
-    ui.innerHTML = `
-      <div class="party-page">
-        <div class="party-page-back">
-          <button class="btn-secondary party-back-btn" onclick="window._raidState='init';window.showBossSelect()">← Back</button>
-        </div>
-        <div id="party-ui"></div>
-        <div id="party-start-raid-slot"></div>
-      </div>`;
-    window.renderPartyUI();
-    ui.style.display = 'block';
-    return;
-  }
-
-  if (window._raidState === 'choose-boss' || window._raidState === 'solo-boss') {
-    let html = `<div class="raid-setup-card">
-      <button class="btn-secondary" style="align-self:flex-start;margin-bottom:16px;width:auto;padding:6px 16px" onclick="window._raidState='party';window.showBossSelect()">← Back</button>
-      <div class="raid-setup-title">Choose a Boss</div>
-      <div class="boss-select-grid">`;
-    BOSS_LIST.forEach(boss => {
-      const isLeader = _party?.leader === _uid;
-      const bossImgHtml = boss.imageUrl
-        ? `<img class="boss-img" src="${boss.imageUrl}" alt="${boss.name}" loading="lazy"/>`
-        : `<div class="boss-select-emoji">${boss.icon || "👹"}</div>`;
-      const abilityNames = boss.abilities.map(a => typeof a === 'object' ? (a.name || '—') : String(a));
-      html += `<div class="boss-select-card">
-        ${bossImgHtml}
-        <div class="boss-select-body">
-          <div class="boss-select-name">${boss.name}</div>
-          <div class="boss-select-desc">${boss.desc}</div>
-          <div class="boss-select-abilities"><b>Abilities:</b><ul>${abilityNames.map(a=>`<li>${a}</li>`).join('')}</ul></div>
-        </div>
-        <div class="boss-select-footer">
-          <button class="btn-primary" style="width:100%" onclick="${isLeader ? `window.tryStartBossRaid('${boss.id}')` : ''}" ${!isLeader ? 'disabled' : ''}>⚔️ Fight</button>
-        </div>
-      </div>`;
-    });
-    html += `</div>
-      <p style="margin-top:18px;font-size:0.85rem;color:var(--text-dim);text-align:center">Party required: 3+ players · Solo requires Follower+ rank and 20,000 gold</p>
-    </div>`;
-    ui.innerHTML = html;
-    ui.style.display = 'block';
-    return;
-  }
-};
-
-// Try to start boss raid (enforce requirements)
-window.tryStartBossRaid = function(bossId) {
-  console.log('[FIGHT BUTTON] tryStartBossRaid called');
-  const boss = BOSS_LIST.find(b => b.id === bossId);
-  console.debug('[FIGHT BUTTON DEBUG] Clicked Fight:', { bossId, boss, _party, _partyId });
-  if (!boss) return window.showToast('Boss not found', 'error');
-  const char = window._charData;
-  let party = (_party && Array.isArray(_party.members)) ? _party.members : [char];
-  // Only leader can start the raid
-  if (_party && _party.leader !== _uid) {
-    return window.showToast('Only the party leader can start the raid.', 'error');
-  }
-  if (isValidParty(party)) {
-    // Instead of starting the raid locally, update Firestore so all members are pulled in
-    _showPartyLoader('raid');
-    updateDoc(doc(db, 'parties', _partyId), {
-      raid: {
-        active: true,
-        bossId: boss.id,
-        startedAt: Date.now()
-      }
-    })
-    .then(() => {
-      console.debug('[FIGHT BUTTON DEBUG] Firestore raid update success');
-    })
-    .catch(e => {
-      console.error('[FIGHT BUTTON DEBUG] Firestore raid update error:', e);
-    });
-    // The Firestore snapshot in subscribeParty will trigger startBossRaid for all members
-    return;
-  }
-  if (canSoloBoss(char)) {
-    _showPartyLoader('raid');
-    // Fee is checked against the SERVER balance and charged with increment().
-    _gameAction('fee', { kind: 'soloRaid' }).then((r0) => ({ local: { gold: r0.gold } })).then((r) => {
-      char.gold = r.local.gold;
-      if (_charData) _charData.gold = r.local.gold;
-      window.showToast('20,000 gold paid for solo raid.', 'info');
-      setTimeout(() => window.startBossRaid([char], boss), 800);
-    }).catch((e) => { window.showToast(e?.userAbort ? e.message : 'Failed to deduct gold. Try again.', 'error'); window.showBossSelect(); });
-    return;
-  }
-  if (getRankIdx(char.rank) < 1) { window.showToast('Solo boss raids require Follower rank or higher.', 'error'); return; }
-  if ((char.gold || 0) < 20000) { window.showToast('Not enough gold for solo boss raid (20,000 required).', 'error'); return; }
-  window.showToast('You need a party of 5+ or meet solo requirements.', 'error');
-};
+const _partyUi = createPartyUi({
+  state:_partyState, getUid:() => _uid, getCharData:() => _charData, displayLevel:_displayLevel,
+  db, doc, updateDoc, collection, getDocs, arrayUnion, subscribeParty:partyId => subscribeParty(partyId), storage,
+});
+window.renderPartyUI = _partyUi.renderPartyUI;
+window._openPartyArrangeModal = _partyUi.openPartyArrangeModal;
+window.showJoinPartyModal = _partyUi.showJoinPartyModal;
+const _raidSetup = createRaidSetup({
+  partyState:_partyState, getUid:() => _uid, getCharData:() => _charData, bossList:BOSS_LIST,
+  canSoloBoss, isValidParty, getRankIdx, gameAction:_gameAction,
+  raidAction:async (action, data) => (await httpsCallable(functions, 'raidAction')({ action, ...data })).data,
+  updateDoc, doc, db,
+  showPartyLoader:type => _partyActions.showPartyLoader(type),
+});
+window.goSolo = _raidSetup.goSolo;
+window.showBossSelect = _raidSetup.showBossSelect;
+window.tryStartBossRaid = _raidSetup.tryStartBossRaid;
 //  EQUIPMENT STAT BONUSES
 // ═══════════════════════════════════════════════════
 // Equipment tables (EQUIP_WEAPON_STATS / EQUIP_ARMOR_STATS), getRaceEquipBonus,
@@ -2856,7 +2127,7 @@ export function initDashboard() {
         (err) => { console.warn('[CharLive] snapshot error:', err); }
       );
       // ── End real-time character listener ───────────────────────────────
-      loadFirestoreBosses();
+      loadFirestoreBosses({ db, getDocs, collection });
       window.initPubSystem?.(_uid, _charData);
       hideLoading();
     } catch (err) {
@@ -3963,22 +3234,22 @@ async function startTravel({ dest, continent, cost, seconds }) {
   try {
     // The SERVER checks the balance and "already traveling", charges the fare and
     // stores the departure (functions/gameActions.js → travelStart).
-    const _tr = await _gameAction('travelStart', { dest, continent, cost: travelCost, seconds: travelSeconds });
+    const _tr = await _gameAction('travelStart', { dest, continent });
     const arrivalTime = new Date(_tr.arrivalMs);
     const newGold = _tr.gold;
     if (_charData) {
       _charData.gold = newGold;
       _charData.travelingUntil = { toDate: () => arrivalTime };
-      _charData.travelDest = dest;
-      _charData.travelContinent = continent;
+      _charData.travelDest = _tr.dest || dest;
+      _charData.travelContinent = _tr.continent || continent;
     }
     set("stat-gold", newGold);
     set("s-gold",    newGold);
     document.getElementById("travel-modal").style.display = "none";
-    startTravelCountdown(arrivalTime, dest);
+    startTravelCountdown(arrivalTime, _tr.dest || dest);
     window._mapTravelChanged?.();
-    window.showToast(`Traveling to ${dest}...`, "");
-    logActivity('🚶', `<b>Departed</b> for <b>${dest}</b>${travelCost > 0 ? ` · -${travelCost}💰` : ''}.`, '#5b9fe0');
+    window.showToast(`Traveling to ${_tr.dest || dest}...`, "");
+    logActivity('🚶', `<b>Departed</b> for <b>${_tr.dest || dest}</b>${_tr.cost > 0 ? ` · -${_tr.cost}💰` : ''}.`, '#5b9fe0');
   } catch(err) {
     console.error(err);
     errEl.textContent = err?.userAbort ? err.message : "Failed to travel. Try again.";
@@ -9137,10 +8408,10 @@ window.updateBattleModeUI = function(mode) {
     if (mode === 'boss') {
       window.showBossSelect();
       // If a raid is already active in Firestore, pull this member in now
-      if (_party && _party.raid && _party.raid.active && _party.raid.bossId) {
-        if (_party.raid.state) {
+      if (_partyState.party && _partyState.party.raid && _partyState.party.raid.active && _partyState.party.raid.bossId) {
+        if (_partyState.party.raid.state) {
           // Mid-raid: sync state directly — never re-init startBossRaid here
-          _bossRaidState = _party.raid.state;
+          _bossRaidState = _partyState.party.raid.state;
           if (_bossRaidState && Array.isArray(_bossRaidState.party) && typeof _uid !== 'undefined') {
             _bossRaidState.myIdx = _bossRaidState.party.findIndex(p => p.uid === _uid);
           }
@@ -9173,9 +8444,9 @@ window.updateBattleModeUI = function(mode) {
           // Guard against double-fire from panel switch + Firestore snapshot both running.
           if (!_raidLaunchInProgress) {
             _raidLaunchInProgress = true;
-            const boss = BOSS_LIST.find(b => b.id === _party.raid.bossId);
-            if (boss && Array.isArray(_party.members) && _party.members.length > 0) {
-              Promise.all(_party.members.map(m => getDoc(doc(db, 'characters', m.uid)).then(s => s.exists() ? { uid: m.uid, ...s.data() } : null)))
+            const boss = BOSS_LIST.find(b => b.id === _partyState.party.raid.bossId);
+            if (boss && Array.isArray(_partyState.party.members) && _partyState.party.members.length > 0) {
+              Promise.all(_partyState.party.members.map(m => getDoc(doc(db, 'characters', m.uid)).then(s => s.exists() ? { uid: m.uid, ...s.data() } : null)))
                 .then(members => window.startBossRaid(members.filter(Boolean), boss))
                 .catch(err => {
                   console.error('[RAID DEBUG] updateBattleModeUI member fetch failed:', err);
@@ -9213,9 +8484,6 @@ document.addEventListener('DOMContentLoaded', function() {
 // Example: call setBattleMode('boss') to switch to boss raids.
 
 // Boss Raid State
-let _bossRaidParty = [];
-let _bossRaidLeaderIdx = 0;
-let _bossRaidBoss = null;
 let _bossRaidState = null;
 let _suppressRaidAutoLaunch = false; // member-side guard: ignore snapshot re-trigger after leaving raid
 let _raidLaunchInProgress = false;  // dedup guard: prevent double-init when Firestore fires multiple snapshots
@@ -9226,926 +8494,62 @@ let _raidLaunchInProgress = false;  // dedup guard: prevent double-init when Fir
 
 function _calcEquipBonus(c) { return calcEquipBonus(c); }   // shared (combat-stats.js)
 
-function _buildFighter(c) {
-  // Same numbers as farming/auto-battle and duels: base + equipment (+Dwarf/Titan
-  // gear bonus) + food buffs + race + companion, max HP incl. armor HP.
-  const { str, int: int_, def, dex, maxHp, maxMana } = resolveCombatStats(c);
-
-  return {
-    uid:       c.uid || c.id || '?',
-    name:      c.name || 'Unknown',
-    rank:      c.rank || 'Wanderer',
-    level:     c.level || 1,
-    charClass: c.charClass || 'Warrior',
-    avatarUrl: c.avatarUrl || c.avatar || '',
-    race:      c.race || '',
-    companion: c.companion?.name || '',
-    companionLevel: c.companionLevel || 1,
-    hp:        c.hp   ?? maxHp,
-    maxHp,
-    mana:      c.mana ?? maxMana,
-    maxMana,
-    str, int: int_, def, dex,
-    status: 'alive',
-  };
-}
-
-// ── Boss mechanic engine — keyed by type, not name ──
-// Flavour (name) is free text written by the deity. Mechanics run on `type`.
-const BOSS_MECHANIC_FNS = {
-  aoe: (state, abilityName) => {
-    const baseDmg = Math.round(state.boss.atk * 0.65);
-    let _aoeDmgDealt = 0;
-    state.party.forEach(p => {
-      if (p.status === 'alive') {
-        const r = (p.race || '').toLowerCase();
-        const resist = r.includes('elder dragon') ? 0.20 : r.includes('dragonborn') ? 0.10 : 0;
-        const dmg = Math.round(baseDmg * (1 - resist));
-        p.hp = Math.max(0, p.hp - dmg);
-        _aoeDmgDealt = dmg; // representative value (may vary by race)
-      }
-    });
-    return `🌊 ${abilityName}! All party members take ~${_aoeDmgDealt} damage!`;
-  },
-  drain: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive');
-    if (!t) return '';
-    const dmg = Math.round(state.boss.atk * 0.9);
-    t.hp = Math.max(0, t.hp - dmg);
-    state.boss.hp = Math.min(state.boss.maxHp, state.boss.hp + Math.round(dmg * 0.5));
-    return `🩸 ${abilityName} — drains ${dmg} HP from ${t.name}! Boss heals for ${Math.round(dmg*0.5)}.`;
-  },
-  freeze: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._frozen);
-    if (!t) {
-      // All alive members already frozen — fallback to basic attack
-      return _bossBasicAttack(state, abilityName);
-    }
-    t._frozen = 1;
-    return `❄️ ${abilityName} — ${t.name} is frozen and will skip their next turn!`;
-  },
-  weaken: (state, abilityName) => {
-    state.party.forEach(p => { if (p.status === 'alive') p._weakened = 2; });
-    return `💀 ${abilityName} — party attack reduced for 2 turns!`;
-  },
-  enrage: (state, abilityName) => {
-    state.boss.atk = Math.round(state.boss.atk * 1.3);
-    return `😡 ${abilityName}! ${state.boss.name} enrages — attack boosted by 30%!`;
-  },
-  shield: (state, abilityName) => {
-    state.boss._shield = 2;
-    return `🛡️ ${abilityName}! ${state.boss.name} raises a shield — 50% damage reduction for 2 turns!`;
-  },
-  instakill: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive');
-    if (t && Math.random() < 0.15) {
-      t.hp = 0;
-      t.status = 'defeated';
-      return `💀 ${abilityName}! ${t.name} is instantly slain by ${state.boss.name}!`;
-    }
-    return `💀 ${abilityName} — the killing gaze misses its mark...`;
-  },
-  heal: (state, abilityName) => {
-    const healAmt = Math.round(state.boss.maxHp * 0.08);
-    state.boss.hp = Math.min(state.boss.maxHp, state.boss.hp + healAmt);
-    return `✨ ${abilityName}! ${state.boss.name} recovers ${healAmt} HP!`;
-  },
-  // ── Teleport: bypasses defense entirely, true damage to front target ──
-  teleport: (state, abilityName) => {
-    let target = state.party[state.leaderIdx];
-    if (!target || target.status === 'defeated') target = state.party.find(p => p.status === 'alive');
-    if (!target) return '';
-    const dmg = Math.round(state.boss.atk * 1.1); // true dmg — no def reduction
-    target.hp = Math.max(0, target.hp - dmg);
-    if (target.hp <= 0) { target.status = 'defeated'; _advanceLeader(state); }
-    return `🌀 ${abilityName}! ${state.boss.name} blinks behind ${target.name} — ${dmg} true damage, defense ignored!`;
-  },
-
-  // ── Summon: 2–4 phantom strikes hit random alive members ──
-  summon: (state, abilityName) => {
-    const alive = state.party.filter(p => p.status === 'alive');
-    if (!alive.length) return '';
-    const waves = _randInt(2, 4);
-    let log = [];
-    for (let i = 0; i < waves; i++) {
-      const t = alive[_randInt(0, alive.length - 1)];
-      const dmg = Math.round(state.boss.atk * 0.35);
-      t.hp = Math.max(0, t.hp - dmg);
-      log.push(`${t.name} −${dmg}`);
-    }
-    return `👾 ${abilityName}! ${waves} minions strike — ${log.join(', ')}!`;
-  },
-
-  // ── Curse: marks a random player; if they act next turn, curse detonates for big damage ──
-  curse: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._cursed);
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t._cursed = Math.round(state.boss.atk * 1.4); // stores the detonation damage
-    return `🔮 ${abilityName}! ${t.name} is cursed — acting while cursed will detonate it!`;
-  },
-
-  // ── Reflect: boss mirrors a share of next incoming damage back at attacker for 1 turn ──
-  reflect: (state, abilityName) => {
-    state.boss._reflect = 1;
-    return `🪞 ${abilityName}! ${state.boss.name} mirrors the next attack — 40% of damage will be reflected!`;
-  },
-
-  // ── Berserk: triggers a massive guaranteed strike when boss HP < 30%, otherwise pressures ──
-  berserk: (state, abilityName) => {
-    const hpRatio = state.boss.hp / state.boss.maxHp;
-    if (hpRatio <= 0.30) {
-      // Full berserk mode — hits entire party hard
-      const dmg = Math.round(state.boss.atk * 0.9);
-      state.party.forEach(p => { if (p.status === 'alive') p.hp = Math.max(0, p.hp - dmg); });
-      return `💢 ${abilityName}! ${state.boss.name} goes full berserk — ALL take ${dmg} damage!`;
-    }
-    // Above threshold: still dangerous but only a pressure hit
-    const t = state.party.find(p => p.status === 'alive');
-    if (!t) return '';
-    const dmg = Math.round(state.boss.atk * 0.85);
-    t.hp = Math.max(0, t.hp - dmg);
-    if (t.hp <= 0) { t.status = 'defeated'; _advanceLeader(state); }
-    return `💢 ${abilityName}! ${state.boss.name} rages — ${t.name} takes ${dmg} damage! (Full berserk triggers at ≤30% HP)`;
-  },
-
-  // ── Silence: blocks target's skill use next turn (clears mana to 0) ──
-  silence: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._silenced);
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t._silenced = 1;
-    return `🔇 ${abilityName}! ${t.name} is silenced — no skills next turn!`;
-  },
-
-  // ── Execute: guaranteed kill on any party member already below 20% HP ──
-  execute: (state, abilityName) => {
-    const lowHp = state.party.find(p => p.status === 'alive' && p.hp / p.maxHp <= 0.20);
-    if (lowHp) {
-      lowHp.hp = 0;
-      lowHp.status = 'defeated';
-      _advanceLeader(state);
-      return `☠️ ${abilityName}! ${state.boss.name} executes ${lowHp.name} — they were below 20% HP!`;
-    }
-    // No valid target — does a strong single hit instead
-    return _bossBasicAttack(state, abilityName) + ' (No target below 20% HP to execute.)';
-  },
-
-  // ── Blind: target's next attack has 60% chance to miss entirely ──
-  blind: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._blinded);
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t._blinded = 1;
-    return `👁️ ${abilityName}! ${t.name} is blinded — next attack has 60% chance to miss!`;
-  },
-
-  // ── Leech: hits entire party for moderate damage, boss heals for the total dealt ──
-  leech: (state, abilityName) => {
-    const dmg = Math.round(state.boss.atk * 0.45);
-    let totalDrained = 0;
-    state.party.forEach(p => {
-      if (p.status === 'alive') {
-        const actual = Math.min(p.hp, dmg);
-        p.hp = Math.max(0, p.hp - dmg);
-        totalDrained += actual;
-      }
-    });
-    state.boss.hp = Math.min(state.boss.maxHp, state.boss.hp + totalDrained);
-    return `🦠 ${abilityName}! Life leeched from all — party loses ${dmg} each, boss regains ${totalDrained} HP!`;
-  },
-
-  basic: (state, abilityName) => _bossBasicAttack(state, abilityName),
-
-  // ── Wormhole: true AoE — ignores ALL defense, hits every living member ──
-  wormhole: (state, abilityName) => {
-    const dmg = Math.round(state.boss.atk * 0.80); // true dmg — no def reduction
-    let hits = [];
-    state.party.forEach(p => {
-      if (p.status === 'alive') {
-        p.hp = Math.max(0, p.hp - dmg);
-        if (p.hp <= 0) { p.status = 'defeated'; }
-        hits.push(`${p.name} −${dmg}`);
-      }
-    });
-    _checkPartyDefeated(state);
-    return `🌀 ${abilityName}! Reality tears open — ${hits.join(', ')}! (Defense ignored)`;
-  },
-
-  // ── Time Warp: boss immediately takes an extra basic attack this round ──
-  timewarp: (state, abilityName) => {
-    const first = _bossBasicAttack(state, abilityName);
-    // Second strike — slightly weaker follow-up
-    const second = _bossBasicAttack(state, `${abilityName} (echo)`);
-    return `⏳ ${abilityName}! Time fractures — the boss strikes twice! ${first} | ${second}`;
-  },
-
-  // ── Petrify: target is locked for 2 turns (stronger than freeze) ──
-  petrify: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._petrified && !p._frozen);
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t._petrified = 2; // handled same as _frozen in doRaidTurn but lasts 2 turns
-    t._frozen = 2;    // reuse existing frozen check; value > 1 means multi-turn
-    return `🗿 ${abilityName}! ${t.name} is turned to stone — cannot act for 2 turns!`;
-  },
-
-  // ── Shatter: permanently halves the target's DEF for the rest of the fight ──
-  shatter: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !(p._shattered));
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t.def = Math.max(1, Math.floor((t.def || 10) * 0.5));
-    t._shattered = true;
-    const dmg = Math.round(state.boss.atk * 0.6);
-    t.hp = Math.max(0, t.hp - dmg);
-    if (t.hp <= 0) { t.status = 'defeated'; _advanceLeader(state); }
-    return `💥 ${abilityName}! ${t.name}'s armor shatters — DEF halved permanently! Also takes ${dmg} damage!`;
-  },
-
-  // ── Doom Mark: target must defeat the boss within 3 turns or they die ──
-  doommark: (state, abilityName) => {
-    const t = state.party.find(p => p.status === 'alive' && !p._doomMarked);
-    if (!t) return _bossBasicAttack(state, abilityName);
-    t._doomMarked = 3; // countdown turns
-    // Tick doom marks every boss turn in doRaidTurn (checked via _tickDoomMarks)
-    return `💀 ${abilityName}! ${t.name} is marked for death — they will fall in 3 turns if the boss lives!`;
-  },
-};
-
-function _bossUseAbility(state) {
-  if (state.boss._stunned) {
-    state.boss._stunned = false;
-    return `💫 ${state.boss.name} is stunned — skips their turn!`;
-  }
-  const abilities = state.boss.abilities || [];
-  if (!abilities.length) return _bossBasicAttack(state);
-
-  // Pick a random ability from boss list
-  const ability = abilities[_randInt(0, abilities.length - 1)];
-
-  // Support both structured { name, type } and legacy plain strings
-  let abilityName, mechType;
-  if (typeof ability === 'object' && ability !== null) {
-    abilityName = ability.name || 'Unknown Strike';
-    mechType    = ability.type || 'basic';
-  } else {
-    // Legacy: plain string — treat as basic attack
-    abilityName = String(ability).split(' (')[0];
-    mechType    = 'basic';
-  }
-
-  const fn = BOSS_MECHANIC_FNS[mechType] || BOSS_MECHANIC_FNS.basic;
-  const msg = fn(state, abilityName);
-  _checkPartyDefeated(state);
-  return msg;
-}
-
-function _bossBasicAttack(state, abilityName) {
-  if (state.boss._stunned) {
-    state.boss._stunned = false;
-    return `💫 ${state.boss.name} is stunned — skips their turn!`;
-  }
-  // Target: front-line alive member (leaderIdx first, then next alive)
-  let target = state.party[state.leaderIdx];
-  if (!target || target.status === 'defeated') {
-    target = state.party.find(p => p.status === 'alive');
-  }
-  if (!target) return '';
-  const def = target.def || 5;
-  let dmg = Math.max(1, state.boss.atk - Math.floor(def * 0.4) + _randInt(-3, 3));
-  // Shield mechanic (replaces legacy _iceArmor — same effect, generic name)
-  if (state.boss._shield > 0) { dmg = Math.round(dmg * 0.5); state.boss._shield--; }
-  else if (state.boss._iceArmor > 0) { dmg = Math.round(dmg * 0.5); state.boss._iceArmor--; } // legacy compat
-  target.hp = Math.max(0, target.hp - dmg);
-  const label = abilityName || state.boss.name;
-  if (target.hp <= 0) {
-    target.status = 'defeated';
-    _advanceLeader(state);
-    return `⚔️ ${label} strikes ${target.name} for ${dmg}! ${target.name} has fallen!`;
-  }
-  return `⚔️ ${label} attacks ${target.name} for ${dmg} damage.`;
-}
-
-function _advanceLeader(state) {
-  // Called when the current turn-holder dies mid-turn.
-  // Advance currentTurnIdx to the next alive member so the raid never stalls.
-  const len = state.party.length;
-  for (let i = 1; i <= len; i++) {
-    const next = (state.currentTurnIdx + i) % len;
-    if (state.party[next]?.status === 'alive') {
-      state.currentTurnIdx = next;
-      return;
-    }
-  }
-  // No alive members left — _checkPartyDefeated will handle wipe
-}
-
-function _checkPartyDefeated(state) {
-  state.party.forEach(p => { if (p.hp <= 0) p.status = 'defeated'; });
-}
-
-// ── DOOM tick ──
-function _tickDoom(state) {
-  if (state.boss._doom > 0) {
-    state.boss._doom--;
-    if (state.boss._doom === 0) {
-      const dmg = Math.round(state.boss.maxHp * 0.25);
-      state.party.forEach(p => { if (p.status==='alive') p.hp = Math.max(0, p.hp - dmg); });
-      _checkPartyDefeated(state);
-      return `💥 DOOM triggers! All party members take ${dmg} damage!`;
-    }
-    return `⏳ Doom in ${state.boss._doom} turn${state.boss._doom===1?'':'s'}...`;
-  }
-  return null;
-}
-
-window.startBossRaid = function(party, bossTemplate) {
-  
-  _battleMode = 'boss';
-  _bossRaidBoss = bossTemplate || BOSS_LIST[0];
-
-  // Apply leader-set member order if saved on the party document
-  let orderedParty = party;
-  if (_party?.memberOrder && Array.isArray(_party.memberOrder) && _party.memberOrder.length > 0) {
-    const orderMap = {};
-    _party.memberOrder.forEach((uid, i) => { orderMap[uid] = i; });
-    orderedParty = [...party].sort((a, b) => {
-      const ai = orderMap[a.uid] ?? 999;
-      const bi = orderMap[b.uid] ?? 999;
-      return ai - bi;
-    });
-  }
-
-  // Build fighter objects from party members
-  _bossRaidParty = orderedParty.map(p => _buildFighter(p));
-  _bossRaidLeaderIdx = 0;
-
-  _bossRaidState = {
-    boss: {
-      ..._bossRaidBoss.base,
-      name: _bossRaidBoss.name,
-      id: _bossRaidBoss.id,
-      imageUrl: _bossRaidBoss.imageUrl || '',
-      icon: _bossRaidBoss.icon || '👹',
-      // Keep abilities as structured array; _bossUseAbility reads .type
-      abilities: _bossRaidBoss.abilities || [],
-      maxHp: _bossRaidBoss.base.hp,
-      _iceArmor: 0, _doom: 0, _shield: 0, _reflect: 0, _berserked: false,
-    },
-    party: _bossRaidParty,
-    leaderIdx: 0,
-    myIdx: _bossRaidParty.findIndex(p => p.uid === _uid) ?? 0,
-    runId: Date.now() + '-' + Math.random().toString(36).slice(2, 8),
-    log: [`🛡️ Raid starts! ${_bossRaidParty.map(p=>p.name).join(', ')} vs ${_bossRaidBoss.name}!`],
-    status: 'active',
-    turn: 1,
-    currentTurnIdx: 0, // index into party array whose turn it is
-  };
-
-  _showBossRaidArena();
-};
-
-function _showBossRaidArena() {
-  const s = _bossRaidState;
-  if (!s) return;
-
-  // Switch to arena view
-  document.getElementById('boss-raid-ui').style.display  = 'none';
-  document.getElementById('raid-result').style.display   = 'none'; // clear any previous raid result
-  document.getElementById('raid-turn-actions').style.display = 'none';
-  document.getElementById('raid-waiting-msg').style.display  = 'none';
-  const logEl = document.getElementById('raid-log');
-  if (logEl) logEl.innerHTML = ''; _clearBattleStatus();
-  const arenaEl = document.getElementById('boss-raid-arena');
-  arenaEl.style.display = 'block';
-
-  // Boss display
-  document.getElementById('raid-boss-arena-name').textContent = s.boss.name;
-  const abilityNames = (s.boss.abilities || []).map(a => typeof a === 'object' && a !== null ? (a.name || '—') : String(a));
-  document.getElementById('raid-boss-abilities-hint').textContent = `Abilities: ${abilityNames.join(' · ')}`;
-
-  // Boss avatar — use deity-uploaded image if available, else icon/emoji
-  const bossAvatarEl = document.getElementById('raid-boss-emoji-avatar');
-  if (bossAvatarEl) {
-    if (s.boss.imageUrl) {
-      bossAvatarEl.innerHTML = `<img src="${s.boss.imageUrl}" alt="${s.boss.name}" style="width:72px;height:72px;border-radius:12px;object-fit:cover;border:2px solid var(--gold);box-shadow:0 0 12px rgba(212,175,55,0.35)"/>`;
-    } else {
-      bossAvatarEl.innerHTML = `<span style="font-size:3.2rem">${s.boss.icon || '👹'}</span>`;
-    }
-  }
-
-  _refreshRaidUI();
-}
-
-function _refreshRaidUI() {
-  const s = _bossRaidState;
-  if (!s) return;
-
-  // Boss HP bar
-  const bossHpPct = Math.max(0, (s.boss.hp / s.boss.maxHp) * 100);
-  document.getElementById('raid-boss-hp-text').textContent = `${s.boss.hp} / ${s.boss.maxHp}`;
-  document.getElementById('raid-boss-hp-fill').style.width = bossHpPct + '%';
-
-  // Party rows
-  const rowsEl = document.getElementById('raid-party-rows');
-  if (rowsEl) {
-    rowsEl.innerHTML = s.party.map((p, i) => {
-      const hpPct = Math.max(0, (p.hp / p.maxHp) * 100);
-      const isDead = p.status === 'defeated';
-      const isTurn = i === s.currentTurnIdx && s.status === 'active';
-      const av = p.avatarUrl?.startsWith('http')
-        ? `<img src="${p.avatarUrl}" style="width:28px;height:28px;border-radius:50%;object-fit:cover"/>`
-        : `<span style="font-size:1rem">${p.avatarUrl||'⚔️'}</span>`;
-      const manaPct = Math.max(0, ((p.mana ?? p.maxMana ?? 50) / (p.maxMana || p.manaMax || 50)) * 100);
-      const manaVal  = p.mana ?? p.maxMana ?? 50;
-      return `<div class="raid-combat-member${isDead?' raid-member-dead':''}${isTurn?' raid-member-turn':''}">
-        <div class="raid-combat-avatar">${av}</div>
-        <div style="flex:1">
-          <div style="font-size:0.78rem;color:var(--text)">${p.name}${i===0?' 👑':''}${isDead?' 💀':''}</div>
-          <div class="battle-bar" style="height:5px;margin-top:3px"><div class="battle-bar-fill hp-fill" style="width:${hpPct}%"></div></div>
-          <div class="battle-bar" style="height:4px;margin-top:2px;background:rgba(91,159,224,0.12)"><div class="battle-bar-fill" style="width:${manaPct}%;background:#5b9fe0;transition:width 0.4s"></div></div>
-        </div>
-        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px">
-          <span style="font-family:var(--font-mono);font-size:0.58rem;color:${isDead?'var(--ash)':'#5dbe85'}">${isDead?'OUT':`${p.hp}/${p.maxHp}`}</span>
-          ${!isDead?`<span style="font-family:var(--font-mono);font-size:0.52rem;color:#5b9fe0">${manaVal}MP</span>`:''}
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  // Log
-  const logEl = document.getElementById('raid-log');
-  if (logEl) {
-    logEl.innerHTML = s.log.slice(-20).map(l => `<div class="battle-log-entry">${l}</div>`).join('');
-    logEl.scrollTop = logEl.scrollHeight;
-  }
-
-  // My turn?
-  const myIdx = s.myIdx ?? s.party.findIndex(p => p.uid === _uid);
-  const isMyTurn = s.currentTurnIdx === myIdx && s.status === 'active';
-  const iAmAlive = s.party[myIdx]?.status !== 'defeated';
-
-  document.getElementById('raid-turn-actions').style.display = (isMyTurn && iAmAlive) ? 'flex' : 'none';
-  document.getElementById('raid-waiting-msg').style.display  = (!isMyTurn && iAmAlive && s.status === 'active') ? 'block' : 'none';
-
-  // Force-end button — leader only, always visible during active raid
-  let forceEndBtn = document.getElementById('raid-force-end-btn');
-  if (!forceEndBtn) {
-    forceEndBtn = document.createElement('button');
-    forceEndBtn.id = 'raid-force-end-btn';
-    forceEndBtn.className = 'btn-secondary';
-    forceEndBtn.style.cssText = 'margin-top:12px;font-size:0.78rem;opacity:0.7;width:auto;padding:6px 14px;color:var(--ash-light)';
-    forceEndBtn.textContent = '⛔ Force End Raid';
-    forceEndBtn.onclick = function() {
-      if (confirm('Force-end this raid for all party members?')) window.forceEndRaid();
-    };
-    const waitingEl = document.getElementById('raid-waiting-msg');
-    if (waitingEl && waitingEl.parentNode) waitingEl.parentNode.insertBefore(forceEndBtn, waitingEl.nextSibling);
-  }
-  if (_party && _party.leader === _uid) {
-    forceEndBtn.style.display = 'inline-block';
-  } else {
-    forceEndBtn.style.display = 'none';
-  }
-
-  // Result
-  if (s.status !== 'active') {
-    _showRaidResult();
-  }
-}
-
-window.doRaidTurn = function(action, skillName) {
-  const s = _bossRaidState;
-  if (!s || s.status !== 'active') return;
-
-  const myIdx = s.myIdx ?? s.party.findIndex(p => p.uid === _uid);
-  if (s.currentTurnIdx !== myIdx) return;
-
-  const me = s.party[myIdx];
-  const _bossHpBeforeAction = s.boss.hp;   // for Nibblit: damage dealt by this action
-  if (!me || me.status === 'defeated') return;
-
-  const primary = _getPrimaryStat(me.charClass, me);
-  let playerDmg = 0;
-
-  if (action === 'melee') {
-    const def = Math.floor((s.boss.def || 10) * 0.4);
-    playerDmg = Math.max(1, primary - def + _randInt(-2, 3));
-    if (me._weakened) { playerDmg = Math.round(playerDmg * 0.7); me._weakened--; }
-    if (me._stunned)  { me._stunned = 0; s.log.push(`😵 ${me.name} was stunned and couldn't act!`); }
-    else if (me._frozen)   { me._frozen = Math.max(0, me._frozen - 1); s.log.push(`❄️ ${me.name} is frozen and skips their turn!`); }
-    else if (me._silenced) { me._silenced = 0; /* silenced only blocks skills, melee still fires */ s.log.push(`🔇 ${me.name} is silenced but swings anyway!`);
-      // Curse detonation — acting while cursed
-      if (me._cursed) { const cDmg = me._cursed; me._cursed = 0; me.hp = Math.max(0, me.hp - cDmg); if (me.hp <= 0) me.status = 'defeated'; s.log.push(`🔮 Curse detonates on ${me.name} for ${cDmg} damage!`); }
-      // Blind check
-      if (me._blinded && Math.random() < 0.60) { me._blinded = 0; s.log.push(`👁️ ${me.name} is blinded — attack misses!`); }
-      else {
-        me._blinded = 0;
-        // Crit roll (spec Section 3)
-        const _raidCrit1 = _rollCrit(_calcCritChance(_charData, {}));
-        if (_raidCrit1.isCrit) { playerDmg = Math.round(playerDmg * 1.5); s.log.push(`⚡ CRITICAL HIT!`); }
-        s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
-        s.log.push(`⚔️ ${me.name} strikes ${s.boss.name} for ${playerDmg} damage!${_raidCrit1.isCrit ? ' ⚡' : ''}`);
-        // (Nibblit lifesteal + Spriglet regen are handled once per turn below, so every
-        //  kind of attack — melee, skill, silenced strike — gets them, not just this branch.)
-        if (s.boss._reflect > 0) { const rDmg = Math.round(playerDmg * 0.4); me.hp = Math.max(0, me.hp - rDmg); if (me.hp <= 0) me.status = 'defeated'; s.boss._reflect = 0; s.log.push(`🪞 Reflected! ${me.name} takes ${rDmg} reflected damage!`); }
-      }
-    }
-    else {
-      // Curse detonation — acting while cursed
-      if (me._cursed) { const cDmg = me._cursed; me._cursed = 0; me.hp = Math.max(0, me.hp - cDmg); if (me.hp <= 0) me.status = 'defeated'; s.log.push(`🔮 Curse detonates on ${me.name} for ${cDmg} damage!`); }
-      // Blind check
-      if (me._blinded && Math.random() < 0.60) { me._blinded = 0; s.log.push(`👁️ ${me.name} is blinded — attack misses!`); }
-      else {
-        me._blinded = 0;
-        // Crit roll
-        const _raidCrit2 = _rollCrit(_calcCritChance(_charData, {}));
-        if (_raidCrit2.isCrit) { playerDmg = Math.round(playerDmg * 1.5); s.log.push(`⚡ CRITICAL HIT!`); }
-        s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
-        s.log.push(`⚔️ ${me.name} strikes ${s.boss.name} for ${playerDmg} damage!${_raidCrit2.isCrit ? ' ⚡' : ''}`);
-        // Reflect check
-        if (s.boss._reflect > 0) {
-          const rDmg = Math.round(playerDmg * 0.4);
-          me.hp = Math.max(0, me.hp - rDmg);
-          if (me.hp <= 0) me.status = 'defeated';
-          s.boss._reflect = 0;
-          s.log.push(`🪞 Reflected! ${me.name} takes ${rDmg} damage back!`);
-        }
-      }
-    }
-  } else if (action === 'skill' && skillName) {
-    const sk = SKILL_DATA[skillName];
-    if (sk && me.mana >= (sk.mana || 0)) {
-      me.mana = Math.max(0, me.mana - sk.mana);
-      if (me._stunned)  { me._stunned = 0; s.log.push(`😵 ${me.name} was stunned!`); }
-      else if (me._frozen)   { me._frozen = 0; s.log.push(`❄️ ${me.name} is frozen and skips their turn!`); }
-      else if (me._silenced) { me._silenced = 0; s.log.push(`🔇 ${me.name} is silenced — can't use skills this turn!`); }
-      else {
-        // Curse detonation — acting while cursed
-        if (me._cursed) { const cDmg = me._cursed; me._cursed = 0; me.hp = Math.max(0, me.hp - cDmg); if (me.hp <= 0) me.status = 'defeated'; s.log.push(`🔮 Curse detonates on ${me.name} for ${cDmg} damage!`); }
-        if (sk.type === 'damage') {
-          const stat = me[sk.stat] || primary;
-          playerDmg = Math.max(1, Math.round(stat * (sk.mult||1)) - Math.floor((s.boss.def||10)*0.3));
-          if (me._weakened) { playerDmg = Math.round(playerDmg * 0.7); me._weakened--; }
-          // Crit roll on skill damage
-          const _raidSkCrit = _rollCrit(_calcCritChance(_charData, {}));
-          if (_raidSkCrit.isCrit) { playerDmg = Math.round(playerDmg * 1.5); s.log.push(`⚡ CRITICAL HIT!`); }
-          s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
-          s.log.push(`✨ ${me.name} uses ${skillName} for ${playerDmg} damage!${_raidSkCrit.isCrit ? ' ⚡' : ''}`);
-          // Reflect check on skill damage too
-          if (s.boss._reflect > 0) {
-            const rDmg = Math.round(playerDmg * 0.4);
-            me.hp = Math.max(0, me.hp - rDmg);
-            if (me.hp <= 0) me.status = 'defeated';
-            s.boss._reflect = 0;
-            s.log.push(`🪞 Reflected! ${me.name} takes ${rDmg} damage back!`);
-          }
-        } else if (sk.type === 'dot') {
-          s.boss._dotActive  = true;
-          s.boss._dotPct     = sk.dotPct  || 0.10;
-          s.boss._dotTurns   = sk.dotTurns || 3;
-          s.boss._dotLabel   = sk.dotLabel || 'Poison';
-          s.boss._dotLifesteal = sk.lifesteal || false;
-          s.boss._dotHealer  = me.uid || me.name; // track who applied it (for lifesteal)
-          const dotAppliedLabel = `${Math.round((sk.dotPct||0.10)*100)}%×${sk.dotTurns||3} turns`;
-          s.log.push(`🩸 ${me.name} uses ${skillName} — ${s.boss._dotLabel} applied! (${dotAppliedLabel})`);
-        } else if (sk.type === 'stun') {
-          const stat = me[sk.stat] || primary;
-          playerDmg = Math.max(1, Math.round(stat * (sk.mult||1)) - Math.floor((s.boss.def||10)*0.3));
-          s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
-          s.boss._stunned = true;
-          s.log.push(`💫 ${me.name} uses ${skillName} for ${playerDmg} damage! ${s.boss.name} is stunned — will skip next attack!`);
-        } else if (sk.type === 'heal' || sk.type === 'hot') {
-          const _healPct = sk.healPct || 0.15;
-          const _glimmerRaid = healingReceivedMult(me);
-          const healAmt = Math.round(me.maxHp * _healPct * _glimmerRaid);
-          me.hp = Math.min(me.maxHp, me.hp + healAmt);
-          s.log.push(`💚 ${me.name} uses ${skillName} — heals ${healAmt} HP!`);
-        } else if (sk.type === 'buff') {
-          s.log.push(`✨ ${me.name} uses ${skillName}! (${sk.stat?.toUpperCase()} boosted)`);
-        } else {
-          playerDmg = Math.max(1, primary - Math.floor((s.boss.def||10)*0.3));
-          s.boss.hp = Math.max(0, s.boss.hp - playerDmg);
-          s.log.push(`✨ ${me.name} uses ${skillName} for ${playerDmg} damage!`);
-        }
-      }
-    } else {
-      s.log.push(`❌ Not enough mana for ${skillName}!`);
-    }
-  }
-
-  // Check boss death
-  if (s.boss.hp <= 0) {
-    s.status = 'victory';
-    s.log.push(`🏆 ${s.boss.name} has been slain!`);
-    _refreshRaidUI();
-    // Sync state to Firestore
-    updateDoc(doc(db, 'parties', _partyId), { 'raid.state': s });
-    return;
-  }
-
-  // Advance to next alive party member
-  let next = (s.currentTurnIdx + 1) % s.party.length;
-  let attempts = 0;
-  while (s.party[next]?.status === 'defeated' && attempts < s.party.length) {
-    next = (next + 1) % s.party.length;
-    attempts++;
-  }
-
-  // All party members defeated — wipe (safety net; _checkPartyDefeated should catch this)
-  if (attempts >= s.party.length) {
-    s.status = 'defeat';
-    s.log.push(`💀 Your party has been wiped by ${s.boss.name}...`);
-    _refreshRaidUI();
-    updateDoc(doc(db, 'parties', _partyId), { 'raid.state': s });
-    return;
-  }
-
-  // Boss acts once per full round — track via a round counter rather than index wrap
-  // A new round starts whenever next <= currentTurnIdx (we've looped past the last alive slot)
-  const roundComplete = next <= s.currentTurnIdx || attempts > 0 && next < s.currentTurnIdx + attempts;
-  if (roundComplete) {
-    // Boss turn
-    const doomMsg = _tickDoom(s);
-    if (doomMsg) s.log.push(doomMsg);
-
-    // Tick Doom Marks — countdown; execute player when it hits 0
-    s.party.forEach(p => {
-      if (p.status === 'alive' && p._doomMarked > 0) {
-        p._doomMarked--;
-        if (p._doomMarked === 0) {
-          p.hp = 0;
-          p.status = 'defeated';
-          _advanceLeader(s);
-          s.log.push(`💀 The Doom Mark claims ${p.name}! They have fallen!`);
-        } else {
-          s.log.push(`☠️ Doom Mark on ${p.name} — ${p._doomMarked} turn${p._doomMarked === 1 ? '' : 's'} remaining!`);
-        }
-      }
-    });
-
-    // Passive berserk threshold — fires once when boss drops below 30% HP
-    if (!s.boss._berserked && s.boss.hp / s.boss.maxHp <= 0.30 && s.boss.hp > 0) {
-      s.boss._berserked = true;
-      s.boss.atk = Math.round(s.boss.atk * 2);
-      s.log.push(`💢 ${s.boss.name} crosses the threshold — BERSERK! Attack permanently doubled!`);
-    }
-
-    // ── Nibblit lifesteal / Spriglet regen (once per player turn) ──
-    if (me.status !== 'defeated') {
-      const _dealt = _bossHpBeforeAction - s.boss.hp;
-      if (_dealt > 0 && Math.random() < lifestealChance(me)) {
-        const steal = Math.min(_dealt, me.maxHp - me.hp);
-        if (steal > 0) { me.hp += steal; s.log.push(`🩸 Nibblit siphons ${steal} HP for ${me.name}!`); }
-      }
-      const _reg = Math.min(combatRegenAmount(me, me.maxHp), me.maxHp - me.hp);
-      if (_reg > 0 && me.hp > 0) { me.hp += _reg; s.log.push(`🌿 Spriglet restores ${_reg} HP for ${me.name}.`); }
-    }
-    // ── Tick DoT on boss ──
-    if (s.boss._dotActive && s.boss._dotTurns > 0) {
-      const dotDmg = Math.round(s.boss.maxHp * (s.boss._dotPct || 0.10));
-      s.boss.hp = Math.max(0, s.boss.hp - dotDmg);
-      s.boss._dotTurns--;
-      if (s.boss._dotTurns <= 0) s.boss._dotActive = false;
-      const turnsLeft = s.boss._dotTurns;
-      s.log.push(`🩸 ${s.boss._dotLabel||'Poison'}: ${dotDmg} dmg to ${s.boss.name}!${turnsLeft > 0 ? ` (${turnsLeft} turn${turnsLeft===1?'':'s'} left)` : ' (expired)'}`);
-      if (s.boss.hp <= 0) {
-        s.status = 'victory';
-        s.log.push(`🏆 ${s.boss.name} has been slain!`);
-        _refreshRaidUI();
-        updateDoc(doc(db, 'parties', _partyId), { 'raid.state': s });
-        return;
-      }
-    }
-
-    // Boss uses ability every 3 turns, otherwise basic attack
-    const bossMsg = (s.turn % 3 === 0) ? _bossUseAbility(s) : _bossBasicAttack(s);
-    if (bossMsg) s.log.push(bossMsg);
-    s.turn++;
-
-    _checkPartyDefeated(s);
-
-    // Lich race: one resurrection per battle at 50% HP
-    s.party.forEach(p => {
-      if (p.status === 'defeated' && !p._lichUsed && (p.race||'').toLowerCase().includes('lich')) {
-        p.hp = Math.round(p.maxHp * 0.50);
-        p.status = 'alive';
-        p._lichUsed = true;
-        s.log.push(`💀 ${p.name} invokes Lich Resurrection — returned at 50% HP!`);
-      }
-    });
-
-    // Check wipe
-    if (s.party.every(p => p.status === 'defeated')) {
-      s.status = 'defeat';
-      s.log.push(`💀 Your party has been wiped by ${s.boss.name}...`);
-      _refreshRaidUI();
-      // Sync state to Firestore
-      updateDoc(doc(db, 'parties', _partyId), { 'raid.state': s });
-      return;
-    }
-
-    // After boss acts, re-find next alive member starting from next
-    // (boss attack may have killed whoever 'next' pointed at)
-    let safeNext = next;
-    let safeAttempts = 0;
-    while (s.party[safeNext]?.status === 'defeated' && safeAttempts < s.party.length) {
-      safeNext = (safeNext + 1) % s.party.length;
-      safeAttempts++;
-    }
-    next = safeNext;
-  }
-
-  s.currentTurnIdx = next;
-  _refreshRaidUI();
-  // Sync state to Firestore
-  updateDoc(doc(db, 'parties', _partyId), { 'raid.state': s });
-};
-
-window.openRaidSkillMenu = function() {
-  const menu = document.getElementById('raid-skill-menu');
-  const list = document.getElementById('raid-skill-list');
-  if (!menu || !list) return;
-  // Pass live mana from raid party member so affordability reflects actual spent mana
-  const _raidMyIdx = _bossRaidState?.myIdx ?? _bossRaidState?.party?.findIndex(p => p.uid === _uid) ?? 0;
-  const _raidMe = _bossRaidState?.party?.[_raidMyIdx];
-  _fillSkillMenu(list, (s) => { window.doRaidTurn('skill', s); window.closeRaidSkillMenu(); }, _raidMe?.mana);
-  menu.style.display = 'block';
-};
-window.closeRaidSkillMenu = function() {
-  const m = document.getElementById('raid-skill-menu');
-  if (m) m.style.display = 'none';
-};
-
-function _showRaidResult() {
-  const s = _bossRaidState;
-  // Close skill menu and action buttons
-  document.getElementById('raid-skill-menu').style.display  = 'none';
-  document.getElementById('raid-turn-actions').style.display = 'none';
-  document.getElementById('raid-waiting-msg').style.display  = 'none';
-  // Show result as fixed centered overlay (needs flex for centering)
-  const resultEl = document.getElementById('raid-result');
-  resultEl.style.display = 'flex';
-
-  const isWin = s.status === 'victory';
-  document.getElementById('raid-result-icon').textContent  = isWin ? '🏆' : '💀';
-  document.getElementById('raid-result-title').textContent = isWin ? 'RAID COMPLETE!' : 'PARTY WIPED';
-
-  const logEl = document.getElementById('raid-result-log');
-  if (isWin) {
-    // _showRaidResult runs on EVERY arena re-render while the raid is over (each party
-    // snapshot), so the claim must be strictly once per raid. The SERVER also enforces it
-    // (once per runId, plus a cooldown); this local gate just avoids pointless calls.
-    const _rk = 'raidPaid:' + _uid + ':' + (s.runId || ((s.boss && s.boss.id) + '|' + ((s.log && s.log[0]) || '')));
-    window._raidRewardCache = window._raidRewardCache || {};
-    let _rw = window._raidRewardCache[_rk];
-    let _claimedEarlier = false;
-    try { _claimedEarlier = !!localStorage.getItem(_rk); } catch (_) {}
-    let _payNow = false;
-    if (!_rw && !_claimedEarlier) {
-      _rw = { pending: true };
-      window._raidRewardCache[_rk] = _rw;
-      try { localStorage.setItem(_rk, '1'); } catch (_) {}
-      _payNow = true;
-    }
-    logEl.innerHTML = _raidResultHtml(s.boss.name, _rw);
-    if (_payNow && _charData) {
-      const _bossName = s.boss.name;
-      _claimRaidRewardServer(_partyId).then(res => {
-        const showNow = () => { const el = document.getElementById('raid-result-log'); if (el) el.innerHTML = _raidResultHtml(_bossName, window._raidRewardCache[_rk]); };
-        if (!res) {
-          const code = _lastRaidClaimError?.code || '';
-          const retryable = ['', 'functions/unavailable', 'functions/internal', 'functions/unknown', 'functions/deadline-exceeded'].includes(code);
-          if (retryable) {
-            // Network problem — release the claim so the next render can retry.
-            delete window._raidRewardCache[_rk];
-            try { localStorage.removeItem(_rk); } catch (_) {}
-            window.showToast('Raid reward failed to save. Retrying…', 'error');
-          } else if (code === 'functions/already-exists') {
-            window._raidRewardCache[_rk] = {};          // shows "already claimed"
-          } else {
-            window._raidRewardCache[_rk] = { failed: _lastRaidClaimError.message || 'The raid reward was refused.' };
-          }
-          showNow();
-          return;
-        }
-        window._raidRewardCache[_rk] = { gold: res.gold, exp: res.expGain };
-        _applyKillRewardLocal({ local: res.local, px: res.px }, { items: [] });
-        set('stat-gold', _charData.gold); set('s-gold', _charData.gold);
-        if (res.px.leveledUp) window.showToast(`🎉 Level Up! ${res.px.newRank} Lv.${_displayLevel(res.px.newLevel)}`, 'success');
-        showNow();
-      }).catch(() => {});
-    }
-  } else {
-    logEl.innerHTML = `<div class="battle-result-log-line">No rewards. No death penalty — prepare better next time.</div>`;
-  }
-}
-
-window.resetBossRaid = function() {
-  _bossRaidState = null;
-  _raidLaunchInProgress = false; // allow a new raid to launch cleanly
-  // Robustly hide all raid-related UI
-  const arena = document.getElementById('boss-raid-arena');
-  if (arena) arena.style.display = 'none';
-  const raidResult = document.getElementById('raid-result');
-  if (raidResult) raidResult.style.display = 'none';
-  const raidLog = document.getElementById('raid-log');
-  if (raidLog) raidLog.innerHTML = '<div class="battle-log-entry">🔥 Raid begins...</div>';
-  window._raidState = 'init';
-
-  // Always re-enable and re-bind the Back to Raids button in case of stale UI
-  const backBtn = document.querySelector('#raid-result button.btn-primary');
-  if (backBtn) {
-    backBtn.disabled = false;
-    backBtn.onclick = function() { window.resetBossRaid(); };
-  }
-
-  // Clear raid from Firestore (leader only — one write covers everyone).
-  // Members set a suppress flag so the snapshot re-trigger is ignored for one cycle.
-  if (_partyId && _party) {
-    if (_party.leader === _uid) {
-      // Leader clears Firestore for everyone
-      updateDoc(doc(db, 'parties', _partyId), { raid: null }).catch(() => {});
-    } else {
-      // Member: Firestore still shows raid.active=true until the leader clears it.
-      // Suppress the next snapshot re-trigger so we don't get bounced back in.
-      _suppressRaidAutoLaunch = true;
-    }
-  }
-
-  window.showBossSelect();
-};
-
-// ── Force-end a stuck raid (any member can call; leader clears Firestore for all) ──
-window.forceEndRaid = async function() {
-  if (!_partyId) {
-    window.showToast('No active party found.', 'error');
-    return;
-  }
-  const isLeader = _party && _party.leader === _uid;
-  // Reset local state for everyone
-  _bossRaidState = null;
-  _raidLaunchInProgress = false;
-  _suppressRaidAutoLaunch = false;
-  const arena = document.getElementById('boss-raid-arena');
-  if (arena) arena.style.display = 'none';
-  const raidResult = document.getElementById('raid-result');
-  if (raidResult) raidResult.style.display = 'none';
-  const raidLog = document.getElementById('raid-log');
-  if (raidLog) raidLog.innerHTML = '<div class="battle-log-entry">🔥 Raid begins...</div>';
-  window._raidState = 'init';
-
-  if (isLeader) {
-    try {
-      await updateDoc(doc(db, 'parties', _partyId), { raid: null });
-      window.showToast('Raid ended and cleared for all members.', 'success');
-    } catch (e) {
-      window.showToast('Failed to clear raid from server: ' + e.message, 'error');
-    }
-  } else {
-    // Non-leader: suppress re-trigger and return to party screen
-    _suppressRaidAutoLaunch = true;
-    window.showToast('Exited raid. Ask the leader to end it for everyone.', 'info');
-  }
-  window.showBossSelect();
-};
-
-function _fillSkillMenu(listEl, onSelect, liveMana) {
-  if (!_charData) return;
-  const RANK_ORDER_B = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"];
-  const rankIdx = RANK_ORDER_B.indexOf(_charData.rank || "Wanderer");
-  const unlockedCount = Math.max(2, rankIdx * 2 + 2);
-  // liveMana: passed by boss raid / PvP for real-time affordability; falls back to charData snapshot
-  const myMana = liveMana ?? _charData.mana ?? _charData.manaMax ?? 50;
-
-  // Use active stance if set, otherwise full class list
-  const activeIdx = window._activeStanceIdx;
-  const stances   = _getStances();
-  let classSkills;
-  let stanceName = null;
-  if (activeIdx !== null && stances[activeIdx]?.skills?.length) {
-    classSkills = stances[activeIdx].skills.filter(n => SKILL_DATA[n]);
-    stanceName  = stances[activeIdx].name;
-  } else {
-    classSkills = (BATTLE_SKILLS[_charData.charClass] || []).slice(0, unlockedCount);
-  }
-
-  const badge = stanceName
-    ? `<div class="skill-menu-stance-badge">⚔ ${stanceName}</div>`
-    : '';
-
-  listEl.innerHTML = badge + (classSkills.map(s => {
-    const sk = SKILL_DATA[s] || {};
-    const usable = (sk.mana || 0) <= myMana;
-    return `<div class="skill-menu-item" data-skill="${s}" data-usable="${usable}"
-      style="opacity:${usable?1:0.45};cursor:${usable?'pointer':'not-allowed'}">
-      <div class="skill-menu-item-name">${s}</div>
-      <div style="font-family:var(--font-mono);font-size:0.58rem;color:var(--text-dim)">${sk.mana||0} MP · ${sk.type||'—'}</div>
-    </div>`;
-  }).join('') || '<div style="color:var(--text-dim);font-style:italic;font-size:0.8rem;padding:10px">No skills in this stance.</div>');
-
-  listEl.querySelectorAll('.skill-menu-item[data-usable="true"]').forEach(el => {
-    el.addEventListener('click', () => onSelect(el.dataset.skill));
-  });
-}
-
-// ═══════════════════════════════════════════════════
+const _raidMechanics = createRaidMechanics({ randInt:_randInt });
+const _bossUseAbility = _raidMechanics.bossUseAbility;
+const _bossBasicAttack = _raidMechanics.bossBasicAttack;
+const _advanceLeader = _raidMechanics.advanceLeader;
+const _checkPartyDefeated = _raidMechanics.checkPartyDefeated;
+const _tickDoom = _raidMechanics.tickDoom;
+const _raidStarter = createRaidStarter({
+  partyState:_partyState, getUid:() => _uid, bossList:BOSS_LIST, resolveCombatStats,
+  setBattleMode:mode => { _battleMode = mode; },
+  setRaidState:state => { _bossRaidState = state; },
+  showArena:() => _showBossRaidArena(),
+});
+window.startBossRaid = _raidStarter.startBossRaid;
+const _raidView = createRaidView({
+  getRaidState:() => _bossRaidState, getUid:() => _uid, getParty:() => _partyState.party,
+  clearBattleStatus:_clearBattleStatus, showRaidResult:() => _showRaidResult(),
+});
+const _showBossRaidArena = _raidView.showBossRaidArena;
+const _refreshRaidUI = _raidView.refreshRaidUI;
+const _raidTurns = createRaidTurnActions({
+  getState:() => _bossRaidState, getUid:() => _uid, getCharData:() => _charData,
+  getPrimaryStat:_getPrimaryStat, randInt:_randInt, rollCrit:_rollCrit, calcCritChance:_calcCritChance,
+  skillData:SKILL_DATA, advanceLeader:_advanceLeader, tickDoom:_tickDoom,
+  bossUseAbility:_bossUseAbility, bossBasicAttack:_bossBasicAttack,
+  checkPartyDefeated:_checkPartyDefeated, refreshRaidUI:_refreshRaidUI,
+  getPartyId:() => _partyState.id, lifestealChance, combatRegenAmount, healingReceivedMult,
+  db, doc, updateDoc, getStanceIndex:() => Number.isInteger(window._activeStanceIdx) ? window._activeStanceIdx : null,
+  serverTurn:async data => (await httpsCallable(functions, 'raidAction')({ action:'turn', ...data })).data,
+});
+window.doRaidTurn = _raidTurns.doRaidTurn;
+const _raidSkills = createRaidSkillMenu({
+  getRaidState:() => _bossRaidState, getUid:() => _uid, getCharData:() => _charData,
+  battleSkills:BATTLE_SKILLS, skillData:SKILL_DATA, getStances:_getStances,
+});
+window.openRaidSkillMenu = _raidSkills.open;
+window.closeRaidSkillMenu = _raidSkills.close;
+const _raidRewards = createRaidRewards({
+  getRaidState:() => _bossRaidState, getUid:() => _uid, getCharData:() => _charData,
+  getPartyId:() => _partyState.id,
+  claimReward:async (partyId, runId) => (await httpsCallable(functions, 'claimRaidReward')({ partyId, runId })).data,
+  applyKillRewardLocal:_applyKillRewardLocal,
+  setBalance:gold => { set('stat-gold', gold); set('s-gold', gold); },
+  displayLevel:_displayLevel,
+});
+const _showRaidResult = _raidRewards.showRaidResult;
+const _raidLifecycle = createRaidLifecycle({
+  partyState:_partyState, getUid:() => _uid,
+  setRaidState:state => { _bossRaidState = state; },
+  resetLaunchGuard:() => { _raidLaunchInProgress = false; },
+  resetSuppressGuard:() => { _suppressRaidAutoLaunch = false; },
+  suppressNextSnapshot:() => { _suppressRaidAutoLaunch = true; },
+  db, doc, updateDoc,
+  raidAction:async (action, partyId) => (await httpsCallable(functions, 'raidAction')({ action, partyId })).data,
+});
+window.resetBossRaid = _raidLifecycle.resetBossRaid;
+window.forceEndRaid = _raidLifecycle.forceEndRaid;
 //  CRAFTING UI
 // ═══════════════════════════════════════════════════
 

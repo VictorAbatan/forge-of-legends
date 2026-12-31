@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolveTurn } = require("../chatDuels");
+const { resolveTurn, characterLocationId, duelContextError } = require("../chatDuels");
 const duelSkills = require("../duelSkills");
 
 function activeDuel() {
@@ -14,6 +14,20 @@ test("duel and trade routes distinguish global and location chat", async () => {
   assert.deepEqual(chatMessagesPath("general", "ignored"), ["general-chat", "global", "messages"]);
   assert.deepEqual(chatMessagesPath("rp", "Solmere"), ["chats", "Solmere", "messages"]);
   assert.equal(chatMessagesPath("rp", ""), null);
+});
+
+test("location chat duels require both characters and the request to match their saved location", () => {
+  const a = { kingdom: "Frostspire — Gladys Kingdom" };
+  const b = { location: "Frostspire — Gladys Kingdom" };
+  assert.equal(characterLocationId(a), "frostspire");
+  assert.equal(duelContextError(a, b, "rp", "frostspire"), null);
+  assert.match(duelContextError(a, { kingdom: "Solmere" }, "rp", "frostspire"), /same location/);
+  assert.match(duelContextError(a, b, "rp", "solmere"), /same location/);
+});
+
+test("dead characters and invalid duel channels are refused", () => {
+  assert.match(duelContextError({ isDead: true }, {}, "general", "global"), /Dead characters/);
+  assert.match(duelContextError({}, {}, "direct-message", ""), /valid chat channel/);
 });
 
 test("duel actions use their stat and corresponding buffs", async () => {

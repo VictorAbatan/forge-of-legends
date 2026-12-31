@@ -144,7 +144,7 @@ const PUB_LOCATIONS = {
     continent:   "Northern Continent",
     continentId: "frostveil",
     capitalDest: "Frostspire — Gladys Kingdom",
-    capitalCost: 100, capitalTime: 30,
+    capitalCost: 100, capitalTime: 60,
   },
   western: {
     location:    "Solmere",
@@ -153,7 +153,7 @@ const PUB_LOCATIONS = {
     continent:   "Western Continent",
     continentId: "verdantis",
     capitalDest: "Solmere — Elaria Kingdom",
-    capitalCost: 100, capitalTime: 30,
+    capitalCost: 100, capitalTime: 60,
   },
 };
 
@@ -299,7 +299,7 @@ function _renderPubGate(panel) {
       statusHtml = `<div class="pub-gate-status far">🌍 ${p.continent}</div>`;
       actionHtml = `<div class="pub-gate-hint">Travel to the ${p.continent} first, then find ${p.location}.</div>
         <button class="pub-gate-action-btn secondary" onclick="window.openTravelModal?.('${p.capitalDest}','${p.continent}',${p.capitalCost},${p.capitalTime})">
-          TRAVEL THERE — ${p.capitalCost} 💰 · 30s
+          TRAVEL THERE — ${p.capitalCost} 💰 · ${p.capitalTime}s
         </button>`;
     }
     return `
