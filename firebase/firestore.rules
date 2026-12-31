@@ -406,14 +406,17 @@ service cloud.firestore {
       allow create: if isAuth()
         && request.resource.data.challengerId == request.auth.uid
         && request.resource.data.targetId is string
+        && request.resource.data.targetId.matches('npc_.*')
         && request.resource.data.status == 'pending'
         && request.resource.data.participants is list
-        && request.auth.uid in request.resource.data.participants;
+        && request.auth.uid in request.resource.data.participants
+        && !request.resource.data.keys().hasAny(['serverOwned']);
       allow update: if isAuth() && (
         resource.data.challengerId == request.auth.uid
         || resource.data.targetId == request.auth.uid
         || isDeity()
       )
+        && !resource.data.get('serverOwned', false)
         && request.resource.data.challengerId == resource.data.challengerId
         && request.resource.data.targetId == resource.data.targetId
         && request.resource.data.participants == resource.data.participants;

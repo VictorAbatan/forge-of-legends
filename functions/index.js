@@ -16,6 +16,7 @@ const db = getFirestore();
 
 // Server-authoritative player-to-player trades (escrow engine in ./trades.js)
 const { createTradeHandlers } = require("./trades");
+const { createChatDuelHandler } = require("./chatDuels");
 
 // Server-side gold / death / travel / party / PvP-wager actions (./gameActions.js)
 const { createGameHandlers } = require("./gameActions");
@@ -144,6 +145,8 @@ const CORS_ORIGINS = [
 ];
 
 const CALL_OPTS = { cors: CORS_ORIGINS, region: "europe-west1", invoker: "public" };
+
+exports.chatDuelAction = onCall(CALL_OPTS, createChatDuelHandler({ db, fieldValue: FieldValue }));
 
 // ═══════════════════════════════════════════════════════════════
 //  HELPERS

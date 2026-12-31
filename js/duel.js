@@ -3,9 +3,10 @@
 //  Duels happen live in chat. Everyone watches.
 // ═══════════════════════════════════════════════════
 
-import { db, auth } from "../firebase/firebase.js";
+import { db, auth, app } from "../firebase/firebase.js";
 import { resolveDuelAttackStat, resolveDuelStance } from "./duelStats.js";
 import { chatMessagesPath } from "./chatRoute.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 import {
   doc, getDoc, getDocFromServer, updateDoc, addDoc, collection,
   query, where, onSnapshot, serverTimestamp, getDocs, writeBatch, runTransaction
@@ -29,6 +30,7 @@ const _duelUnsubs = {};
 
 // Per-duel action-in-flight lock — prevents double-tap / rapid-click duplicate submissions
 const _duelActionLocks = {};   // duelId → true while a turn write is in progress
+const _serverDuelAction = httpsCallable(getFunctions(app, "europe-west1"), "chatDuelAction");
 
 // ── Always-fresh uid/charData resolvers ───────────
 function _getUid() {
@@ -157,7 +159,9 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
     throw new Error('Cannot start duel — chat location unknown. Open the chat first.');
   }
 
-  const duelRef = await addDoc(collection(db, 'chatDuels'), {
+  let duelId, duelRef;
+  if (targetUid.startsWith('npc_')) {
+  duelRef = await addDoc(collection(db, 'chatDuels'), {
     challengerId:        uid,
     challengerName:      me.name,
     challengerData:      me,
@@ -186,6 +190,13 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
     log:                 [],
     createdAt:           serverTimestamp(),
   });
+  duelId = duelRef.id;
+  } else {
+    const result = await _serverDuelAction({ action: 'challenge', targetUid, targetName, chatTab: tab, chatLocationId: locId, stanceIndex: window._activeStanceIdx ?? 0 });
+    duelId = result.data.duelId;
+    duelRef = doc(db, 'chatDuels', duelId);
+    targetData = result.data.duel.targetData;
+  }
 
   const snapshot = {
     challengerId:       uid,
@@ -218,10 +229,10 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
     chatLocationId:     locId,
   };
 
-  const cardRef = await _postDuelCard(duelRef.id, tab, locId, me.name, targetName, snapshot);
+  const cardRef = await _postDuelCard(duelId, tab, locId, me.name, targetName, snapshot);
   // Fire card message + notification + messageId update concurrently
   const postWrites = [];
-  if (cardRef) postWrites.push(updateDoc(duelRef, { messageId: cardRef.id }));
+  if (cardRef && targetUid.startsWith('npc_')) postWrites.push(updateDoc(duelRef, { messageId: cardRef.id }));
   // Skip notification for NPC targets — they don't have a real inbox
   if (!targetUid.startsWith('npc_')) {
     postWrites.push(addDoc(collection(db, 'notifications'), {
@@ -229,7 +240,7 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
       type:      'duel-challenge',
       title:     '⚔️ Duel Challenge!',
       message:   `${me.name} challenges you to a duel in chat!`,
-      duelId:    duelRef.id,
+      duelId,
       read:      false,
       createdAt: serverTimestamp(),
       fromUid:   uid,
@@ -281,18 +292,8 @@ export async function acceptDuelChallenge(duelId) {
     log:            [],
   };
 
-  await updateDoc(duelRef, {
-    status:         'active',
-    targetData:     me,
-    targetHp:       me.hp,
-    targetMana:     me.mana,
-    targetStance:   myStance?.name || 'No Stance',
-    targetSkills:   myStance?.skills || [],
-    chatTab:        tab,
-    chatLocationId: locId,
-    acceptedAt:     serverTimestamp(),
-    log:            [],
-  });
+  const accepted = (await _serverDuelAction({ action: 'accept', duelId, stanceIndex: window._activeStanceIdx ?? 0 })).data;
+  Object.assign(newSnapshot, accepted);
 
   // Update the initial pending card to show it's now active
   const writes = [];
@@ -302,7 +303,7 @@ export async function acceptDuelChallenge(duelId) {
   } else {
     writes.push(_postDuelCard(duelId, tab, locId,
       duel.challengerName, me.name, newSnapshot).then(cardRef => {
-        if (cardRef) updateDoc(duelRef, { messageId: cardRef.id });
+        // The server owns player duel documents; the next turn posts a fresh live card.
       }));
   }
 
@@ -337,7 +338,7 @@ export async function declineDuelChallenge(duelId) {
   const tab   = duel.chatTab        || _chatTab        || 'rp';
   const locId = duel.chatLocationId || _chatLocationId || '';
 
-  await updateDoc(duelRef, { status: 'declined' });
+  await _serverDuelAction({ action: 'decline', duelId });
 
   await _postEventBubble(tab, locId, duelId,
     `❌ <b>${duel.targetName}</b> declined the duel challenge from <b>${duel.challengerName}</b>.`, '❌');
@@ -414,6 +415,21 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
   }
   if (!snap.exists()) { window.showToast?.('Duel not found.', 'error'); return; }
   const duel = snap.data();
+
+  if (duel.serverOwned) {
+    const result = (await _serverDuelAction({ action: 'turn', duelId, move: action, skillName: extraArg })).data;
+    await _postEventBubble(duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', duelId,
+      result.text || 'The duel turn resolves.', result.icon || '⚔️');
+    if (result.status === 'complete') {
+      await _postEventBubble(duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', duelId,
+        `🏆 <b>${result.winnerName}</b> wins the duel!`, '🏆');
+    } else {
+      const nextName = result.currentTurnUid === result.challengerId ? result.challengerName : result.targetName;
+      await _postEventBubble(duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', duelId,
+        `🔔 Round ${result.round} — <b>${nextName}</b>'s turn!`, '🔔');
+    }
+    return;
+  }
 
   if (duel.status !== 'active')    { window.showToast?.('Duel is not active.', 'error'); return; }
 
@@ -1027,7 +1043,8 @@ export async function forfeitChatDuel(duelId) {
   const locId = duel.chatLocationId || _chatLocationId || '';
 
   const forfeitUpdates = { status: 'complete', winnerId, winnerName, loserName: forfeitName, forfeit: true };
-  await updateDoc(duelRef, forfeitUpdates);
+  if (duel.targetId?.startsWith('npc_')) await updateDoc(duelRef, forfeitUpdates);
+  else await _serverDuelAction({ action: 'forfeit', duelId });
 
   const writes = [];
   writes.push(_postEventBubble(tab, locId, duelId,

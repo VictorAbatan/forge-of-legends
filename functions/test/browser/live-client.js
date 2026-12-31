@@ -1,5 +1,5 @@
 import { signInWithEmailAndPassword } from 'firebase/auth';
-import { collection, doc, getDocFromServer, onSnapshot, query, orderBy } from 'firebase/firestore';
+import { collection, doc, getDocFromServer, onSnapshot, query, orderBy, updateDoc } from 'firebase/firestore';
 import { auth, db } from './live-firebase.js';
 import * as duel from '../../../js/duel.js';
 import * as trade from '../../../js/trade.js';
@@ -49,6 +49,10 @@ async function main() {
   const actions = {
     startDuel: async args => duel.initiateChatDuel(peer.uid, peer.name, args.tab, args.location),
     acceptDuel: async args => duel.acceptDuelChallenge(args.id),
+    tamperDuel: async args => {
+      try { await updateDoc(doc(db, 'chatDuels', args.id), { targetHp: 0 }); return false; }
+      catch { return true; }
+    },
     declineDuel: async args => duel.declineDuelChallenge(args.id),
     turn: async args => duel.doDuelTurn(args.id, args.action, args.skill),
     forfeit: async args => duel.forfeitChatDuel(args.id),

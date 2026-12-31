@@ -123,6 +123,7 @@ async function main() {
       await command("A", "startDuel", { tab, location: tab === "general" ? "global" : "test-town" });
       const duel = await findDuel(), id = duel.id;
       await checkCard("A", id); await checkCard("B", id);
+      assert.equal(await command("A", "tamperDuel", { id }), true, "direct player writes to a server-owned duel must be rejected");
       await command("B", "acceptDuel", { id });
       let state = (await duel.ref.get()).data();
       assert.equal(state.currentTurnUid, users.A.uid, JSON.stringify(state));
