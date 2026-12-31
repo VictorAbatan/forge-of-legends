@@ -6,7 +6,6 @@ const SKILL_DATA = require("./duelSkills");
 
 const RANKS = ["Wanderer", "Follower", "Disciple", "Master", "Exalted", "Crown", "Supreme", "Legend", "Myth", "Eternal"];
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
-const rand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
 function combatant(c, uid) {
   const stats = resolveCombatStats(c || {});
@@ -84,7 +83,10 @@ function resolveTurn(duel, uid, action, skillName) {
       if (skill.type === "execute") spec = { ...skill, mult: (oppHp / opp.maxHp) <= (skill.threshold || 0.35) ? skill.mult : 1.05 };
       if (skill.type === "backstab") spec = { ...skill, mult: mine.backstabUsed ? skill.multAfter : skill.mult };
       if (skill.type === "condDamage") spec = { ...skill, mult: theirs.dotActive || theirs.deathMark || theirs.defBreak ? skill.mult : 1.05 };
-      if (skill.type === "profanelord" && !mine.summonActive && !mine.leviathanSummoned) spec = null;
+      if (skill.type === "profanelord" && !mine.summonActive && !mine.leviathanSummoned) {
+        spec = null;
+        text = `${me.name} has no summon to destroy.`;
+      }
       if (skill.type === "summon" && mine.summonBuff) spec = { ...skill, mult: skill.summonDmgPct * (1 + mine.summonBuff) };
       if (spec) {
         const hits = skill.type === "multihit" ? skill.hits || 2 : 1;

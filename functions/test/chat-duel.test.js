@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { resolveTurn } = require("../chatDuels");
+const duelSkills = require("../duelSkills");
 
 function activeDuel() {
   const fighter = (uid, name, charClass) => ({ uid, name, charClass, rank:"Follower", level:5, maxHp:500, maxMana:100, str:30, int:15, def:20, dex:15, race:"", companionName:"", companionLevel:1 });
@@ -48,4 +49,42 @@ test("server duel resolver makes defense and turn advancement authoritative", ()
   assert.equal(resolved.challengerHp, 150);
   assert.equal(resolved.challengerMana, 70);
   assert.equal(resolved.currentTurnUid, "b");
+});
+
+test("every registered chat duel skill resolves on the server", () => {
+  for (const name of Object.keys(duelSkills)) {
+    const duel = activeDuel();
+    duel.challengerSkills = [name];
+    duel.challengerMana = 1000;
+    const resolved = resolveTurn(duel, "a", "skill", name);
+    assert.equal(resolved.currentTurnUid, "b", `${name} should advance the turn`);
+    assert.ok(Number.isFinite(resolved.challengerMana), `${name} should leave a valid mana value`);
+    assert.ok(typeof resolved.text === "string" && resolved.text.length > 0, `${name} should produce an event`);
+  }
+});
+
+test("server resolver carries stun, poison, and skill-lock effects across turns", () => {
+  const stunned = activeDuel();
+  stunned.challengerSkills = ["War Stomp"];
+  const attack = resolveTurn(stunned, "a", "skill", "War Stomp");
+  assert.equal(attack.targetState.stunned, true);
+  const skipped = resolveTurn({ ...stunned, ...attack }, "b", "stun_skip");
+  assert.equal(skipped.targetState.stunned, false);
+  assert.equal(skipped.currentTurnUid, "a");
+
+  const poisoned = activeDuel();
+  poisoned.challengerSkills = ["Bleeding Edge"];
+  const poison = resolveTurn(poisoned, "a", "skill", "Bleeding Edge");
+  const before = poison.targetHp;
+  const tick = resolveTurn({ ...poisoned, ...poison }, "b", "melee");
+  assert.equal(tick.targetHp, before - 75);
+
+  const locked = activeDuel();
+  locked.challengerSkills = ["Taunting Roar"];
+  const lock = resolveTurn(locked, "a", "skill", "Taunting Roar");
+  assert.equal(lock.targetState.skillLocked, true);
+  const forcedMelee = resolveTurn({ ...locked, ...lock }, "b", "skill", "Fortify");
+  assert.equal(forcedMelee.targetMana, locked.targetMana);
+  assert.ok(forcedMelee.challengerHp < locked.challengerHp);
+  assert.equal(forcedMelee.targetState.skillLocked, false);
 });

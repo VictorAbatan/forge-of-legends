@@ -3,6 +3,7 @@ import { createEquipmentActions } from "./equipment.js?v=1";
 import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
 import { createMarketSystem } from "./market.js?v=1";
 import { createQuestSystem } from "./quests.js?v=1";
+import { createChatMentionSystem } from "./chatMentions.js?v=1";
 import { renderCharacterProfile, getStatAllocationSync } from "./characterProfile.js?v=2";
 import { auth, db, storage } from "../firebase/firebase.js";
 import {
@@ -2736,6 +2737,7 @@ export function initDashboard() {
   onAuthStateChanged(auth, async (user) => {
     if (!user) { window.location.href = "auth.html"; return; }
     _uid = user.uid;
+    _chatMentions.listen();
     // Guard: if this user is a deity, they don't belong on the player dashboard
     try {
       const _userRoleSnap = await getDoc(doc(db, "users", user.uid));
@@ -11574,292 +11576,20 @@ async function _rollExploringEvent() { /* server-side now */ }
 window._logActivity = logActivity;
 window._activityRollExplore = _rollExploringEvent;
 
-// ═══════════════════════════════════════════════════
-//  MENTION SYSTEM — nav badge + in-chat highlights + jump button
-// ═══════════════════════════════════════════════════
-// LOGIC:
-//  • Nav badge shows unread mention count from Firestore while player is OUTSIDE chat.
-//  • Opening chat does NOT instantly clear the badge.
-//  • An IntersectionObserver watches each tagged message; when it scrolls into view,
-//    its inline "@" badge is removed, the local nav count decrements, and once all
-//    pending mentions are viewed the Firestore count is zeroed.
-//  • New mentions that arrive while the chat is open are observed immediately.
+// Chat mention UI is isolated from dashboard orchestration.
+const _chatMentions = createChatMentionSystem({
+  db, doc, setDoc, serverTimestamp, onSnapshot,
+  getUid: () => _uid,
+  getCharData: () => _charData,
+});
+window._observeChatMentions = _chatMentions.observeChat;
+window._onLeaveChatPanel = _chatMentions.leaveChat;
 
-// ── Internal state ──────────────────────────────────────────────────────────
-let _mentionUnsub          = null;   // Firestore real-time listener unsub
-let _mentionViewObserver   = null;   // IntersectionObserver for view-tracking
-let _pendingMentionCount   = 0;      // local mirror of unseen mention count
-let _mentionInChatOpen     = false;  // is the RP Chat panel currently open?
-
-// ── 1. NAV BADGE HELPERS ─────────────────────────────────────────────────────
-function _setNavBadge(count) {
-  const badge = document.getElementById('nav-mention-badge');
-  if (!badge) return;
-  if (count > 0) {
-    badge.textContent = count;
-    badge.style.display = '';
-  } else {
-    badge.style.display = 'none';
-  }
-}
-
-// Write count=0 to Firestore once all mentions have been seen
-async function _clearMentionCountFirestore() {
-  if (!_uid) return;
-  try {
-    await setDoc(doc(db, 'mentions', _uid), { count: 0, lastUpdated: serverTimestamp() }, { merge: true });
-  } catch (e) {
-    console.warn('[Mentions] Failed to clear count:', e);
-  }
-}
-
-// Called when a single mention message is scrolled into view
-function _onMentionViewed(msgEl) {
-  if (msgEl.dataset.mentionSeen === '1') return;
-  msgEl.dataset.mentionSeen = '1';
-
-  // Persist this message as seen so it stays dismissed after leaving/re-entering chat
-  const msgId = msgEl.dataset.id;
-  if (msgId && _uid) {
-    try {
-      const key = `_seenMentions_${_uid}`;
-      const seen = JSON.parse(localStorage.getItem(key) || '{}');
-      seen[msgId] = 1;
-      // Trim to last 300 entries to avoid unbounded growth
-      const keys = Object.keys(seen);
-      if (keys.length > 300) keys.slice(0, keys.length - 300).forEach(k => delete seen[k]);
-      localStorage.setItem(key, JSON.stringify(seen));
-    } catch (_e) {}
-  }
-
-  // Remove the inline "@" badge from this message
-  msgEl.querySelectorAll('.mention-inline-badge').forEach(b => {
-    b.style.transition = 'opacity 0.3s';
-    b.style.opacity = '0';
-    setTimeout(() => b.remove(), 320);
-  });
-
-  // Decrement local pending count and update nav badge
-  _pendingMentionCount = Math.max(0, _pendingMentionCount - 1);
-  _setNavBadge(_pendingMentionCount);
-
-  // If all cleared, write 0 to Firestore
-  if (_pendingMentionCount === 0) {
-    _clearMentionCountFirestore();
-  }
-}
-
-// ── 2. REAL-TIME BADGE LISTENER ───────────────────────────────────────────────
-// While chat is CLOSED this drives the nav badge directly from Firestore.
-// While chat is OPEN the local _pendingMentionCount drives the badge instead.
-function _listenMentionBadge() {
-  if (!_uid) return;
-  if (_mentionUnsub) _mentionUnsub();
-  _mentionUnsub = onSnapshot(doc(db, 'mentions', _uid), (snap) => {
-    const count = snap.exists() ? (snap.data()?.count || 0) : 0;
-    if (!_mentionInChatOpen) {
-      // Chat closed — drive badge from Firestore directly
-      _pendingMentionCount = count;
-      _setNavBadge(count);
-    } else {
-      // Chat open — only sync upward (new mentions arriving while chat is open)
-      if (count > _pendingMentionCount) {
-        _pendingMentionCount = count;
-        _setNavBadge(count);
-      }
-    }
-  });
-}
-
-// ── 3. IN-CHAT HIGHLIGHT — marks messages that @mention the current player ───
-function _applyMentionHighlights() {
-  if (!_uid || !_charData?.name) return;
-  const container = document.getElementById('chat-messages');
-  if (!container) return;
-  const myName = (_charData.name || '').toLowerCase();
-
-  // Load persisted seen message IDs for this user
-  let seenIds = {};
-  try {
-    seenIds = JSON.parse(localStorage.getItem(`_seenMentions_${_uid}`) || '{}');
-  } catch (_e) {}
-
-  container.querySelectorAll('.chat-msg:not([data-mention-checked])').forEach(el => {
-    el.setAttribute('data-mention-checked', '1');
-
-    // If this message was already seen in a previous session, mark it and skip
-    const msgId = el.dataset.id;
-    if (msgId && seenIds[msgId]) {
-      el.dataset.mentionSeen = '1';
-      return;
-    }
-
-    const textEl = el.querySelector('.chat-msg-text');
-    if (!textEl) return;
-    if (!new RegExp(`@${myName}`, 'i').test(textEl.textContent || '')) return;
-    if (el.classList.contains('own')) return; // skip own messages
-
-    el.classList.add('is-mentioned');
-    el.dataset.mentionEl = '1';
-
-    // Add inline "@" badge next to the mention span
-    textEl.querySelectorAll('.chat-mention').forEach(span => {
-      if (span.textContent.replace('@', '').trim().toLowerCase() === myName) {
-        const alreadyHasBadge = span.nextSibling && span.nextSibling.classList?.contains('mention-inline-badge');
-        if (!alreadyHasBadge) {
-          const b = document.createElement('span');
-          b.className = 'mention-inline-badge';
-          b.textContent = '@';
-          span.insertAdjacentElement('afterend', b);
-        }
-      }
-    });
-
-    // Observe this element so we know when it comes into view
-    _mentionViewObserver?.observe(el);
-  });
-
-  _updateMentionJumpBtn(container);
-}
-
-// ── 4. INTERSECTION OBSERVER — dismisses badge when message enters viewport ──
-function _setupMentionViewObserver() {
-  const container = document.getElementById('chat-messages');
-  if (!container) return;
-
-  if (_mentionViewObserver) _mentionViewObserver.disconnect();
-
-  _mentionViewObserver = new IntersectionObserver((entries) => {
-    entries.forEach(entry => {
-      if (entry.isIntersecting) {
-        _onMentionViewed(entry.target);
-        _mentionViewObserver.unobserve(entry.target); // stop watching once seen
-        _updateMentionJumpBtn(container);
-      }
-    });
-  }, {
-    root: container,
-    threshold: 0.5  // 50% of the message must be visible
-  });
-
-  // Attach to all already-marked mention messages
-  container.querySelectorAll('[data-mention-el="1"]:not([data-mention-seen="1"])').forEach(el => {
-    _mentionViewObserver.observe(el);
-  });
-}
-
-// ── 5. JUMP BUTTON — shows count of unread mentions above scroll pos ─────────
-function _updateMentionJumpBtn(container) {
-  const btn    = document.getElementById('mention-jump-btn');
-  const cntEl  = document.getElementById('mention-jump-badge');
-  if (!btn || !container) return;
-
-  // Only count unseen mentions above the current scroll
-  const allMentions = Array.from(
-    container.querySelectorAll('[data-mention-el="1"]:not([data-mention-seen="1"])')
-  );
-  if (allMentions.length === 0) { btn.style.display = 'none'; return; }
-
-  const containerRect = container.getBoundingClientRect();
-  const above = allMentions.filter(el => {
-    const r = el.getBoundingClientRect();
-    return r.bottom < containerRect.top + 40;
-  });
-
-  if (above.length > 0) {
-    btn.style.display = 'flex';
-    cntEl.textContent = above.length;
-    cntEl.style.display = 'flex';
-  } else {
-    btn.style.display = 'none';
-  }
-}
-
-function _setupMentionJumpBtn() {
-  const btn = document.getElementById('mention-jump-btn');
-  const container = document.getElementById('chat-messages');
-  if (!btn || !container) return;
-
-  container.addEventListener('scroll', () => _updateMentionJumpBtn(container), { passive: true });
-
-  btn.onclick = function() {
-    const allMentions = Array.from(
-      container.querySelectorAll('[data-mention-el="1"]:not([data-mention-seen="1"])')
-    );
-    const containerRect = container.getBoundingClientRect();
-    const above = allMentions.filter(el => {
-      const r = el.getBoundingClientRect();
-      return r.bottom < containerRect.top + 40;
-    });
-    if (above.length === 0) { btn.style.display = 'none'; return; }
-    const target = above[above.length - 1];
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    target.style.transition = 'background 0.3s';
-    target.style.background = 'rgba(37,211,102,0.18)';
-    setTimeout(() => { target.style.background = ''; }, 1200);
-  };
-}
-
-// ── 6. MAIN ENTRY — called when RP Chat panel opens ──────────────────────────
-window._observeChatMentions = function() {
-  const container = document.getElementById('chat-messages');
-  if (!container) return;
-  _mentionInChatOpen = true;
-
-  _applyMentionHighlights();
-
-  // Recalculate true unseen count now that localStorage-seen messages are marked.
-  // This corrects a stale Firestore count from a previous session where the player
-  // left before all mentions were scrolled into view.
-  const trulyUnseen = container.querySelectorAll(
-    '[data-mention-el="1"]:not([data-mention-seen="1"])'
-  ).length;
-  _pendingMentionCount = trulyUnseen;
-  _setNavBadge(trulyUnseen);
-  if (trulyUnseen === 0) _clearMentionCountFirestore();
-
-  _setupMentionViewObserver();
-  _setupMentionJumpBtn();
-
-  // MutationObserver: re-apply highlights as new messages arrive
-  if (window._mentionHighlightObserver) window._mentionHighlightObserver.disconnect();
-  window._mentionHighlightObserver = new MutationObserver(() => {
-    _applyMentionHighlights();
-    // Re-attach IntersectionObserver to any newly-added mention elements
-    container.querySelectorAll('[data-mention-el="1"]:not([data-mention-seen="1"])').forEach(el => {
-      _mentionViewObserver?.observe(el);
-    });
-  });
-  window._mentionHighlightObserver.observe(container, { childList: true });
-};
-
-// Called when the player leaves the RP Chat panel
-window._onLeaveChatPanel = function() {
-  _mentionInChatOpen = false;
-  if (_mentionViewObserver) { _mentionViewObserver.disconnect(); _mentionViewObserver = null; }
-  if (window._mentionHighlightObserver) { window._mentionHighlightObserver.disconnect(); }
-};
-
-// ── 7. HOOK INTO initChat (first load) ───────────────────────────────────────
 const _origChatInit = window._chatInit;
 window._chatInit = async function() {
   await _origChatInit?.();
-  setTimeout(window._observeChatMentions, 400);
-  // NOTE: do NOT call _clearMentionCount here — badge clears per-view now
+  setTimeout(_chatMentions.observeChat, 400);
 };
-
-// ── 8. BOOT — start badge listener once auth resolves ────────────────────────
-(function() {
-  if (typeof _uid !== 'undefined' && _uid) { _listenMentionBadge(); return; }
-  let tries = 0;
-  const poll = setInterval(() => {
-    if (typeof _uid !== 'undefined' && _uid) { clearInterval(poll); _listenMentionBadge(); }
-    if (++tries > 60) clearInterval(poll);
-  }, 500);
-})();
-// ═══════════════════════════════════════════════════
-//  STANCE INTERCEPTORS — installed after all real battle functions are defined
-// ═══════════════════════════════════════════════════
 (function _installStanceInterceptors() {
 
   // 1. Manual FIGHT button (zone select) → goes straight to encounter popup.

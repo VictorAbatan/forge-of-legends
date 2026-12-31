@@ -98,7 +98,8 @@ function resolveSkill(skillName, myState={}, oppState={}) {
   const myStateUpd = {};
   const oppStateUpd = {};
   let dmg = 0;
-  let myHp = 100;
+  // Start below the healing cap so heal and Offering actually change HP.
+  let myHp = 50;
 
   switch (sk.type) {
     case 'damage':
@@ -261,7 +262,7 @@ for (const [name, sk] of Object.entries(SKILL_DATA)) {
       case 'damage': case 'backstab': case 'execute': case 'priority': case 'condDamage': case 'multihit':
         return assert(result.dmg > 0, `${name} should deal damage`);
       case 'heal':
-        return assert(result.myHp > 100, `${name} should heal`);
+        return assert(result.myHp > 50, `${name} should heal`);
       case 'hot':
         return assert(result.myStateUpd.hotActive === true && result.myStateUpd.hotTurns > 0, `${name} should activate HOT`);
       case 'shield':
@@ -291,7 +292,7 @@ for (const [name, sk] of Object.entries(SKILL_DATA)) {
         return assert(result.myStateUpd.hpBuffBonus > 0, `${name} should buff HP`);
       case 'offering':
         const withSummon = resolveSkill(name, { summonActive:true, summonTurns:2, summonDmgPct:0.4 }, {});
-        return assert(withSummon.myHp > 100, `${name} should heal when summon active`);
+        return assert(withSummon.myHp > 50, `${name} should heal when summon active`);
       case 'profanelord':
         const noSummon = resolveSkill(name, {}, {});
         const yesSummon = resolveSkill(name, { summonActive:true, summonTurns:2, summonDmgPct:0.4 }, {});
