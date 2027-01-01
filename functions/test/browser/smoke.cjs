@@ -21,6 +21,13 @@ window.addEventListener("unhandledrejection", e => window.__smokeErrors.push(Str
 <script type="importmap">${JSON.stringify({ imports })}</script>`;
 const result = `<script>
 setTimeout(async () => {
+  const initialPanel = document.querySelector(".panel.active");
+  const initialLayout = {
+    headerBottom: document.querySelector(".mobile-header")?.getBoundingClientRect().bottom,
+    panelTop: initialPanel?.getBoundingClientRect().top,
+    contentTop: document.querySelector(".main-content")?.getBoundingClientRect().top,
+    sidebarPosition: getComputedStyle(document.querySelector(".sidebar")).position
+  };
   const checks = {
     profile: typeof window._charData?.name === "string",
     inventory: typeof window._refreshInvDisplay === "function",
@@ -34,7 +41,7 @@ setTimeout(async () => {
     raidSkills: typeof window.openRaidSkillMenu === "function",
     raidReset: typeof window.resetBossRaid === "function",
     raidForceEnd: typeof window.forceEndRaid === "function",
-    mobilePanelTopSpacing: innerWidth > 768 || (getComputedStyle(document.querySelector(".panel")).marginTop === "0px" && getComputedStyle(document.querySelector(".main-content")).paddingTop === "52px")
+    mobilePanelTopSpacing: innerWidth > 768 || Math.abs(initialLayout.panelTop - initialLayout.headerBottom) < 2
   };
   try {
     window.renderInventory([{ name: "Iron", qty: 3 }]);
@@ -147,7 +154,7 @@ setTimeout(async () => {
     horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
     characterGuideAbsent: !document.querySelector(".maerwen-guide, .hero-maerwen, .auth-maerwen, .create-maerwen")
   };
-  out.textContent = JSON.stringify({ checks, metrics, errors: window.__smokeErrors });
+  out.textContent = JSON.stringify({ checks, initialLayout, metrics, errors: window.__smokeErrors });
   document.body.appendChild(out);
 }, 1500);
 </script>`;

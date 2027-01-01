@@ -195,7 +195,7 @@
 .pub-welcome-card > .btn-primary { min-height:44px; padding:10px 20px; }
 
 /* A restrained carved-stone treatment for the existing sidebar. */
-.sidebar { position:sticky; isolation:isolate; background-color:#1a171b !important; background-image:linear-gradient(180deg,rgba(31,26,31,.97),rgba(19,17,20,.99)),repeating-linear-gradient(0deg,transparent 0 47px,rgba(223,193,132,.025) 48px,transparent 49px 96px),repeating-linear-gradient(90deg,transparent 0 63px,rgba(223,193,132,.022) 64px,transparent 65px 128px) !important; box-shadow:inset -1px 0 rgba(226,190,108,.22),inset -7px 0 18px rgba(0,0,0,.22); }
+.sidebar { isolation:isolate; background-color:#1a171b !important; background-image:linear-gradient(180deg,rgba(31,26,31,.97),rgba(19,17,20,.99)),repeating-linear-gradient(0deg,transparent 0 47px,rgba(223,193,132,.025) 48px,transparent 49px 96px),repeating-linear-gradient(90deg,transparent 0 63px,rgba(223,193,132,.022) 64px,transparent 65px 128px) !important; box-shadow:inset -1px 0 rgba(226,190,108,.22),inset -7px 0 18px rgba(0,0,0,.22); }
 .sidebar::before { content:""; position:absolute; z-index:-1; inset:8px 7px; pointer-events:none; border:1px solid rgba(218,181,105,.14); border-radius:12px 0 0 12px; background:radial-gradient(ellipse at 12px 12px,rgba(218,181,105,.22) 0 1px,transparent 2px),radial-gradient(ellipse at calc(100% - 12px) 12px,rgba(218,181,105,.18) 0 1px,transparent 2px); }
 .sidebar-logo { position:relative; border-bottom-color:rgba(213,177,96,.28) !important; }
 .sidebar-logo::after { content:"✦"; position:absolute; right:14px; bottom:-7px; padding:0 6px; color:rgba(224,190,117,.58); background:#1c181c; font-size:.62rem; }
