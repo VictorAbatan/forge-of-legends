@@ -351,6 +351,33 @@ function createTradeHandlers({ db, FieldValue, HttpsError }) {
     });
   }
 
+  // Login recovery runs through Admin SDK queries so clients never need broad
+  // read access to the private trades collection just to find pending escrow.
+  async function recover(uid, deity) {
+    const keys = [uid];
+    if (deity) keys.push('npc');
+    let recovered = 0;
+    for (const key of keys) {
+      let cursor = null;
+      while (true) {
+        let query = db.collection('trades')
+          .where('settleFor', 'array-contains', key)
+          .orderBy('__name__')
+          .limit(100);
+        if (cursor) query = query.startAfter(cursor);
+        const page = await query.get();
+        if (page.empty) break;
+        for (const tradeDoc of page.docs) {
+          const result = await settle(uid, deity, { tradeId: tradeDoc.id });
+          if (result.settled) recovered++;
+        }
+        cursor = page.docs[page.docs.length - 1];
+        if (page.size < 100) break;
+      }
+    }
+    return { recovered };
+  }
+
   // ── dispatcher ─────────────────────────────────────────
   async function handle(uid, data) {
     const d = data || {};
@@ -365,6 +392,7 @@ function createTradeHandlers({ db, FieldValue, HttpsError }) {
       case 'unlock':      return unlock(uid, deity, d);
       case 'cancel':      return cancel(uid, deity, d);
       case 'settle':      return settle(uid, deity, d);
+      case 'recover':     return recover(uid, deity);
       default: throw fail('invalid-argument', 'Unknown trade action.');
     }
   }

@@ -6,6 +6,7 @@
 <title>Enter the World — Forge of Legends</title>
 <link rel="stylesheet" href="../css/global.css"/>
 <link rel="stylesheet" href="../css/auth.css"/>
+<link rel="stylesheet" href="../css/enchanted-entry.css"/>
 </head>
 <body>
 
@@ -140,6 +141,8 @@
           </div>
           <button type="button" class="verify-notice-resend" onclick="resendVerification()">Resend email</button>
         </div>
+        <div class="auth-divider"><span>or</span></div>
+        <button class="auth-google-btn" type="button" onclick="handleGoogleAuth('login')"><span aria-hidden="true">G</span>Sign in with Google</button>
         <button class="btn-primary" type="submit" id="login-btn">ENTER THE WORLD</button>
       </form>
 
@@ -191,6 +194,7 @@
         </div>
 
         <div class="form-error" id="signup-error"></div>
+        <button class="auth-google-btn" type="button" onclick="handleGoogleAuth('signup')"><span aria-hidden="true">G</span>Continue with Google</button>
         <button class="btn-primary" type="submit" id="signup-btn">BEGIN YOUR STORY</button>
       </form>
 
@@ -287,6 +291,11 @@
     onAuthStateChanged,
     signInWithEmailAndPassword,
     createUserWithEmailAndPassword,
+    GoogleAuthProvider,
+    signInWithPopup,
+    signInWithRedirect,
+    getRedirectResult,
+    signOut,
     sendEmailVerification,
     sendPasswordResetEmail,
     reload
@@ -294,6 +303,11 @@
   import {
     doc, getDoc, setDoc, updateDoc, serverTimestamp
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+  const GOOGLE_REDIRECT_KEY = 'fol.google-auth-pending';
+  let pendingGoogleAuth = null;
+  try { pendingGoogleAuth = JSON.parse(sessionStorage.getItem(GOOGLE_REDIRECT_KEY) || 'null'); } catch {}
+  if (pendingGoogleAuth) window._signupInProgress = true;
 
   // ── Redirect helper ───────────────────────────────────────
   async function redirectUser(uid) {
@@ -351,6 +365,10 @@
       'auth/invalid-credential':     'Invalid email or password.',
       'auth/too-many-requests':      'Too many attempts. Please wait and try again.',
       'auth/network-request-failed': 'Network error. Check your connection.',
+      'auth/popup-closed-by-user': 'Google sign-in was closed before it finished.',
+      'auth/popup-blocked': 'Your browser blocked the Google sign-in window. Allow pop-ups and try again.',
+      'auth/account-exists-with-different-credential': 'This email already uses another sign-in method. Sign in with that method first.',
+      'auth/unauthorized-domain': 'This site is not enabled for Google sign-in yet.',
     };
     return map[code] || 'Something went wrong. Please try again.';
   }
@@ -373,6 +391,108 @@
       btn.disabled = false; btn.textContent = 'ENTER THE WORLD';
     }
   };
+
+  function clearGoogleRedirect() {
+    sessionStorage.removeItem(GOOGLE_REDIRECT_KEY);
+    pendingGoogleAuth = null;
+  }
+
+  async function completeGoogleAuth(result, flow) {
+    if (!result?.user) return;
+    const user = result.user;
+    const userRef = doc(db, 'users', user.uid);
+    const userSnap = await getDoc(userRef);
+
+    // Existing game accounts keep their existing role and profile.
+    if (!userSnap.exists()) {
+      const role = flow?.mode === 'signup' ? (flow.role || 'player') : 'player';
+      if (role === 'deity') {
+        const code = (flow.code || '').trim().toUpperCase();
+        const codeSnap = code ? await getDoc(doc(db, 'invite_codes', code)) : null;
+        if (!codeSnap?.exists() || codeSnap.data().used === true) {
+          await signOut(auth);
+          throw new Error('That deity invite code is invalid or already used.');
+        }
+        await setDoc(userRef, {
+          uid: user.uid, email: user.email || '', role,
+          emailVerified: !!user.emailVerified, authProvider: 'google',
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(doc(db, 'invite_codes', code), {
+          used: true, usedBy: user.uid, usedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: user.uid, email: user.email || '', role: 'player',
+          emailVerified: !!user.emailVerified, authProvider: 'google',
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    clearGoogleRedirect();
+    window._signupInProgress = false;
+    if (!user.emailVerified) {
+      try { await sendEmailVerification(user); } catch {}
+      document.getElementById('verify-notice').style.display = 'flex';
+      switchTab('login');
+      toast('Check your email to verify this account before continuing.', 'success');
+      return;
+    }
+    await redirectUser(user.uid);
+  }
+
+  window.handleGoogleAuth = async (mode) => {
+    const role = mode === 'signup' ? (window.selectedRole || 'player') : 'player';
+    const code = document.getElementById('invite-code')?.value.trim().toUpperCase() || '';
+    const errEl = document.getElementById(mode === 'signup' ? 'signup-error' : 'login-error');
+    const buttons = [...document.querySelectorAll('.auth-google-btn')];
+    errEl.textContent = '';
+
+    if (mode === 'signup' && role === 'deity') {
+      if (!code) { errEl.textContent = 'Enter your invite code.'; return; }
+      const codeSnap = await getDoc(doc(db, 'invite_codes', code));
+      if (!codeSnap.exists() || codeSnap.data().used === true) {
+        errEl.textContent = 'Invalid or already used invite code.'; return;
+      }
+    }
+
+    const flow = { mode, role, code };
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    buttons.forEach(button => { button.disabled = true; button.dataset.label = button.textContent; button.textContent = 'Opening Google…'; });
+    window._signupInProgress = true;
+    try {
+      if (window.matchMedia('(max-width: 760px)').matches) {
+        sessionStorage.setItem(GOOGLE_REDIRECT_KEY, JSON.stringify(flow));
+        pendingGoogleAuth = flow;
+        await signInWithRedirect(auth, provider);
+        return;
+      }
+      const result = await signInWithPopup(auth, provider);
+      await completeGoogleAuth(result, flow);
+    } catch (err) {
+      clearGoogleRedirect();
+      window._signupInProgress = false;
+      errEl.textContent = err.message && !err.code ? err.message : friendlyError(err.code);
+      buttons.forEach(button => { button.disabled = false; button.textContent = button.dataset.label || 'Continue with Google'; });
+    }
+  };
+
+  if (pendingGoogleAuth) {
+    getRedirectResult(auth).then(async result => {
+      if (result) await completeGoogleAuth(result, pendingGoogleAuth);
+      else {
+        clearGoogleRedirect();
+        window._signupInProgress = false;
+      }
+    }).catch(err => {
+      const errEl = document.getElementById(pendingGoogleAuth?.mode === 'signup' ? 'signup-error' : 'login-error');
+      clearGoogleRedirect();
+      window._signupInProgress = false;
+      if (errEl) errEl.textContent = friendlyError(err.code);
+    });
+  }
 
   // ── Signup ────────────────────────────────────────────────
   window._signupInProgress = false;

@@ -34,6 +34,10 @@ test("pub route is allowed only from its capital", () => {
   assert.equal(allowed.cost, 10);
   assert.equal(allowed.seconds, 10);
   assert.equal(resolveTravelRoute({ location: "Whitecrest Village" }, "The Frosty Flagon — Frostspire", "Northern Continent"), null);
+
+  const western = resolveTravelRoute({ location: "Solmere" }, "The Sunken Cask — Solmere", "Western Continent");
+  assert.equal(western.dest, "The Sunken Cask — Solmere");
+  assert.equal(resolveTravelRoute({ location: "Frostspire" }, "The Sunken Cask — Solmere", "Western Continent"), null);
 });
 
 test("mismatched destination continent and unknown destinations are refused", () => {
@@ -43,4 +47,13 @@ test("mismatched destination continent and unknown destinations are refused", ()
 
 test("pub locations resolve to their continent", () => {
   assert.equal(continentForLocation("The Sunken Cask — Solmere").id, "verdantis");
+});
+
+test("current location takes precedence over a stale capital kingdom after entering a pub", () => {
+  const route = resolveTravelRoute({
+    kingdom: "Frostspire — Gladys Kingdom",
+    location: "The Frosty Flagon — Frostspire",
+  }, "Solmere — Elaria Kingdom", "Western Continent");
+  assert.equal(route.dest, "Solmere — Elaria Kingdom");
+  assert.equal(route.continent, "Western Continent");
 });

@@ -34,7 +34,9 @@ function resolveTravelRoute(character, destination, requestedContinent) {
   const targetKey = normalize(dest);
   const targetContinent = routes.continents.find((c) =>
     [c.name, c.id, c.capitalId, c.capital].some((alias) => normalize(alias) === targetKey));
-  const origin = character?.kingdom || character?.location || "";
+  // `location` tracks the character's current position; `kingdom` is kept as
+  // a compatibility fallback for older character records.
+  const origin = character?.location || character?.kingdom || "";
   const originContinent = continentForLocation(origin);
 
   if (targetContinent) {

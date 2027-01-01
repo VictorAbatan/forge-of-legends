@@ -1,0 +1,219 @@
+/* Phase 1 visual foundation for the player dashboard. */
+:root {
+  --gothic-plum: #211820;
+  --gothic-surface: rgba(27, 23, 27, .92);
+  --gothic-surface-soft: rgba(35, 28, 31, .86);
+  --gothic-gold-line: rgba(213, 177, 96, .42);
+  --radius-control: 10px;
+  --radius-button: 12px;
+  --radius-card: 16px;
+  --radius-panel: 22px;
+  --radius-modal: 24px;
+}
+
+.main-content { background: #181519 !important; }
+.panel {
+  position: relative;
+  isolation: isolate;
+  min-height: calc(100vh - 56px);
+  padding: clamp(16px, 2vw, 28px);
+  border: 1px solid rgba(213, 177, 96, .15);
+  border-radius: var(--radius-panel);
+  overflow: visible;
+  background: rgba(23, 20, 23, .94);
+  box-shadow: 0 18px 55px rgba(0, 0, 0, .27);
+}
+.panel.active { display: block; }
+.panel::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background-image: linear-gradient(180deg, rgba(16, 14, 17, .68), rgba(20, 17, 20, .84) 42%, rgba(19, 16, 19, .93)), var(--panel-art, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  border-radius: inherit;
+  transform: scale(1.005);
+}
+
+#panel-home { --panel-art: url("../assets/backgrounds/FOL/dashboard%20overview%20pc.jpeg"); }
+#panel-worlddev, #panel-quests, #panel-activity { --panel-art: url("../assets/backgrounds/FOL/guild%20archive%20pc.jpeg"); }
+#panel-battle { --panel-art: url("../assets/backgrounds/FOL/battle%20pc.jpeg"); }
+#panel-skills { --panel-art: url("../assets/backgrounds/FOL/skills%20pc.jpeg"); }
+#panel-profession { --panel-art: url("../assets/backgrounds/FOL/profession%20pc.jpeg"); }
+#panel-crafting { --panel-art: url("../assets/backgrounds/FOL/crafting%20pc.jpeg"); }
+#panel-shrine { --panel-art: url("../assets/backgrounds/FOL/shrine%20pc.jpeg"); }
+#panel-market { --panel-art: url("../assets/backgrounds/FOL/market%20pc.jpeg"); }
+#panel-faction { --panel-art: url("../assets/backgrounds/FOL/faction%20pc.jpeg"); }
+#panel-companion { --panel-art: url("../assets/backgrounds/FOL/Companion%20pc.jpeg"); }
+#panel-character, #panel-inventory { --panel-art: url("../assets/backgrounds/FOL/dashboard%20overview%20pc.jpeg"); }
+#panel-pub[data-pub-region="north"] { --panel-art: url("../assets/backgrounds/FOL/north%20pub%20pc.jpeg"); }
+#panel-pub[data-pub-region="west"] { --panel-art: url("../assets/backgrounds/FOL/west%20pub%20pc.jpeg"); }
+
+.panel-header {
+  padding: 18px 20px;
+  margin: 0 0 22px;
+  border: 1px solid rgba(213, 177, 96, .32);
+  border-radius: var(--radius-card);
+  background: rgba(20, 17, 20, .9);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .23);
+}
+.panel-header h2 { color: #efd080; letter-spacing: .13em; }
+.panel-header p { color: #e0d3c5; }
+
+.card, .stat-card, .profile-detail-card, .profile-avatar-card,
+.event-card, .faction-quest-item, .quest-item, .crafting-card,
+.inv-item, .profession-card, .market-item, .companion-card {
+  border-radius: var(--radius-card) !important;
+  border-color: var(--gothic-gold-line) !important;
+  background: var(--gothic-surface) !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .26), inset 0 1px rgba(255, 255, 255, .035);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.stat-card { padding: 18px; }
+.stat-label { color: #e1cfaa; letter-spacing: .12em; }
+.stat-value { color: #f1d487; }
+.btn-primary, .btn-secondary, .btn-ghost {
+  border-radius: var(--radius-button);
+  letter-spacing: .12em;
+}
+.btn-secondary {
+  border-color: rgba(213, 177, 96, .48);
+  background: rgba(22, 18, 22, .66);
+  color: #eadfc9;
+}
+.field-input, select, textarea { border-radius: var(--radius-control); }
+.confirm-modal-box, .sell-modal-box, .avatar-modal-box, .travel-modal-box,
+.crafting-modal-content, .equip-modal-box {
+  border: 1px solid rgba(213, 177, 96, .48) !important;
+  border-radius: var(--radius-modal) !important;
+  background: rgba(28, 23, 28, .98) !important;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .62), inset 0 1px rgba(255, 255, 255, .04) !important;
+}
+.market-tab, .inv-tab, .chat-tab, .sidebar-tab-btn, .subtab,
+.crafting-tab, .nav-toggle, .notification-bell { border-radius: var(--radius-control); }
+.market-tab.active, .inv-tab.active, .chat-tab.active, .subtab.active,
+.crafting-tab.active, .sidebar-tab-btn.active {
+  border-color: var(--gothic-gold-line);
+  background: rgba(213, 177, 96, .12);
+  color: #efd080;
+}
+.dropdown-menu, .select-dropdown, .notification-dropdown, .context-menu {
+  border: 1px solid var(--gothic-gold-line);
+  border-radius: var(--radius-card);
+  background: rgba(25, 21, 25, .98);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, .5);
+}
+.toast, .notification-toast, .toast-notification {
+  border: 1px solid var(--gothic-gold-line);
+  border-radius: var(--radius-control);
+  background: rgba(27, 23, 27, .97);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .48);
+}
+.sidebar {
+  background: linear-gradient(180deg, rgba(29, 24, 29, .99), rgba(20, 18, 21, .99)) !important;
+  border-right: 1px solid rgba(213, 177, 96, .22);
+}
+.sidebar-logo-name { color: #efd080; }
+.nav-item {
+  border-left: 2px solid transparent;
+  border-radius: 0 11px 11px 0;
+  margin-right: 8px;
+}
+.nav-item.active {
+  background: linear-gradient(90deg, rgba(213, 177, 96, .17), rgba(213, 177, 96, .035)) !important;
+  border-left-color: #e7c66f;
+  color: #f0d58e;
+}
+
+.pub-header-inner { align-items: center; }
+.pub-hostess { width: 96px; height: 134px; flex: 0 0 auto; overflow: hidden; }
+.pub-hostess img, .pub-hostess-invitation img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.pub-hostess-name { margin-top: 6px; color: #e8cb82; font: 600 .72rem var(--ff-display); letter-spacing: .07em; }
+.pub-hostess-invitation {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 18px 0;
+  padding: 10px 16px;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--gothic-gold-line);
+  border-radius: var(--radius-card);
+  background: rgba(24, 19, 20, .92);
+  color: #e7dcca;
+}
+.pub-hostess-invitation img { width: 52px; height: 76px; }
+.pub-hostess-invitation strong { color: #efd080; }
+.battle-guide-art {
+  width: 100%;
+  max-width: 100%;
+  margin: 0 0 18px;
+  border: 1px solid var(--gothic-gold-line);
+  border-radius: var(--radius-card);
+  background: rgba(24, 20, 22, .92);
+}
+.battle-guide-art > summary { display:flex; align-items:center; gap:12px; min-height:72px; padding:8px 14px; list-style:none; cursor:pointer; }
+.battle-guide-art > summary::-webkit-details-marker { display:none; }
+.battle-guide-art img { width:48px; height:66px; object-fit:contain; }
+.battle-guide-art summary span:nth-child(2) { display:grid; gap:3px; }
+.battle-guide-art strong { color:#efd080; font:600 .82rem var(--ff-display); }
+.battle-guide-art small, .battle-guide-content { color:#ddd0bf; font-size:.84rem; }
+.battle-guide-chevron { margin-left:auto; color:#e7c66f; }
+.battle-guide-content { padding:0 18px 14px; line-height:1.5; }
+.battle-guide-content p { margin:8px 0 0; }
+.battle-guide-content p strong { color:#efd080; }
+.travel-status-icon { width:42px; text-align:center; }
+.travel-mode-riding { animation: travel-bob .38s ease-in-out infinite alternate; }
+.travel-progress { position:relative; height:4px; margin-right:8px; }
+.travel-progress-marker { position:absolute; left:0; top:50%; transform:translate(-50%,-50%); font-size:19px; transition:left 1s linear; filter:drop-shadow(0 2px 3px #000); }
+@keyframes travel-bob { from { transform:translateY(0) rotate(-3deg); } to { transform:translateY(-3px) rotate(3deg); } }
+.pub-travel-monitor { display:flex; align-items:center; gap:10px; margin:0 0 16px; padding:10px 14px; border:1px solid var(--gothic-gold-line); border-radius:var(--radius-control); background:rgba(24,20,22,.94); color:#e8dccb; }
+.pub-travel-monitor-icon { font-size:1.4rem; animation:travel-bob .38s ease-in-out infinite alternate; }
+.pub-travel-monitor-copy { flex:1; min-width:0; }
+.pub-travel-monitor-copy strong { display:block; color:#efd080; font-size:.78rem; }
+.pub-travel-monitor-copy span { font-size:.8rem; overflow-wrap:anywhere; }
+.pub-travel-monitor-track { height:3px; margin-top:6px; overflow:hidden; border-radius:3px; background:rgba(255,255,255,.13); }
+.pub-travel-monitor-fill { height:100%; width:0; background:linear-gradient(90deg,#a8833c,#f0d58e); transition:width 1s linear; }
+
+@media (max-width: 760px) {
+  .main-content {
+    flex: 1 1 auto !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    min-width: 0 !important;
+    overflow-x: clip;
+  }
+  .panel { min-width: 0; width: 100%; }
+  .panel { min-height: calc(100vh - 24px); padding: 12px; margin-top: 12px; border-radius: 17px; }
+  .panel-header, .event-card, .event-card *, .card, .stat-card, .pub-lobby, .pub-gate, .pub-gate-loc-card { min-width: 0; max-width: 100%; }
+  .event-card, .event-card p, .event-card h3, .event-card h4 { overflow-wrap: anywhere; }
+  .panel-header { margin-top: 0; }
+  .panel::before { border-radius: inherit; }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-card { min-width: 0; overflow: hidden; }
+  .two-col { grid-template-columns: minmax(0, 1fr); }
+  .panel-header { padding: 14px; margin-bottom: 16px; }
+  #panel-home, #panel-character, #panel-inventory { --panel-art: url("../assets/backgrounds/FOL/dashboard%20overview%20mobile.jpeg"); }
+  #panel-worlddev, #panel-quests, #panel-activity { --panel-art: url("../assets/backgrounds/FOL/guild%20archive%20mobile.jpeg"); }
+  #panel-battle { --panel-art: url("../assets/backgrounds/FOL/battle%20mobile.jpeg"); }
+  #panel-skills { --panel-art: url("../assets/backgrounds/FOL/skills%20mobile.jpeg"); }
+  #panel-profession { --panel-art: url("../assets/backgrounds/FOL/profession%20mobile.jpeg"); }
+  #panel-crafting { --panel-art: url("../assets/backgrounds/FOL/crafting%20mobile.jpeg"); }
+  #panel-shrine { --panel-art: url("../assets/backgrounds/FOL/shrine%20mobile.jpeg"); }
+  #panel-market { --panel-art: url("../assets/backgrounds/FOL/market%20mobile.jpeg"); }
+  #panel-faction { --panel-art: url("../assets/backgrounds/FOL/faction%20mobile.jpeg"); }
+  #panel-companion { --panel-art: url("../assets/backgrounds/FOL/Companion%20mobile.jpeg"); }
+  #panel-pub[data-pub-region="north"] { --panel-art: url("../assets/backgrounds/FOL/north%20pub%20mobile.jpeg"); }
+  #panel-pub[data-pub-region="west"] { --panel-art: url("../assets/backgrounds/FOL/west%20pub%20mobile.jpeg"); }
+  .pub-hostess { width: 64px; height: 96px; }
+  .pub-hostess-invitation { padding: 8px 12px; }
+}
+@supports not ((backdrop-filter: blur(1px))) {
+  .card, .stat-card, .profile-detail-card, .profile-avatar-card,
+  .event-card, .faction-quest-item, .quest-item, .crafting-card,
+  .inv-item, .profession-card, .market-item, .companion-card,
+  .battle-guide-art, .battle-guide-art > summary, .battle-guide-content { background: #211c21 !important; }
+}

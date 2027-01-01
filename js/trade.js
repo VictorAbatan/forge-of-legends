@@ -434,14 +434,7 @@ function _maybeSettle(trade, tradeId) {
 async function _recoverTrades() {
   const uid = _getUid();
   if (!uid) return;
-  const keys = [uid];
-  if (_isDeity || _getCharData()?.isDeity) keys.push('npc');
-  for (const k of keys) {
-    const snap = await getDocs(query(collection(db, 'trades'), where('settleFor', 'array-contains', k)));
-    for (const d of snap.docs) {
-      await _settleMyShare(d.id).catch(e => console.warn('[Trade] recovery failed for', d.id, e));
-    }
-  }
+  await _tradeCall('recover', {});
 }
 
 function _getIcon(name) {

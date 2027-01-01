@@ -48,11 +48,13 @@ async function _gameAction(action, data = {}) {
 // ── Module state ───────────────────────────────────────────────
 let _uid      = null;
 let _charData = null;
+let _lastPubLocationSnapshot = '';
 let _activeGameUnsub = null;
 let _activeGameId    = null;
 let _resultsUnsub    = null;
 let _lobbyGamesUnsub = null;
 let _awardedGameIds  = new Set();
+let _pubTravelInterval = null;
 let _tdCancelTimer   = null;
 let _hrCancelTimer   = null;
 let _dhCancelTimer   = null;
@@ -156,13 +158,15 @@ const PUB_LOCATIONS = {
     capitalCost: 100, capitalTime: 60,
   },
 };
-
+function _currentPubLocation() {
+  return String(_charData?.location || _charData?.kingdom || '').toLowerCase();
+}
 function _isAtPub() {
-  const loc = (_charData?.kingdom || _charData?.location || "").toLowerCase();
+  const loc = _currentPubLocation();
   return Object.values(PUB_LOCATIONS).some(p => loc.includes(p.label.toLowerCase()));
 }
 function _isAtCapitalOf(p) {
-  const loc = (_charData?.kingdom || _charData?.location || "").toLowerCase();
+  const loc = _currentPubLocation();
   return loc.includes(p.location.toLowerCase()) && !loc.includes(p.label.toLowerCase());
 }
 function _isInContinentOf(p) {
@@ -170,7 +174,7 @@ function _isInContinentOf(p) {
   if (stored && p.continent.toLowerCase().split(" ")[0]) {
     if (stored.includes(p.continent.toLowerCase().split(" ")[0])) return true;
   }
-  const loc = (_charData?.kingdom || _charData?.location || "").toLowerCase();
+  const loc = _currentPubLocation();
   const KEYWORDS = {
     frostveil: ["frostspire","whitecrest","icerun","paleglow","mistveil","frostfang","sheen lake","misty hollow","dark cathedral","wisteria","silver lake","hobbit cave","arctic willow","dream river","suldan mine","shrine of secrets","aurora basin","forgotten estuary"],
     verdantis: ["solmere","sunpetal","basil","riverend","verdance","whispering forest","golden plains","element valley","defiled sanctum","asahi valley","moss stream","argent grotto","golden river","shiny cavern","purgatory","temple of verdict","heart garden","valley of overflowing"],
@@ -178,7 +182,7 @@ function _isInContinentOf(p) {
   return (KEYWORDS[p.continentId] || []).some(kw => loc.includes(kw));
 }
 function _getCurrentPub() {
-  const loc = (_charData?.kingdom || _charData?.location || "").toLowerCase();
+  const loc = _currentPubLocation();
   return Object.values(PUB_LOCATIONS).find(p => loc.includes(p.label.toLowerCase())) || null;
 }
 
@@ -232,9 +236,23 @@ const PUB_GAMES = [
 export function initPubSystem(uid, charData) {
   _uid      = uid;
   _charData = charData;
+  _lastPubLocationSnapshot = [_charData?.kingdom, _charData?.location, _charData?.continent].map(v => String(v || '').trim().toLowerCase()).join('|');
 }
 export function updatePubCharData(charData) {
+  const nextLocation = [charData?.kingdom, charData?.location, charData?.continent].map(v => String(v || '').trim().toLowerCase()).join('|');
+  const locationChanged = _lastPubLocationSnapshot !== nextLocation;
+  _lastPubLocationSnapshot = nextLocation;
   _charData = charData;
+  _syncPubTravelMonitor();
+  const pubPanel = document.getElementById('panel-pub');
+  if (locationChanged && _isAtPub()) {
+    // Arrival at either tavern should take the player straight into its lobby,
+    // including when the character object was updated in place by Firestore.
+    if (typeof window.switchPanel === 'function') window.switchPanel('pub');
+    else window.renderPubPanel?.();
+  } else if (locationChanged && pubPanel?.classList.contains('active')) {
+    window.renderPubPanel?.();
+  }
 }
 window.initPubSystem     = initPubSystem;
 window.updatePubCharData = updatePubCharData;
@@ -292,13 +310,13 @@ function _renderPubGate(panel) {
     } else if (inContinent) {
       statusHtml = `<div class="pub-gate-status near">📍 You are in the ${p.continent}</div>`;
       actionHtml = `
-        <button class="pub-gate-action-btn" onclick="window.openTravelModal?.('${p.capitalDest}','${p.continent}',20,30)">
+        <button class="pub-gate-action-btn" onclick="window._pubOpenTravelModal?.('${p.capitalDest}','${p.continent}',20,30)">
           TRAVEL TO ${p.location.toUpperCase()} — 20 💰 · 30s
         </button>`;
     } else {
       statusHtml = `<div class="pub-gate-status far">🌍 ${p.continent}</div>`;
       actionHtml = `<div class="pub-gate-hint">Travel to the ${p.continent} first, then find ${p.location}.</div>
-        <button class="pub-gate-action-btn secondary" onclick="window.openTravelModal?.('${p.capitalDest}','${p.continent}',${p.capitalCost},${p.capitalTime})">
+        <button class="pub-gate-action-btn secondary" onclick="window._pubOpenTravelModal?.('${p.capitalDest}','${p.continent}',${p.capitalCost},${p.capitalTime})">
           TRAVEL THERE — ${p.capitalCost} 💰 · ${p.capitalTime}s
         </button>`;
     }
@@ -318,9 +336,86 @@ function _renderPubGate(panel) {
       <div class="pub-gate-icon">🍺</div>
       <div class="pub-gate-title">THE GOLDEN FLAGON</div>
       <div class="pub-gate-desc">The pub is only open to those who've made the journey. Find your nearest tavern in a capital city.</div>
+      <div id="pub-travel-monitor-slot">${_travelMonitorHtml()}</div>
       <div class="pub-gate-locations">${cards}</div>
     </div>`;
+  _startPubTravelMonitor();
 }
+
+function _travelMonitorHtml() {
+  const arrival = _charData?.travelingUntil?.toDate?.() || (_charData?.travelingUntil ? new Date(_charData.travelingUntil) : null);
+  if (!arrival || !Number.isFinite(arrival.getTime()) || arrival <= new Date()) return '';
+  return `<div class="pub-travel-monitor" id="pub-travel-monitor" role="status">
+    <div class="pub-travel-monitor-icon" id="pub-travel-icon">🚶</div>
+    <div class="pub-travel-monitor-copy"><strong id="pub-travel-title">Journey in progress</strong><span id="pub-travel-destination"></span>
+      <div class="pub-travel-monitor-track"><div class="pub-travel-monitor-fill" id="pub-travel-fill"></div></div>
+    </div><span id="pub-travel-countdown"></span>
+  </div>`;
+}
+
+function _syncPubTravelMonitor() {
+  const slot = document.getElementById('pub-travel-monitor-slot');
+  if (!slot) return;
+  slot.innerHTML = _travelMonitorHtml();
+  _startPubTravelMonitor();
+}
+
+function _startPubTravelMonitor() {
+  clearInterval(_pubTravelInterval);
+  const tick = () => {
+    const monitor = document.getElementById('pub-travel-monitor');
+    if (!monitor) { clearInterval(_pubTravelInterval); return; }
+    const arrival = _charData?.travelingUntil?.toDate?.() || new Date(_charData?.travelingUntil || 0);
+    const arrivalMs = arrival.getTime();
+    if (!Number.isFinite(arrivalMs)) { monitor.remove(); clearInterval(_pubTravelInterval); return; }
+    const remaining = Math.max(0, arrivalMs - Date.now());
+    const total = Math.max(1000, Number(_charData?.travelDurationSeconds || Math.ceil(remaining / 1000)) * 1000);
+    const started = _charData?.travelStartedAt?.toDate?.() || (_charData?.travelStartedAt ? new Date(_charData.travelStartedAt) : null);
+    const progress = started ? Math.max(0, Math.min(1, (Date.now() - started.getTime()) / total)) : Math.max(0, Math.min(1, 1 - remaining / total));
+    const riding = total >= 30000;
+    const icon = document.getElementById('pub-travel-icon');
+    const dest = document.getElementById('pub-travel-destination');
+    const title = document.getElementById('pub-travel-title');
+    const fill = document.getElementById('pub-travel-fill');
+    const countdown = document.getElementById('pub-travel-countdown');
+    if (icon) icon.textContent = riding ? '🐎' : '🚶';
+    if (dest) dest.textContent = `Traveling to ${_charData?.travelDest || 'your destination'}`;
+    if (title) title.textContent = riding ? 'Horseback journey' : 'Trekking journey';
+    if (fill) fill.style.width = `${progress * 100}%`;
+    if (remaining <= 0) {
+      if (title) title.textContent = 'Arriving…';
+      if (dest) dest.textContent = `Completing your arrival at ${_charData?.travelDest || 'your destination'}`;
+      if (countdown) countdown.textContent = '';
+      if (fill) fill.style.width = '100%';
+      clearInterval(_pubTravelInterval);
+      return;
+    }
+    if (countdown) countdown.textContent = `${Math.ceil(remaining / 1000)}s`;
+  };
+  if (document.getElementById('pub-travel-monitor')) { tick(); _pubTravelInterval = setInterval(tick, 1000); }
+}
+
+window._pubOpenTravelModal = async function(dest, continent, cost, seconds) {
+  const cachedLocation = String(_charData?.location || _charData?.kingdom || '').trim();
+  try {
+    if (typeof window.refreshCharData !== 'function' || !(await window.refreshCharData())) {
+      window.showToast?.('Could not verify your current location. Please try again.', 'error');
+      return;
+    }
+  } catch (err) {
+    window.showToast?.('Could not refresh your location. Please try again.', 'error');
+    return;
+  }
+  const latest = window._charData || _charData;
+  updatePubCharData(latest);
+  const currentLocation = String(latest?.location || latest?.kingdom || '').trim();
+  if (cachedLocation.toLowerCase() !== currentLocation.toLowerCase()) {
+    window.renderPubPanel?.();
+    window.showToast?.(`Your current location is ${currentLocation || 'unknown'}; the pub options have been updated.`, 'info');
+    return;
+  }
+  window.openTravelModal?.(dest, continent, cost, seconds);
+};
 
 window._pubTravelTo = function(travelId, continent) {
   if ((_charData || window._charData)?.isDead) {
@@ -328,7 +423,7 @@ window._pubTravelTo = function(travelId, continent) {
     return;
   }
   if (typeof window.openTravelModal === 'function') {
-    window.openTravelModal(travelId, continent, 10, 10);
+    window._pubOpenTravelModal?.(travelId, continent, 10, 10);
   } else if (typeof window._startTravel === 'function') {
     window._startTravel({ dest: travelId, continent, cost: 10, seconds: 10 });
     if (typeof window.switchPanel === 'function') window.switchPanel('map');
@@ -681,14 +776,29 @@ window._togglePubManual = function() {
 // ── Main pub view ─────────────────────────────────────────────
 function _renderPubMain(panel, pub) {
   const quote = BARKEEP_LINES[Math.floor(Date.now() / 60000) % BARKEEP_LINES.length];
+  const north = pub.continentId === 'frostveil';
+  const hostess = north ? {
+    name: 'Runa',
+    welcome: '../assets/art/characters/welcoming%20runa.png',
+    invitation: '../assets/art/characters/tempting%20runa.png',
+  } : {
+    name: 'Seraphine',
+    welcome: '../assets/art/characters/welcoming%20seraphine.png',
+    invitation: '../assets/art/characters/tempting%20serpahine.png',
+  };
+  panel.dataset.pubRegion = north ? 'north' : 'west';
 
   panel.innerHTML = `
     <div id="pub-lobby" class="pub-lobby">
+      <div id="pub-travel-monitor-slot">${_travelMonitorHtml()}</div>
       <div class="pub-header-inner">
-        <div class="pub-barkeep-portrait">🍻</div>
+        <div class="pub-hostess" aria-label="${hostess.name}, hostess">
+          <img src="${hostess.welcome}" alt="${hostess.name}, welcoming guests" width="112" height="168" loading="lazy" />
+        </div>
         <div class="pub-header-text">
           <h2>${pub.label}</h2>
           <div class="pub-tagline">A place for games, gold, and glory.</div>
+          <div class="pub-hostess-name">${hostess.name} welcomes you</div>
         </div>
         <div class="pub-location-badge">
           <span class="pub-loc-name">${pub.location}</span>
@@ -705,6 +815,11 @@ function _renderPubMain(panel, pub) {
       </div>
 
       ${_buildPubManualHtml()}
+
+      <div class="pub-hostess-invitation">
+        <img src="${hostess.invitation}" alt="${hostess.name} invites you to the tables" width="90" height="135" loading="lazy" />
+        <span><strong>${hostess.name}</strong> · table invitation</span>
+      </div>
 
       <div class="pub-tables-grid" id="pub-tables-grid">
         ${PUB_GAMES.map(g => `
@@ -729,6 +844,7 @@ function _renderPubMain(panel, pub) {
 
   _listenForRecentResults();
   _checkLiveGames();
+  _syncPubTravelMonitor();
 }
 
 function _listenForRecentResults() {

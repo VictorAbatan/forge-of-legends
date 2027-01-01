@@ -3224,7 +3224,7 @@ async function startTravel({ dest, continent, cost, seconds }) {
   }
 
   // Same location check
-  if ((_charData?.kingdom || _charData?.location) === dest) {
+  if ((_charData?.location || _charData?.kingdom) === dest) {
     errEl.textContent = "You're already there."; return;
   }
 
@@ -3242,6 +3242,9 @@ async function startTravel({ dest, continent, cost, seconds }) {
       _charData.travelingUntil = { toDate: () => arrivalTime };
       _charData.travelDest = _tr.dest || dest;
       _charData.travelContinent = _tr.continent || continent;
+      _charData.travelStartedAt = new Date(_tr.startedAtMs || Date.now());
+      _charData.travelDurationSeconds = Number(_tr.seconds || travelSeconds);
+      window.updatePubCharData?.(_charData);
     }
     set("stat-gold", newGold);
     set("s-gold",    newGold);
@@ -3263,11 +3266,15 @@ function startTravelCountdown(arrivalDate, dest) {
   const timerEl  = document.getElementById("travel-timer-display");
   const progEl   = document.getElementById("travel-progress-fill");
   const destEl   = document.getElementById("travel-dest-name");
+  const modeEl   = document.getElementById("travel-mode-icon");
+  const markerEl = document.getElementById("travel-progress-marker");
 
   statusEl.classList.add("active");
   if (destEl) destEl.textContent = dest;
 
-  const totalMs = arrivalDate - Date.now();
+  const totalMs = Math.max(1000, Number(_charData?.travelDurationSeconds || Math.ceil((arrivalDate - Date.now()) / 1000)) * 1000);
+  const startedAtValue = _charData?.travelStartedAt?.toDate?.() || _charData?.travelStartedAt;
+  const startedAtMs = startedAtValue ? new Date(startedAtValue).getTime() : null;
 
   clearInterval(_travelInterval);
   _travelInterval = setInterval(async () => {
@@ -3280,9 +3287,13 @@ function startTravelCountdown(arrivalDate, dest) {
       return;
     }
     const secs = Math.ceil(remaining / 1000);
+    const progress = Math.max(0, Math.min(1, startedAtMs ? (Date.now() - startedAtMs) / totalMs : 1 - remaining / totalMs));
+    const riding = totalMs >= 30000;
+    if (modeEl) { modeEl.textContent = riding ? '🐎' : '🚶'; modeEl.classList.toggle('travel-mode-riding', riding); }
+    if (markerEl) { markerEl.textContent = riding ? '🐎' : '🚶'; markerEl.classList.toggle('travel-mode-riding', riding); markerEl.style.left = `${progress * 100}%`; }
     const mins = Math.floor(secs / 60);
     timerEl.textContent = mins > 0 ? `${mins}m ${secs%60}s` : `${secs}s`;
-    if (progEl) progEl.style.width = Math.min(100,(1 - remaining/totalMs)*100) + "%";
+    if (progEl) progEl.style.width = `${progress * 100}%`;
   }, 1000);
 }
 
@@ -3307,7 +3318,12 @@ async function _completeTravelArrival() {
     _charData.location = dest; _charData.kingdom = dest;
     if (cont) _charData.continent = cont;
     _charData.travelingUntil = null;
+    _charData.travelStartedAt = null;
+    _charData.travelDurationSeconds = null;
+    _charData.travelDest = null;
+    _charData.travelContinent = null;
   }
+  window.updatePubCharData?.(_charData);
   const shortLoc = (dest || '').split('—')[0].trim() || dest;
   try { _syncAllDisplays(_charData); set("chat-loc-name", dest); } catch (e) { console.warn(e); }
   try { updateZoneLocks(); } catch (e) { console.warn(e); }
@@ -3315,6 +3331,14 @@ async function _completeTravelArrival() {
   logActivity('🗺️', `<b>Arrived at ${shortLoc}.</b> You completed your journey.`, '#5b9fe0');
   // Map and travel buttons first: the explore-event pop-up below can wait for a tap.
   try { window._onTravelArrival?.(dest); window._mapTravelChanged?.(); } catch (e) { console.warn(e); }
+  const arrivedAtPub = Object.values(window.PUB_LOCATIONS || {}).some(pub =>
+    String(dest || '').toLowerCase().includes(String(pub.label || '').toLowerCase()));
+  if (arrivedAtPub) {
+    try {
+      if (typeof window.switchPanel === 'function') window.switchPanel('pub');
+      else window.renderPubPanel?.();
+    } catch (e) { console.warn('[pub arrival panel]', e); }
+  }
   try { await _showExploreEvent(ar?.event); } catch (e) { console.warn('[explore event]', e); }
   try { await _incrementQuest("location", dest); } catch (e) { console.warn('[quest]', e); }
   try {
@@ -9541,7 +9565,7 @@ function _syncAllDisplays(c) {
 }
 
 async function refreshCharData() {
-  if (!_uid) return;
+  if (!_uid) return false;
   try {
     const snap = await getDocFromServer(doc(db, 'characters', _uid));
     if (snap.exists()) {
@@ -9572,8 +9596,10 @@ async function refreshCharData() {
       if (companionPanel && companionPanel.classList.contains('active')) {
         window.renderCompanionPanel?.();
       }
+      return true;
     }
-  } catch(e) { console.error(e); }
+    return false;
+  } catch(e) { console.error(e); return false; }
 }
 
 // ═══════════════════════════════════════════════════
@@ -9633,9 +9659,9 @@ function _renderRegenInCrafting() {
     <tr style="border-top:1px solid var(--border)">
       <td style="padding-top:8px;color:var(--gold);font-family:var(--font-mono);font-size:0.6rem;letter-spacing:0.06em">PASSIVE REGEN</td>
       <td style="padding-top:8px">
-        <span style="color:#e05555">❤️ +${_REGEN_HP_PER_MIN} HP</span>
+        <span style="color:#e05555">❤️ +10 HP</span>
         <span style="color:var(--ash);margin:0 4px">/</span>
-        <span style="color:#5b9fe0">💠 +${_REGEN_MANA_PER_MIN} Mana</span>
+        <span style="color:#5b9fe0">💠 +5 Mana</span>
         <span style="color:var(--ash);font-size:0.7rem;margin-left:4px">per min</span>
       </td>
     </tr>

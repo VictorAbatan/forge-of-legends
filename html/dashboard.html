@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="../css/duel.css"/>
 <link rel="stylesheet" href="../css/trade.css"/>
 <link rel="stylesheet" href="../css/pub.css"/>
+<link rel="stylesheet" href="../css/enchanted-dashboard.css"/>
 <style>
 /* ── Mobile touch: eliminate 300ms double-tap delay on all buttons ─────────── */
 button,
@@ -669,11 +670,11 @@ button,
 
       <!-- Travel status bar -->
       <div class="travel-status" id="travel-status">
-        <div class="travel-status-icon">🚶</div>
+        <div class="travel-status-icon" id="travel-mode-icon" aria-hidden="true">🚶</div>
         <div class="travel-status-info">
           <div class="travel-status-label">Currently Traveling To</div>
           <div class="travel-status-dest" id="travel-dest-name">—</div>
-          <div class="travel-progress"><div class="travel-progress-fill" id="travel-progress-fill" style="width:0%"></div></div>
+          <div class="travel-progress"><div class="travel-progress-fill" id="travel-progress-fill" style="width:0%"></div><span class="travel-progress-marker" id="travel-progress-marker" aria-hidden="true">🚶</span></div>
         </div>
         <div class="travel-timer" id="travel-timer-display">—</div>
       </div>
@@ -1055,6 +1056,19 @@ button,
           <button class="btn-secondary" id="btn-mode-boss" onclick="window.setBattleMode('boss')">Boss Raid</button>
         </div>
       </div>
+
+      <details class="battle-guide-art">
+        <summary aria-label="Open battle guide">
+          <img src="../assets/art/characters/master%20knight.png" alt="" width="72" height="108" loading="lazy" />
+          <span><strong>Battle Guide</strong><small>How to choose an encounter</small></span>
+          <span class="battle-guide-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="battle-guide-content">
+          <p><strong>Farming:</strong> choose a zone to find regular monsters and earn experience and drops.</p>
+          <p><strong>Boss Raid:</strong> select a boss when you are ready for a tougher fight with larger rewards.</p>
+          <p>Check your HP and mana before entering. Set your battle stance and any available skills in the battle controls. If you are low on health, leave the encounter and recover first.</p>
+        </div>
+      </details>
 
       <!-- Encounter popup -->
       <div id="encounter-popup" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:9999;align-items:center;justify-content:center;">
@@ -1961,7 +1975,8 @@ button,
     if (name === 'map')     { positionPlayerPin(); initMapInteraction(); }
     if (name === 'battle' && window._battleMode !== 'boss')  window._refreshFarmingZones?.();
     if (name === 'pub')     window.renderPubPanel?.();
-    window._onPanelSwitch?.(name);
+    try { window._onPanelSwitch?.(name); }
+    catch (err) { console.error('[PANEL] panel initialization failed:', err); }
     closeNav();
 
     // Register this navigation in browser history unless we're already

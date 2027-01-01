@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Character Profile Migration — Forge of Legends</title>
+  <link rel="stylesheet" href="../css/global.css">
+  <style>
+    body{min-height:100vh;display:grid;place-items:center;padding:24px;background:#111;color:#eee;font-family:Georgia,serif}
+    main{width:min(620px,100%);padding:28px;border:1px solid #705b2b;border-radius:12px;background:#201c16}
+    h1{color:#e6bf55;margin-top:0}p{line-height:1.55}.muted{color:#b9ad94}button{padding:12px 18px;background:#c39b35;border:0;border-radius:6px;font-weight:bold;cursor:pointer}button:disabled{opacity:.5;cursor:wait}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#141210;padding:14px;border-radius:6px;min-height:48px}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Character Profile Migration</h1>
+    <p>This one-time operation creates public display profiles for existing characters. It does not change characters, levels, inventory or coins.</p>
+    <p id="account" class="muted">Checking signed-in account…</p>
+    <button id="run" disabled>Sign in first</button>
+    <pre id="result" aria-live="polite">Waiting for account check.</pre>
+  </main>
+  <script type="module">
+    import { auth, db } from "../firebase/firebase.js";
+    import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+    import { doc, getDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+    import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
+    const account=document.getElementById("account"), button=document.getElementById("run"), result=document.getElementById("result");
+    let allowed=false;
+    onAuthStateChanged(auth, async user=>{
+      allowed=false; button.disabled=true;
+      if(!user){account.textContent="Signed out. Sign in with the deity account when you run the migration.";button.textContent="Sign in as deity and migrate";button.disabled=false;return;}
+      try{
+        const snap=await getDoc(doc(db,"users",user.uid));
+        allowed=user.emailVerified && snap.exists() && snap.data().role==="deity";
+        account.textContent=allowed?`Verified deity account: ${user.email||user.uid}`:`Signed in, but this account is not a verified deity. Sign out and use the verified deity account.`;
+        button.textContent=allowed?"Run profile migration":"Sign out";button.disabled=false;
+      }catch(e){account.textContent="Could not verify this account: "+e.message;button.textContent="Retry account check";button.disabled=false;}
+    });
+    button.addEventListener("click",async()=>{
+      if(!auth.currentUser){
+        const email=prompt("Verified deity account email");if(!email)return;
+        const password=prompt("Password for this account");if(!password)return;
+        button.disabled=true;result.textContent="Signing in…";
+        try{await signInWithEmailAndPassword(auth,email,password);}catch(e){result.textContent="Sign-in failed: "+e.message;button.disabled=false;}return;
+      }
+      if(!allowed){await signOut(auth);return;}
+      button.disabled=true;result.textContent="Migration running… keep this page open.";
+      try{
+        const call=httpsCallable(getFunctions(auth.app,"europe-west1"),"backfillPublicCharacterProfiles");
+        let cursor=null,total=0;
+        do{const response=await call({cursor});total+=Number(response.data.processed)||0;cursor=response.data.nextCursor||null;result.textContent=`Processed ${total} existing characters…`;}while(cursor);
+        result.textContent=`Migration complete. Processed ${total} existing characters.`;
+        button.textContent="Migration complete";
+      }catch(e){result.textContent=`Migration failed (${e.code||"error"}): ${e.message}`;button.disabled=false;}
+    });
+  </script>
+</body>
+</html>

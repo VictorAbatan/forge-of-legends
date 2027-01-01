@@ -54,6 +54,43 @@ setTimeout(async () => {
     checks.duelSnapshot = duelCard.textContent.includes("Guide") && duelCard.textContent.includes("Round 2");
     checks.duelSnapshotReadOnly = !duelCard.querySelector(".duel-action-panel");
     duelCard.remove();
+    window.switchPanel("character");
+    checks.characterPanelSwitch = document.getElementById("panel-character")?.classList.contains("active") === true;
+    Object.assign(window._charData, { travelingUntil: new Date(Date.now() + 60000), travelStartedAt: new Date(), travelDurationSeconds: 60, travelDest: "Solmere" });
+    window.updatePubCharData(window._charData);
+    window.switchPanel("pub");
+    checks.pubTravelMonitorImmediate = document.getElementById("pub-travel-monitor")?.textContent.includes("Horseback journey") === true
+      && document.getElementById("pub-travel-countdown")?.textContent !== "0s";
+    Object.assign(window._charData, { travelingUntil: null, travelStartedAt: null, travelDurationSeconds: null, travelDest: null });
+    window.updatePubCharData(window._charData);
+    checks.pubTravelMonitorClears = !document.getElementById("pub-travel-monitor");
+    checks.pubDestinationMapping = window.PUB_LOCATIONS?.northern?.travelId === "The Frosty Flagon — Frostspire"
+      && window.PUB_LOCATIONS?.western?.travelId === "The Sunken Cask — Solmere"
+      && typeof window._pubOpenTravelModal === "function";
+    const originalOpenTravelModal = window.openTravelModal;
+    let staleRouteModalOpened = false;
+    window.openTravelModal = () => { staleRouteModalOpened = true; };
+    window._charData = { ...window._charData, kingdom: "Frostspire", location: "Frostspire" };
+    window.updatePubCharData(window._charData);
+    await window._pubOpenTravelModal("The Frosty Flagon — Frostspire", "Northern Continent", 10, 10);
+    checks.pubTravelRefreshesStaleLocation = !staleRouteModalOpened && window._charData?.kingdom === "Solmere";
+    window.openTravelModal = originalOpenTravelModal;
+    window.switchPanel("worlddev");
+    const originalPanelHook = window._onPanelSwitch;
+    window._onPanelSwitch = () => {};
+    window._charData = { ...window._charData, kingdom: "Frostspire", location: "The Frosty Flagon — Frostspire" };
+    window.updatePubCharData(window._charData);
+    checks.pubArrivalOpensLobbyLive = document.getElementById("panel-pub")?.classList.contains("active") === true
+      && document.getElementById("panel-pub")?.textContent.includes("Barkeep Rowan") === true;
+    window.switchPanel("worlddev");
+    window._charData = { ...window._charData, kingdom: "Frostspire", location: "The Sunken Cask — Solmere", continent: "Western Continent" };
+    window.updatePubCharData(window._charData);
+    checks.westernPubArrivalOpensLobbyLive = document.getElementById("panel-pub")?.classList.contains("active") === true
+      && document.getElementById("panel-pub")?.textContent.includes("The Sunken Cask") === true
+      && document.getElementById("panel-pub")?.textContent.includes("Barkeep Rowan") === true;
+    window._onPanelSwitch = originalPanelHook;
+    window.switchPanel("worlddev");
+    checks.worlddevPanelSwitch = document.getElementById("panel-worlddev")?.classList.contains("active") === true;
 
   } catch (e) { window.__smokeErrors.push(String(e)); }
   const out = document.createElement("pre");
@@ -61,7 +98,13 @@ setTimeout(async () => {
   const navigation = performance.getEntriesByType("navigation")[0];
   const metrics = {
     domContentLoadedMs: navigation ? Math.round(navigation.domContentLoadedEventEnd) : null,
-    localResourceCount: performance.getEntriesByType("resource").filter(r => r.name.startsWith(location.origin)).length
+    localResourceCount: performance.getEntriesByType("resource").filter(r => r.name.startsWith(location.origin)).length,
+    viewport: [innerWidth, innerHeight],
+    mainWidth: document.querySelector(".main-content")?.getBoundingClientRect().width,
+    statGridWidth: document.querySelector("#panel-home .stat-grid")?.getBoundingClientRect().width,
+    firstStatWidth: document.querySelector("#panel-home .stat-card")?.getBoundingClientRect().width,
+    horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
+    characterGuideAbsent: !document.querySelector(".maerwen-guide, .hero-maerwen, .auth-maerwen, .create-maerwen")
   };
   out.textContent = JSON.stringify({ checks, metrics, errors: window.__smokeErrors });
   document.body.appendChild(out);
@@ -86,7 +129,7 @@ server.listen(0, "127.0.0.1", async () => {
   try {
     const { stdout } = await promisify(execFile)(chrome, [
       "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
-      "--user-data-dir=" + profile, "--virtual-time-budget=5000", "--dump-dom",
+      "--user-data-dir=" + profile, "--window-size=504,844", "--virtual-time-budget=5000", "--dump-dom",
       "http://127.0.0.1:" + server.address().port + "/html/dashboard.html",
     ], { timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
     const match = stdout.match(/<pre id="local-smoke-result">([^<]+)<\/pre>/);
@@ -94,8 +137,24 @@ server.listen(0, "127.0.0.1", async () => {
     const report = JSON.parse(match[1].replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">"));
     console.log(JSON.stringify(report, null, 2));
     if (Object.values(report.checks).some(v => !v) || report.errors.length) process.exitCode = 1;
+    if (process.argv.includes("--visual-checkpoint")) {
+      const checkpointDir = path.join(root, "artifacts", "phase-1");
+      fs.mkdirSync(checkpointDir, { recursive: true });
+      const url = "http://127.0.0.1:" + server.address().port + "/html/dashboard.html";
+      const captures = [];
+      for (const [name, width, height] of [["dashboard-desktop.png", 1440, 1000], ["dashboard-mobile.png", 504, 844]]) {
+        const target = path.join(checkpointDir, name);
+        await promisify(execFile)(chrome, [
+          "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
+          "--hide-scrollbars", "--force-device-scale-factor=1", "--window-size=" + width + "," + height,
+          "--virtual-time-budget=5000", "--screenshot=" + target, "--user-data-dir=" + path.join(profile, name), url,
+        ], { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+        captures.push({ name, width, height, bytes: fs.statSync(target).size });
+      }
+      console.log(JSON.stringify({ visualCheckpoints: captures }, null, 2));
+    }
   } catch (err) {
-    console.error(err.message); process.exitCode = 1;
+    console.error(err.message, err.stderr ? err.stderr.toString() : ""); process.exitCode = 1;
   } finally {
     server.close();
     try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}

@@ -1,0 +1,84 @@
+/* Enchanted Gothic entry screens: landing, authentication and character creation. */
+:root {
+  --gothic-radius-small: 10px;
+  --gothic-radius-card: 16px;
+  --gothic-radius-panel: 22px;
+  --gothic-surface: rgba(27, 23, 27, .92);
+}
+
+.landing-bg {
+  background-image: linear-gradient(180deg, rgba(13, 11, 15, .35), rgba(16, 13, 17, .55)), url("../assets/backgrounds/FOL/landing%20page%20pc.jpeg") !important;
+  background-size: cover !important;
+  background-position: center 47% !important;
+}
+.auth-bg {
+  background-image: linear-gradient(110deg, rgba(13, 11, 15, .62), rgba(17, 13, 19, .77)), url("../assets/backgrounds/FOL/landing%20page%20pc.jpeg") !important;
+  background-size: cover !important;
+  background-position: center 47% !important;
+  animation: none !important;
+}
+.create-page::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background-image: linear-gradient(180deg, rgba(17, 13, 18, .55), rgba(17, 13, 18, .85)), url("../assets/backgrounds/FOL/character%20creation%20pc.jpeg");
+  background-size: cover;
+  background-position: center;
+}
+
+.auth-content, .create-container > * {
+  border-color: rgba(213, 177, 96, .35);
+}
+.auth-form, .create-card, .create-section, .creation-panel {
+  border-radius: var(--gothic-radius-panel);
+  background: var(--gothic-surface);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.landing-nav { background: linear-gradient(to bottom, rgba(17, 13, 18, .94), rgba(17, 13, 18, .12)); }
+.nav-cta, .btn-outline { border-radius: 12px; }
+.hero-content { z-index: 2; }
+
+.auth-content, .auth-form, .field-group, .input-wrap { min-width: 0; }
+.auth-content { width: min(100%, 520px); }
+.auth-form { width: 100%; box-sizing: border-box; }
+.auth-right { box-sizing: border-box; }
+.auth-back, .auth-tabs, .auth-form > * { max-width: 100%; box-sizing: border-box; }
+.auth-form .field-input, .auth-form .input-wrap { width: 100%; max-width: 100%; box-sizing: border-box; }
+.auth-form .input-wrap .field-input { padding-right: 46px; }
+.role-select { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.role-card { min-width: 0; overflow-wrap: anywhere; }
+.auth-divider { display: flex; align-items: center; gap: 12px; margin: 16px 0 12px; color: #b6a98f; }
+.auth-divider::before, .auth-divider::after { content: ""; height: 1px; flex: 1; background: rgba(213,177,96,.28); }
+.auth-google-btn { width: 100%; min-height: 48px; display: flex; align-items: center; justify-content: center; gap: 12px; margin: 0 0 12px; border: 1px solid rgba(213,177,96,.42); border-radius: 12px; background: rgba(28,24,29,.92); color: #f2e7d6; font: 600 .78rem var(--font-mono, monospace); letter-spacing: .08em; cursor: pointer; }
+.auth-google-btn:hover { background: rgba(213,177,96,.12); border-color: rgba(213,177,96,.72); }
+.auth-google-btn span { font: 700 1.05rem Arial, sans-serif; color: #e8c86f; }
+.auth-google-btn:disabled { opacity: .65; cursor: wait; }
+
+@media (max-width: 760px) {
+  .landing-bg {
+    background-image: linear-gradient(180deg, rgba(13, 11, 15, .28), rgba(16, 13, 17, .62)), url("../assets/backgrounds/FOL/landing%20page%20mobile.jpeg") !important;
+    background-position: center 38% !important;
+  }
+  .auth-bg {
+    background-image: linear-gradient(110deg, rgba(13, 11, 15, .6), rgba(17, 13, 19, .78)), url("../assets/backgrounds/FOL/landing%20page%20mobile.jpeg") !important;
+    background-position: center 38% !important;
+  }
+  .create-page::before {
+    background-image: linear-gradient(180deg, rgba(17, 13, 18, .47), rgba(17, 13, 18, .83)), url("../assets/backgrounds/FOL/character%20creation%20mobile.jpeg");
+    background-position: center;
+  }
+  .auth-page { width: 100%; min-width: 0; }
+  .auth-right { width: 100%; min-width: 0; padding: 24px 16px 40px; }
+  .auth-content { width: 100%; max-width: 520px; }
+  .auth-tabs { width: 100%; }
+  .auth-tab { min-width: 0; padding-inline: 10px; }
+  .auth-form { padding: 20px 16px; }
+  .role-card { padding: 12px 8px; }
+}
+
+@supports not ((backdrop-filter: blur(1px))) {
+  .auth-form, .create-card, .create-section, .creation-panel { background: #211c21; }
+}

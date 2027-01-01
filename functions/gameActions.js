@@ -191,11 +191,12 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
       if ((c.kingdom || c.location) === route.dest) throw fail("failed-precondition", "You're already there.");
       const g = gold(c);
       if (g < cost) throw fail("failed-precondition", `Not enough gold. You have ${g} coins.`);
-      const arrivalMs = now() + seconds * 1000;
-      const upd = { travelingUntil: new Date(arrivalMs), travelDest: route.dest, travelContinent: route.continent };
+      const startedAtMs = now();
+      const arrivalMs = startedAtMs + seconds * 1000;
+      const upd = { travelingUntil: new Date(arrivalMs), travelStartedAt: new Date(startedAtMs), travelDurationSeconds: seconds, travelDest: route.dest, travelContinent: route.continent };
       if (cost > 0) upd.gold = g - cost;
       tx.update(ref, upd);
-      return { gold: g - cost, arrivalMs, cost, seconds, dest: route.dest, continent: route.continent };
+      return { gold: g - cost, arrivalMs, startedAtMs, cost, seconds, dest: route.dest, continent: route.continent };
     });
   }
 
@@ -207,7 +208,7 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
       if (tu.getTime() > now() + 3000) throw fail("failed-precondition", "You have not arrived yet.");
       const upd = {
         location: c.travelDest, kingdom: c.travelDest, continent: c.travelContinent || c.continent || "",
-        travelingUntil: null, travelDest: null,
+        travelingUntil: null, travelStartedAt: null, travelDurationSeconds: null, travelDest: null,
       };
       let g = gold(c);
       let inventory = c.inventory || [];
