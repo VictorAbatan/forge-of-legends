@@ -42,7 +42,7 @@ window.createParty = async function() {
     _partyState.id = _pr.party.id;
     _partyState.party = { ..._pr.party, createdAt: new Date() };
     subscribeParty(_partyState.id);
-    window.showToast('Party created! Share code: ' + code, 'success');
+    window.showToast('Your company is formed. Share code: ' + code, 'success');
     window._raidState = 'party';
     window.showBossSelect();
   } catch(e) {
@@ -68,7 +68,7 @@ window.joinParty = async function(code) {
     const joined = await gameAction('partyJoin', { code: found.code });
     _partyState.id = joined.partyId;
     subscribeParty(_partyState.id);
-    window.showToast('Joined party!', 'success');
+    window.showToast('You have joined the company. Stand with your companions.', 'success');
     window._raidState = 'party'; window.showBossSelect();
   } catch(e) {
     window.showToast('Failed to join party. Try again.', 'error');
@@ -88,7 +88,7 @@ window.enterParty = async function() {
     _partyState.id = found.id;
     subscribeParty(_partyState.id);
     window._raidState = 'party'; window.showBossSelect();
-    window.showToast('Entered party.', 'info');
+    window.showToast('You have returned to your company.', 'info');
   } catch(e) {
     window.showToast('Failed to enter party. Try again.', 'error');
     window._raidState = 'init'; window.showBossSelect();
@@ -110,7 +110,7 @@ window.leaveParty = async function() {
     await gameAction('partyLeave', { partyId: _partyState.id, newLeaderUid: chosen.uid });
     _partyState.id = null; _partyState.party = null;
     if (_partyState.unsub) _partyState.unsub();
-    window.showToast(`Left party. ${chosen.name} is the new leader.`, 'info');
+    window.showToast(`You left the company; ${chosen.name} now leads it.`, 'info');
     window.renderPartyUI();
     return;
   }
@@ -122,7 +122,7 @@ window.leaveParty = async function() {
   await gameAction('partyLeave', { partyId: _partyState.id });
   _partyState.id = null; _partyState.party = null;
   if (_partyState.unsub) _partyState.unsub();
-  window.showToast('Left party.', 'info');
+  window.showToast('You have left the company.', 'info');
   window.renderPartyUI();
 };
 

@@ -49,6 +49,10 @@ async function _gameAction(action, data = {}) {
 let _uid      = null;
 let _charData = null;
 let _lastPubLocationSnapshot = '';
+let _activePubWelcome = null;
+let _welcomedPubId = null;
+let _welcomeTimer = null;
+let _welcomeTimerToken = null;
 let _activeGameUnsub = null;
 let _activeGameId    = null;
 let _resultsUnsub    = null;
@@ -256,6 +260,41 @@ export function updatePubCharData(charData) {
 }
 window.initPubSystem     = initPubSystem;
 window.updatePubCharData = updatePubCharData;
+
+window._pubOnArrival = function(destination, tripId) {
+  const dest = String(destination || '').toLowerCase();
+  const pub = Object.values(PUB_LOCATIONS).find(p => dest.includes(p.label.toLowerCase()));
+  if (!pub) return false;
+  const token = `${pub.continentId}:${String(tripId || Date.now())}`;
+  const storageKey = `fol-pub-welcome:${_uid || window._uid || 'player'}`;
+  try {
+    if (localStorage.getItem(storageKey) === token) return false;
+    localStorage.setItem(storageKey, token);
+  } catch (_) {}
+  _activePubWelcome = { pubId: pub.continentId, token };
+  _welcomedPubId = null;
+  updatePubCharData(window._charData || _charData);
+  if (!document.getElementById('panel-pub')?.classList.contains('active')) window.switchPanel?.('pub');
+  else window.renderPubPanel?.();
+  return true;
+};
+
+function _closePubWelcome(token) {
+  if (!_activePubWelcome || _activePubWelcome.token !== token) return;
+  clearTimeout(_welcomeTimer);
+  _welcomeTimer = null;
+  _welcomeTimerToken = null;
+  _welcomedPubId = _activePubWelcome.pubId;
+  _activePubWelcome = null;
+  const overlay = document.getElementById('pub-welcome-overlay');
+  if (overlay) {
+    overlay.classList.add('is-closing');
+    setTimeout(() => overlay.remove(), 420);
+  }
+  document.getElementById('pub-hostess-stage')?.classList.add('is-welcomed');
+}
+
+window._closePubWelcome = _closePubWelcome;
 
 window._openPubPanel = function() {
   if (typeof window.switchPanel === 'function') window.switchPanel('pub');
@@ -779,22 +818,34 @@ function _renderPubMain(panel, pub) {
   const north = pub.continentId === 'frostveil';
   const hostess = north ? {
     name: 'Runa',
-    welcome: '../assets/art/characters/welcoming%20runa.png',
+    portrait: '../assets/art/characters/master%20runa.png',
     invitation: '../assets/art/characters/tempting%20runa.png',
   } : {
     name: 'Seraphine',
-    welcome: '../assets/art/characters/welcoming%20seraphine.png',
+    portrait: '../assets/art/characters/master%20seraphine.png',
     invitation: '../assets/art/characters/tempting%20serpahine.png',
   };
   panel.dataset.pubRegion = north ? 'north' : 'west';
+  const welcomeToken = _activePubWelcome?.pubId === pub.continentId ? _activePubWelcome.token : null;
+  const wasWelcomed = _welcomedPubId === pub.continentId;
 
   panel.innerHTML = `
     <div id="pub-lobby" class="pub-lobby">
       <div id="pub-travel-monitor-slot">${_travelMonitorHtml()}</div>
+      <section class="pub-hostess-stage${wasWelcomed ? ' is-welcomed' : ''}" id="pub-hostess-stage" aria-label="${hostess.name}, pub hostess">
+        <button class="pub-hostess-portrait" type="button" onclick="this.closest('.pub-hostess-stage').classList.toggle('is-expanded')" aria-label="Expand ${hostess.name}'s portrait">
+          <img src="${hostess.portrait}" alt="${hostess.name}, pub hostess" width="140" height="210" loading="lazy" />
+        </button>
+        ${welcomeToken ? `<div class="pub-welcome-overlay" id="pub-welcome-overlay" role="dialog" aria-modal="true" aria-labelledby="pub-welcome-title">
+          <div class="pub-welcome-card">
+            <button class="pub-welcome-close" type="button" aria-label="Close welcome" onclick="window._closePubWelcome('${welcomeToken}')">×</button>
+            <img src="../assets/art/animations/welcoming%20${north ? 'runa' : 'seraphine'}%20animation.gif" alt="${hostess.name} welcomes you" />
+            <div class="pub-welcome-copy"><h3 id="pub-welcome-title">Welcome to ${pub.label}</h3><p>“The road has brought you safely here, traveller. Settle in and enjoy your stay.”</p></div>
+            <button class="btn-primary" type="button" onclick="window._closePubWelcome('${welcomeToken}')">CONTINUE</button>
+          </div>
+        </div>` : ''}
+      </section>
       <div class="pub-header-inner">
-        <div class="pub-hostess" aria-label="${hostess.name}, hostess">
-          <img src="${hostess.welcome}" alt="${hostess.name}, welcoming guests" width="112" height="168" loading="lazy" />
-        </div>
         <div class="pub-header-text">
           <h2>${pub.label}</h2>
           <div class="pub-tagline">A place for games, gold, and glory.</div>
@@ -845,6 +896,11 @@ function _renderPubMain(panel, pub) {
   _listenForRecentResults();
   _checkLiveGames();
   _syncPubTravelMonitor();
+  if (welcomeToken && _welcomeTimerToken !== welcomeToken) {
+    clearTimeout(_welcomeTimer);
+    _welcomeTimerToken = welcomeToken;
+    _welcomeTimer = setTimeout(() => _closePubWelcome(welcomeToken), 10000);
+  }
 }
 
 function _listenForRecentResults() {

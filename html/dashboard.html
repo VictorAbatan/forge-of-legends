@@ -149,7 +149,7 @@ button,
 <!-- AVATAR MODAL -->
 <div class="avatar-modal" id="avatar-modal" style="display:none">
   <div class="avatar-modal-box">
-    <div class="avatar-modal-title">CHANGE AVATAR</div>
+    <div class="avatar-modal-title">EDIT PROFILE PICTURE</div>
     <!-- Live preview -->
     <div style="display:flex;justify-content:center;margin-bottom:16px">
       <div class="avatar-preview-circle" id="avatar-preview-circle"></div>
@@ -164,6 +164,16 @@ button,
       <button class="btn-secondary" onclick="closeAvatarModal()">CANCEL</button>
     </div>
   </div>
+</div>
+
+<!-- PROFILE PICTURE PREVIEW -->
+<div class="profile-picture-modal" id="profile-picture-modal" style="display:none" onclick="if(event.target===this)closeProfilePicturePanel()">
+  <section class="profile-picture-panel" role="dialog" aria-modal="true" aria-labelledby="profile-picture-title">
+    <button class="profile-picture-close" type="button" onclick="closeProfilePicturePanel()" aria-label="Close profile picture">×</button>
+    <h2 id="profile-picture-title">YOUR PORTRAIT</h2>
+    <div class="profile-picture-large" id="profile-picture-large"></div>
+    <button class="btn-primary" type="button" onclick="editProfilePicture()">EDIT PROFILE PICTURE</button>
+  </section>
 </div>
 
 <!-- TRAVEL MODAL -->
@@ -345,7 +355,7 @@ button,
       <div class="sidebar-logo-sub">ROLEPLAY PLATFORM</div>
     </div>
     <div class="sidebar-char">
-      <div class="char-avatar" id="sb-avatar" onclick="openAvatarModal()" style="cursor:pointer;overflow:hidden" title="Change avatar"></div>
+      <button class="char-avatar" id="sb-avatar" onclick="openProfilePicturePanel()" title="View profile picture" aria-label="View profile picture"></button>
       <div class="char-name" id="sb-name">Loading...</div>
       <div class="char-meta" id="sb-meta">Wanderer · Level 1</div>
       <div class="xp-bar-wrap">
@@ -354,36 +364,36 @@ button,
       </div>
     </div>
     <nav class="sidebar-nav">
-      <div class="nav-item active" data-panel="home"      onclick="switchPanel('home')">       <span class="nav-icon">⚡</span> Overview</div>
-      <div class="nav-item"        data-panel="character" onclick="switchPanel('character')">  <span class="nav-icon">📜</span> Character</div>
-      <div class="nav-item"        data-panel="inventory" onclick="switchPanel('inventory')">  <span class="nav-icon">🎒</span> Inventory</div>
+      <div class="nav-item active" data-panel="home" onclick="switchPanel('home')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m14.8 9.2-1.7 4.1-4.1 1.7 1.7-4.1z"/></svg></span> Overview</div>
+      <div class="nav-item" data-panel="character" onclick="switchPanel('character')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16H6zM9 8h6M9 12h6M9 16h4"/><path d="M4 7v13h12"/></svg></span> Character</div>
+      <div class="nav-item" data-panel="inventory" onclick="switchPanel('inventory')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14l1 12H4zM9 8l1-4h4l1 4M9 12v2m6-2v2"/></svg></span> Inventory</div>
 
       <div class="nav-rune-divider"><span class="nav-rune-line"></span><span class="nav-rune-glyph">✦</span><span class="nav-rune-line"></span></div>
 
-      <div class="nav-item"        data-panel="map"       onclick="switchPanel('map')">        <span class="nav-icon">🗺️</span> World Map</div>
-      <div class="nav-item"        data-panel="worlddev"  onclick="switchPanel('worlddev')">   <span class="nav-icon">🌍</span> World Development</div>
-      <div class="nav-item"        data-panel="chat"      onclick="switchPanel('chat')" style="position:relative"><span class="nav-icon">💬</span> RP Chat<span class="mention-badge" id="nav-mention-badge" style="display:none">0</span></div>
-      <div class="nav-item"        data-panel="activity"  onclick="switchPanel('activity')">   <span class="nav-icon">📡</span> Activity</div>
-      <div class="nav-item"        data-panel="quests"    onclick="switchPanel('quests')">     <span class="nav-icon">📋</span> Quests</div>
+      <div class="nav-item" data-panel="map" onclick="switchPanel('map')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg></span> World Map</div>
+      <div class="nav-item" data-panel="worlddev" onclick="switchPanel('worlddev')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.5 9h17M4 15h16M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></span> World Development</div>
+      <div class="nav-item" data-panel="chat" onclick="switchPanel('chat')" style="position:relative"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v12H9l-5 4zM8 9h8M8 13h5"/></svg></span> RP Chat<span class="mention-badge" id="nav-mention-badge" style="display:none">0</span></div>
+      <div class="nav-item" data-panel="activity" onclick="switchPanel('activity')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18M5 16l4-5 3 2 6-8"/><circle cx="18" cy="5" r="1"/></svg></span> Activity</div>
+      <div class="nav-item" data-panel="quests" onclick="switchPanel('quests')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h13v17H6zM9 8h7M9 12h7M9 16h5M4 7v14"/></svg></span> Quests</div>
 
       <div class="nav-rune-divider"><span class="nav-rune-line"></span><span class="nav-rune-glyph">⚔</span><span class="nav-rune-line"></span></div>
 
-      <div class="nav-item"        data-panel="battle"    onclick="switchPanel('battle')">     <span class="nav-icon">⚔️</span> Battle</div>
-      <div class="nav-item"        data-panel="skills"    onclick="switchPanel('skills')">     <span class="nav-icon">🔮</span> Skills</div>
-      <div class="nav-item"        data-panel="profession" onclick="switchPanel('profession')"><span class="nav-icon">⛏️</span> Profession</div>
-      <div class="nav-item"        data-panel="crafting"  onclick="switchPanel('crafting')">   <span class="nav-icon">⚗️</span> Crafting</div>
-      <div class="nav-item"        data-panel="shrine"    onclick="switchPanel('shrine')">     <span class="nav-icon">🛕</span> Shrine</div>
+      <div class="nav-item" data-panel="battle" onclick="switchPanel('battle')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 4 15 15M4 9l5-5M15 20l5-5M19 4 5 18M20 9l-5-5M9 20l-5-5"/></svg></span> Battle</div>
+      <div class="nav-item" data-panel="skills" onclick="switchPanel('skills')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.4 5.6L19 10l-5.6 1.4L12 17l-1.4-5.6L5 10l5.6-1.4zM19 16l.6 2.4L22 19l-2.4.6L19 22l-.6-2.4L16 19l2.4-.6z"/></svg></span> Skills</div>
+      <div class="nav-item" data-panel="profession" onclick="switchPanel('profession')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 20 9-9m-5-7 9 9M6 6l3-3 6 6-3 3zM14 14l3-3 4 4-3 3z"/></svg></span> Profession</div>
+      <div class="nav-item" data-panel="crafting" onclick="switchPanel('crafting')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M8 15h8M10 18h4"/></svg></span> Crafting</div>
+      <div class="nav-item" data-panel="shrine" onclick="switchPanel('shrine')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1"/><circle cx="12" cy="12" r="5"/></svg></span> Shrine</div>
 
       <div class="nav-rune-divider"><span class="nav-rune-line"></span><span class="nav-rune-glyph">◈</span><span class="nav-rune-line"></span></div>
 
-      <div class="nav-item"        data-panel="market"    onclick="switchPanel('market')">     <span class="nav-icon">🏪</span> Market</div>
-      <div class="nav-item"        data-panel="faction"   onclick="switchPanel('faction')">    <span class="nav-icon">🛡️</span> Faction</div>
-      <div class="nav-item"        data-panel="companion" onclick="switchPanel('companion')">  <span class="nav-icon">🐾</span> Companion</div>
-      <div class="nav-item"        data-panel="pub"       onclick="switchPanel('pub')">        <span class="nav-icon">🍺</span> The Pub</div>
+      <div class="nav-item" data-panel="market" onclick="switchPanel('market')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16l-1 10H5zM3 10l2-6h14l2 6M9 20v-6h6v6M8 7h.01M12 7h.01M16 7h.01"/></svg></span> Market</div>
+      <div class="nav-item" data-panel="faction" onclick="switchPanel('faction')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 20 6v5c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6zM9 12l2 2 4-5"/></svg></span> Faction</div>
+      <div class="nav-item" data-panel="companion" onclick="switchPanel('companion')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11c-1.5 0-2.5-1.2-2.5-2.7S5.4 5.5 7 5.5s2.5 1.2 2.5 2.8S8.5 11 7 11Zm10 0c-1.5 0-2.5-1.2-2.5-2.7S15.4 5.5 17 5.5s2.5 1.2 2.5 2.8S18.5 11 17 11Zm-5 2c-1.5-2-3.3-2-4.5-.8-1.6 1.6-1 4.2.4 5.1 1 .7 2.4.3 4.1-.5 1.7.8 3.1 1.2 4.1.5 1.4-.9 2-3.5.4-5.1-1.2-1.2-3-1.2-4.5.8Z"/></svg></span> Companion</div>
+      <div class="nav-item" data-panel="pub" onclick="switchPanel('pub')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h12v15H5zM16 9h2a2 2 0 0 1 0 4h-2M7 3v2m4-2v2m-4 6h5"/></svg></span> The Pub</div>
       <!-- COMPANION PANEL moved to main-content below -->
       <div class="nav-section-label" style="margin-top:8px">ACCOUNT</div>
-      <a href="deity-dashboard.html" class="nav-item" id="btn-deity-view" style="display:none;text-decoration:none;color:inherit"><span class="nav-icon">⚡</span> Deity View</a>
-      <div class="nav-item" onclick="window._leaveWorld()" style="color:var(--text-dim)"><span class="nav-icon">🚪</span> Leave World</div>
+      <a href="deity-dashboard.html" class="nav-item" id="btn-deity-view" style="display:none;text-decoration:none;color:inherit"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 9 10h6l-3 12 7-14h-6l3-6z"/></svg></span> Deity View</a>
+      <div class="nav-item" onclick="window._leaveWorld()" style="color:var(--text-dim)"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M14 8l4 4-4 4m4-4H8"/></svg></span> Leave World</div>
     </nav>
   </aside>
 
@@ -445,7 +455,7 @@ button,
 
     <!-- OVERVIEW -->
     <div class="panel active" id="panel-home">
-      <div class="panel-header"><h2>OVERVIEW</h2><p id="panel-welcome">Welcome to the Forge, traveller.</p></div>
+      <div class="panel-header"><h2>OVERVIEW</h2><p id="panel-welcome" class="dashboard-welcome">Welcome to the Forge, traveller.</p></div>
       <div class="stat-grid">
         <div class="stat-card"><div class="stat-label">Rank</div><div class="stat-value" style="font-size:1.1rem;margin-top:4px" id="stat-rank">Wanderer</div><div class="stat-sub" id="stat-level">Level 1</div></div>
         <div class="stat-card"><div class="stat-label">Gold</div><div class="stat-value" id="stat-gold">500</div><div class="stat-sub">coins</div></div>
@@ -477,10 +487,10 @@ button,
       <div class="profile-layout">
         <div class="profile-left">
           <div class="profile-avatar-card">
-            <div class="avatar-upload-wrap" onclick="openAvatarModal()">
+            <button class="avatar-upload-wrap" onclick="openProfilePicturePanel()" aria-label="View profile picture">
               <div class="avatar-img" id="prof-avatar-img"></div>
               <div class="avatar-overlay"><span class="avatar-overlay-text">CHANGE<br/>AVATAR</span></div>
-            </div>
+            </button>
             <div class="profile-charname" id="prof-name">—</div>
             <div class="profile-title" id="prof-title"></div>
             <span class="profile-badge" id="prof-rank-badge">Rank: —</span>
@@ -1064,9 +1074,15 @@ button,
           <span class="battle-guide-chevron" aria-hidden="true">⌄</span>
         </summary>
         <div class="battle-guide-content">
-          <p><strong>Farming:</strong> choose a zone to find regular monsters and earn experience and drops.</p>
-          <p><strong>Boss Raid:</strong> select a boss when you are ready for a tougher fight with larger rewards.</p>
-          <p>Check your HP and mana before entering. Set your battle stance and any available skills in the battle controls. If you are low on health, leave the encounter and recover first.</p>
+          <div class="battle-guide-copy" data-guide-mode="farming">
+          <p><strong>Monster hunting:</strong> choose Farming, then select a region and an enemy from the encounter list. Begin the fight when you are ready; use your combat skills when they suit the foe and your remaining mana.</p>
+          <p><strong>Auto-battle:</strong> start it from the battle controls to keep fighting available encounters while you tend to other tasks. Check your health, mana and stance before you begin, and stop to recover when your strength runs low.</p>
+          <p><strong>Progress and supplies:</strong> hunting earns the experience and resources shown in each encounter. Choose a challenge you can manage, then return as your character grows stronger.</p>
+          </div>
+          <div class="battle-guide-copy" data-guide-mode="boss" hidden>
+            <p><strong>Boss raids:</strong> these are party battles against powerful foes. Open the Boss Raid tab, create a party as its leader, or join an existing party with its code.</p>
+            <p><strong>Gather your company:</strong> invite other players and wait for your companions before the leader begins. Share the work of the fight: deal damage, use healing or support skills when needed, and help one another endure the boss's attacks.</p>
+          </div>
         </div>
       </details>
 
@@ -2546,6 +2562,7 @@ button,
 
   function openAvatarModal() {
     const grid = document.getElementById('avatar-presets');
+    document.getElementById('avatar-file-input').value = '';
     grid.innerHTML = AVATAR_PRESETS.map(e => `<div class="avatar-preset" onclick="selectPreset(this,'${e}')">${e}</div>`).join('');
     _selectedPreset = null; _uploadedFile = null;
     // Show current avatar in preview
@@ -2565,6 +2582,19 @@ button,
       window.showToast('Image selected. Click Save Avatar to apply.');
     };
   }
+
+  function openProfilePicturePanel() {
+    const modal = document.getElementById('profile-picture-modal');
+    const large = document.getElementById('profile-picture-large');
+    if (!modal || !large) return;
+    const avatar = window._charData?.avatarUrl || '⚔️';
+    large.innerHTML = avatar.startsWith('http') || avatar.startsWith('data:')
+      ? `<img src="${avatar}" alt="Your profile picture"/>`
+      : `<span aria-label="Your avatar">${avatar}</span>`;
+    modal.style.display = 'flex';
+  }
+  function closeProfilePicturePanel() { document.getElementById('profile-picture-modal').style.display = 'none'; }
+  function editProfilePicture() { closeProfilePicturePanel(); openAvatarModal(); }
 
   function selectPreset(el, emoji) {
     document.querySelectorAll('.avatar-preset').forEach(p => p.classList.remove('active'));

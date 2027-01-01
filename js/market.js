@@ -50,7 +50,7 @@ async function buyItem({ name, qty = 1, price }) {
     syncAllDisplays(getCharData());
     window._refreshInvDisplay();
     document.getElementById("buy-modal").style.display = "none";
-    window.showToast(`Purchased ${qty}x ${name}!`, "success");
+    window.showToast(`The merchant's bargain is sealed: ${qty} × ${name} added to your pack.`, "success");
     const npcMsgEl = document.getElementById("npc-market-success-msg");
     if (npcMsgEl) {
       npcMsgEl.textContent = `Successfully bought ${qty}x ${name}!`;
@@ -464,7 +464,7 @@ async function sellItem() {
     syncAllDisplays(getCharData());
     window._refreshInvDisplay?.();
 
-    window.showToast(`${item.name} listed for ${price} coins each.`, "success");
+    window.showToast(`${item.name} is offered on the market for ${price} coins each.`, "success");
     logActivity('🏪', `<b>Listed on Market:</b> ${item.name} × ${qty} @ ${price}💰 each.`, '#c9a84c');
     await incrementQuest("listing", 1);
     document.getElementById("sell-modal").style.display = "none";
@@ -744,7 +744,7 @@ window._buyListing = async (listingId, name, icon, price, type, maxQty) => {
       window._refreshInvDisplay?.();
       document.getElementById("buy-modal").style.display = "none";
 
-      window.showToast(`Purchased ${qty}x ${target.name}!`, "success");
+      window.showToast(`The trade is complete: ${qty} × ${target.name} is yours.`, "success");
       logActivity('🛍️', `<b>Bought</b> ${qty}x ${target.name} from the Player Market for ${totalPrice}💰.`, '#a09080');
       const playerMsgEl = document.getElementById("player-market-success-msg");
       if (playerMsgEl) {

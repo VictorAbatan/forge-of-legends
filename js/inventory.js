@@ -179,7 +179,7 @@ window.convertMaterialToGold = async function(itemName) {
   window._allInvItems = getCharData().inventory;
   syncAllDisplays(getCharData());
   window._refreshInvDisplay();
-  window.showToast('Sold ' + itemName + ' for ' + goldVal + ' gold!', 'success');
+  window.showToast('Sold ' + itemName + ' and gained ' + goldVal + ' gold.', 'success');
   logActivity('💱', '<b>Converted</b> ' + itemName + ' → <b>' + goldVal + '🪙</b>.', '#c9a84c');
 };
 

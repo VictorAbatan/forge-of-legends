@@ -141,7 +141,7 @@ window.openEquipModal = function(type) {
       window.closeEquipModal();
       const enchantLevel = selected.enchantLevel || 0;
       const displayName = enchantLevel ? `${storeName} +${enchantLevel}` : storeName;
-      showToast(`${displayName} equipped!`, 'success');
+      showToast(`${displayName} is now equipped and ready for the road.`, 'success');
     } catch(e) {
       error.textContent = e?.userAbort ? e.message : 'Failed to equip. Try again.';
       btn.disabled = false;

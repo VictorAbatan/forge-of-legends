@@ -284,7 +284,7 @@ window.bossRaidTurn = function(action) {
     state.status = 'victory';
     log.push(`🏆 Boss defeated!`);
     state.log.push(...log);
-    window.showToast('Boss defeated!', 'success');
+    window.showToast('Victory is yours! The boss has fallen.', 'success');
     window.showBossRaidArena(state);
     return;
   }
@@ -724,7 +724,7 @@ window.renderFactionQuestsPanel = function(force) {
                     return;
                   }
                   const r = res.result;
-                  window.showToast(`✅ Faction Quest complete: ${quest.title}! +${r.gold} gold · +${r.expGain} EXP`, "success");
+                  window.showToast(`Faction task fulfilled: ${quest.title}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
                   logActivity('🛡️', `<b>Faction Quest Complete:</b> ${quest.title}. +${r.gold}💰 +${r.expGain} EXP`, '#c9a84c');
                 });
               }
@@ -2193,7 +2193,7 @@ function populateDashboard(c) {
   set("mobile-header-char", c.name);
 
   // Overview
-  set("panel-welcome",  `Welcome to the Forge, ${c.name}.`);
+  set("panel-welcome",  `Welcome to the Forge, ${c.name}. The realm awaits your return. Gather your companions, steel your resolve and set forth toward the legend only you can make.`);
   set("stat-rank",      c.rank    || "Wanderer");
   set("stat-level",     `Level ${_displayLevel(c.level||1)}`);
   set("stat-gold",      c.gold    ?? 500);
@@ -2318,7 +2318,7 @@ async function saveAvatar(selectedPreset, uploadedFile) {
     window._charData = _charData;
     renderAvatar(avatarVal);
     document.getElementById("avatar-modal").style.display = "none";
-    window.showToast("Avatar updated!", "success");
+    window.showToast("Your profile picture has been updated.", "success");
   } catch(err) {
     console.error(err);
     window.showToast("Failed to save avatar. Try again.", "error");
@@ -3303,6 +3303,8 @@ function startTravelCountdown(arrivalDate, dest) {
 // waits for the player, and each later step runs on its own.
 async function _completeTravelArrival() {
   const dest = _charData?.travelDest, cont = _charData?.travelContinent;
+  const travelStartedAt = _charData?.travelStartedAt?.toDate?.() || _charData?.travelStartedAt;
+  const tripId = travelStartedAt ? new Date(travelStartedAt).getTime() : Date.now();
   let ar = null;
   for (let attempt = 0; attempt < 8; attempt++) {
     try { ar = await _gameAction('travelArrive'); break; }
@@ -3323,6 +3325,7 @@ async function _completeTravelArrival() {
     _charData.travelDest = null;
     _charData.travelContinent = null;
   }
+  window._pubOnArrival?.(dest, tripId);
   window.updatePubCharData?.(_charData);
   const shortLoc = (dest || '').split('—')[0].trim() || dest;
   try { _syncAllDisplays(_charData); set("chat-loc-name", dest); } catch (e) { console.warn(e); }
@@ -3331,14 +3334,6 @@ async function _completeTravelArrival() {
   logActivity('🗺️', `<b>Arrived at ${shortLoc}.</b> You completed your journey.`, '#5b9fe0');
   // Map and travel buttons first: the explore-event pop-up below can wait for a tap.
   try { window._onTravelArrival?.(dest); window._mapTravelChanged?.(); } catch (e) { console.warn(e); }
-  const arrivedAtPub = Object.values(window.PUB_LOCATIONS || {}).some(pub =>
-    String(dest || '').toLowerCase().includes(String(pub.label || '').toLowerCase()));
-  if (arrivedAtPub) {
-    try {
-      if (typeof window.switchPanel === 'function') window.switchPanel('pub');
-      else window.renderPubPanel?.();
-    } catch (e) { console.warn('[pub arrival panel]', e); }
-  }
   try { await _showExploreEvent(ar?.event); } catch (e) { console.warn('[explore event]', e); }
   try { await _incrementQuest("location", dest); } catch (e) { console.warn('[quest]', e); }
   try {
@@ -4453,10 +4448,10 @@ window.saveNpc = async function(npcId, locationId) {
   try {
     if (npcId) {
       await setDoc(doc(db, "npcs", locationId, "list", npcId), data, { merge: true });
-      window.showToast(`${name} updated!`, "success");
+      window.showToast(`${name} has been updated.`, "success");
     } else {
       await addDoc(collection(db, "npcs", locationId, "list"), data);
-      window.showToast(`${name} created!`, "success");
+      window.showToast(`${name} has joined the world.`, "success");
     }
     document.getElementById("npc-manager-modal")?.remove();
   } catch(e) {
@@ -4856,12 +4851,12 @@ window._doGather = async function() {
 
     if (leveledProf) {
       logLines.push(`<div class="gather-log-entry success">🎉 Profession leveled up to Level ${newProfLvl}!</div>`);
-      window.showToast(`Profession level up! Now Level ${newProfLvl}!`, "success");
+      window.showToast(`Your profession has advanced to Level ${newProfLvl}.`, "success");
       logActivity('💪', `<b>Profession Level Up!</b> ${_charData.profession} is now <b>Level ${newProfLvl}</b>.`, '#5b9fe0');
     }
     if (companionLeveledUp) {
       logLines.push(`<div class="gather-log-entry success">🐾 <b>Your companion leveled up!</b> Now Level ${companionLevel}!</div>`);
-      window.showToast(`🐾 Companion leveled up! Now Level ${companionLevel}!`, "success");
+      window.showToast(`Your companion has reached Level ${companionLevel}.`, "success");
       logActivity('🐾', `<b>Companion Level Up!</b> Now Level ${companionLevel}.`, '#70c090');
     }
     if (_charData.companion) {
@@ -4874,7 +4869,7 @@ window._doGather = async function() {
 
     // ── Notifications — only for Uncommon+ finds ─────────────────────────
     if (rarity !== "common") {
-      window.showToast(`✨ ${rarity.charAt(0).toUpperCase()+rarity.slice(1)} find! x${count} ${found}`, 'success');
+      window.showToast(`${rarity.charAt(0).toUpperCase()+rarity.slice(1)} find: ${count} × ${found}.`, 'success');
     }
 
     // ── Activity log ─────────────────────────────────────────────────────
@@ -4888,7 +4883,7 @@ window._doGather = async function() {
     // ── Random gather event (AFTER all writes complete) ───────────────────
     if (_res.bonus) {
       const _bn = _res.bonus, _br = _getItemRarity(_bn.name);
-      window.showToast(`${_bn.title} +${_bn.qty} ${_bn.name} (${_br})`, 'success');
+      window.showToast(`${_bn.title}: ${_bn.qty} × ${_bn.name} (${_br}) added to your pack.`, 'success');
       logActivity('✨', `<b>${_bn.title}</b> Bonus <b>x${_bn.qty} ${_bn.name}</b> <span style="font-size:0.85em">(${_br})</span> found.`, '#c9a84c');
     }
 
@@ -4977,7 +4972,7 @@ window.saveNameChange = async function() {
     // Refresh displays
     _syncAllDisplays(_charData);
     window.toggleNameEdit();
-    window.showToast(`Name changed to "${newName}"!`, "success");
+    window.showToast(`Your character now bears the name ${newName}.`, "success");
   } catch(e) {
     console.error("[saveNameChange]", e);
     errEl.textContent = e?.userAbort ? e.message : "Failed to save name. Try again.";
@@ -5904,7 +5899,7 @@ async function loadFactionMembers(factionName, leaderName, { append = false } = 
           try {
             const result = await _itemAction('completeFactionLeaveTask', {});
             _charData.factionLeaveInfo = result.factionLeaveInfo;
-            window.showToast('Faction task marked complete.', 'success');
+            window.showToast('The faction task is marked complete.', 'success');
             renderFactionsPanel();
           } catch (error) {
             completeButton.disabled = false;
@@ -7984,6 +7979,12 @@ function showBattleResult(d) {
   const isVictory = d.status === 'victory';
   set('battle-result-icon',  isVictory ? '🏆' : '💀');
   set('battle-result-title', isVictory ? 'VICTORY!' : 'DEFEATED');
+  if (isVictory) {
+    const monsterName = d.monster?.name || d.battle?.monster?.name || 'your foe';
+    const gold = Number(d.drops?.gold ?? d.rewards?.drops?.gold ?? 0);
+    const exp = Number(d.expGain ?? d.rewards?.expGain ?? 0);
+    window.showToast(`Victory is yours! ${monsterName} has fallen; you claim ${gold} gold and ${exp} EXP.`, 'success');
+  }
 
   const logEl = document.getElementById('battle-result-log');
   if (logEl && d.log) {
@@ -7991,7 +7992,7 @@ function showBattleResult(d) {
   }
 
   if (d.status === 'defeat') {
-    window.showToast('You were defeated. Resurrect in 5 hours.', 'error');
+    window.showToast('The creature has bested you. You may rise again in 5 hours.', 'error');
     checkDeathState();
   }
   // Activity log
@@ -8633,6 +8634,9 @@ window.updateBattleModeUI = function(mode) {
   const farmingBtn = document.getElementById('btn-mode-farming');
   const bossBtn    = document.getElementById('btn-mode-boss');
   if (!farmingBtn || !bossBtn) return;
+  document.querySelectorAll('.battle-guide-copy').forEach(section => {
+    section.hidden = section.dataset.guideMode !== (mode === 'boss' ? 'boss' : 'farming');
+  });
   farmingBtn.classList.remove('btn-active');
   bossBtn.classList.remove('btn-active');
   switch (mode) {
@@ -9148,7 +9152,7 @@ window.doCraft = async function(npc, recipeName) {
     try {
       // The SERVER checks the price and your gold and adds the potion (same shop the vendors use).
       await httpsCallable(functions, 'buyFromShop')({ itemName: recipeName, qty: 1 });
-      showCraftingResult(`${recipeName} purchased and added to inventory!`);
+      showCraftingResult(`${recipeName} purchased and added to your inventory.`);
       logActivity('🧪', `<b>Purchased:</b> ${recipeName} for ${cost} coins.`, '#a09080');
       await refreshCharData();
       setTimeout(hideCraftingModal, 1700);
@@ -9163,7 +9167,7 @@ window.doCraft = async function(npc, recipeName) {
   showCraftingModal(recipeName);
   try {
     const result = await fnCraftItem({ npc, recipeName });
-    showCraftingResult(`${recipeName} crafted successfully, warped to inventory`);
+    showCraftingResult(`${recipeName} crafted and added to your inventory.`);
     logActivity('🔨', `<b>Crafted:</b> ${recipeName} at ${npc}.`, '#a09080');
     await refreshCharData();
     // Stamp iid on crafted equipment (Cloud Function writes to Firestore directly)
@@ -10043,7 +10047,7 @@ window.chooseCompanion = async function(index) {
     window._charData.companionExp = 0;
     window.renderCompanionPanel();
     const switchMsg = isSwitch ? ' (Companion Change Potion consumed)' : '';
-    window.showToast(`${name} is now your companion!${switchMsg}`, 'success');
+    window.showToast(`${name} now travels at your side.${switchMsg}`, 'success');
     logActivity('🐾', `<b>Companion ${isSwitch ? 'Switched' : 'Chosen'}!</b> ${name} joined your journey.`, '#c9a84c');
   } catch(e) {
     console.error(e);

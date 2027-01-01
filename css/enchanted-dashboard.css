@@ -178,6 +178,62 @@
 .pub-travel-monitor-track { height:3px; margin-top:6px; overflow:hidden; border-radius:3px; background:rgba(255,255,255,.13); }
 .pub-travel-monitor-fill { height:100%; width:0; background:linear-gradient(90deg,#a8833c,#f0d58e); transition:width 1s linear; }
 
+/* Phase 1B: hostess arrival, portrait interaction and responsive spacing. */
+.pub-hostess-stage { position:relative; display:flex; align-items:flex-end; justify-content:flex-end; min-height:0; margin:0 0 8px; z-index:3; }
+.pub-hostess-portrait { display:flex; align-items:flex-end; justify-content:center; width:clamp(112px, 15vw, 178px); height:clamp(148px, 22vw, 230px); padding:0; overflow:visible; border:0; background:transparent; cursor:pointer; transform-origin:bottom right; transition:transform .45s cubic-bezier(.2,.75,.25,1), filter .35s ease; filter:drop-shadow(0 8px 14px rgba(0,0,0,.45)); }
+.pub-hostess-portrait img { display:block; max-width:100%; max-height:100%; object-fit:contain; object-position:bottom; }
+.pub-hostess-stage.is-expanded .pub-hostess-portrait { transform:scale(1.55) translate(-10%, -7%); z-index:5; filter:drop-shadow(0 12px 22px rgba(0,0,0,.65)); }
+.pub-hostess-stage.is-welcomed .pub-hostess-portrait { animation: hostess-arrive .55s cubic-bezier(.2,.75,.25,1) both; }
+@keyframes hostess-arrive { from { opacity:0; transform:translate(22px, 18px) scale(.62); } to { opacity:1; transform:translate(0) scale(1); } }
+.pub-welcome-overlay { position:fixed; inset:0; z-index:10020; display:grid; place-items:center; padding:18px; background:rgba(7,6,8,.76); backdrop-filter:blur(5px); -webkit-backdrop-filter:blur(5px); animation:fadeIn .22s ease; transition:opacity .42s ease, backdrop-filter .42s ease; }
+.pub-welcome-overlay.is-closing { opacity:0; pointer-events:none; backdrop-filter:blur(0); -webkit-backdrop-filter:blur(0); }
+.pub-welcome-card { position:relative; display:grid; justify-items:center; gap:12px; width:min(460px, 100%); max-height:min(88vh, 760px); overflow:auto; padding:24px clamp(18px,5vw,38px); border:1px solid rgba(220,184,97,.58); border-radius:20px; background:linear-gradient(155deg,rgba(38,29,32,.99),rgba(20,17,20,.99)); box-shadow:0 24px 80px rgba(0,0,0,.72), inset 0 1px rgba(255,255,255,.05); text-align:center; }
+.pub-welcome-card > img { width:min(185px, 42vw); height:min(278px, 42vh); object-fit:contain; }
+.pub-welcome-copy h3 { margin:0 0 8px; color:#efd080; font:600 1.05rem var(--ff-display); }
+.pub-welcome-copy p { margin:0; color:#e0d3c5; font:italic .92rem/1.55 var(--ff-body); }
+.pub-welcome-close { position:absolute; top:8px; right:10px; display:grid; place-items:center; width:40px; height:40px; border:1px solid var(--gothic-gold-line); border-radius:50%; background:rgba(12,10,12,.72); color:#f1d487; font-size:1.5rem; cursor:pointer; }
+.pub-welcome-card > .btn-primary { min-height:44px; padding:10px 20px; }
+
+/* A restrained carved-stone treatment for the existing sidebar. */
+.sidebar { position:sticky; isolation:isolate; background-color:#1a171b !important; background-image:linear-gradient(180deg,rgba(31,26,31,.97),rgba(19,17,20,.99)),repeating-linear-gradient(0deg,transparent 0 47px,rgba(223,193,132,.025) 48px,transparent 49px 96px),repeating-linear-gradient(90deg,transparent 0 63px,rgba(223,193,132,.022) 64px,transparent 65px 128px) !important; box-shadow:inset -1px 0 rgba(226,190,108,.22),inset -7px 0 18px rgba(0,0,0,.22); }
+.sidebar::before { content:""; position:absolute; z-index:-1; inset:8px 7px; pointer-events:none; border:1px solid rgba(218,181,105,.14); border-radius:12px 0 0 12px; background:radial-gradient(ellipse at 12px 12px,rgba(218,181,105,.22) 0 1px,transparent 2px),radial-gradient(ellipse at calc(100% - 12px) 12px,rgba(218,181,105,.18) 0 1px,transparent 2px); }
+.sidebar-logo { position:relative; border-bottom-color:rgba(213,177,96,.28) !important; }
+.sidebar-logo::after { content:"✦"; position:absolute; right:14px; bottom:-7px; padding:0 6px; color:rgba(224,190,117,.58); background:#1c181c; font-size:.62rem; }
+.sidebar-char { border-bottom:1px solid rgba(213,177,96,.19) !important; }
+.nav-item { position:relative; min-height:46px; color:#c9beae !important; border-left:2px solid transparent !important; border-radius:0 10px 10px 0 !important; }
+.nav-item:hover { color:#f1e2c2 !important; background:rgba(213,177,96,.08) !important; }
+.nav-item.active { color:#f3d98e !important; border-left-color:#d8b45f !important; background:linear-gradient(90deg,rgba(213,177,96,.18),rgba(213,177,96,.035)) !important; box-shadow:inset 0 1px rgba(255,255,255,.025),inset 0 -1px rgba(213,177,96,.08); }
+.nav-icon { display:inline-grid; place-items:center; color:#b9a477; }
+.nav-icon svg { display:block; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.nav-item.active .nav-icon { color:#f0d27f; filter:drop-shadow(0 0 5px rgba(221,183,91,.25)); }
+.nav-rune-divider { padding-block:9px !important; }
+.nav-rune-line { background:linear-gradient(90deg,transparent,rgba(210,173,92,.35),transparent) !important; }
+.nav-section-label { color:#c2ad7a !important; }
+
+/* Moderate, consistent card breathing room. */
+.event-list { display:grid; gap:14px; }
+.event-card { padding:16px 18px !important; }
+.event-card h3, .event-card h4 { margin:0 0 8px; line-height:1.35; }
+.event-card p { margin:8px 0; line-height:1.6; }
+#panel-worlddev .panel-header + .event-list { padding:0 2px 4px; }
+#panel-home .two-col > .card { padding:18px; }
+.card-title { margin-bottom:14px; }
+
+.dashboard-welcome { max-width:78ch; line-height:1.65; animation:forge-welcome 6s ease-in-out infinite alternate; }
+@keyframes forge-welcome { from { opacity:.82; text-shadow:0 0 0 rgba(220,184,97,0); } to { opacity:1; text-shadow:0 0 14px rgba(220,184,97,.18); } }
+
+.avatar-upload-wrap { display:block; border:0; padding:0; background:transparent; }
+.char-avatar { padding:0; cursor:pointer; touch-action:manipulation; }
+.profile-picture-modal { position:fixed; inset:0; z-index:10030; display:flex; align-items:center; justify-content:center; padding:18px; background:rgba(5,4,6,.68); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px); }
+.profile-picture-panel { position:relative; display:grid; justify-items:center; gap:18px; width:min(400px, 100%); padding:28px 24px 24px; border:1px solid rgba(213,177,96,.5); border-radius:20px; background:rgba(28,23,28,.99); box-shadow:0 22px 70px rgba(0,0,0,.7); }
+.profile-picture-panel h2 { margin:0; color:#efd080; font:600 .9rem var(--ff-display); letter-spacing:.14em; }
+.profile-picture-large { display:grid; place-items:center; width:clamp(150px, 42vw, 230px); aspect-ratio:1; overflow:hidden; border:2px solid rgba(213,177,96,.68); border-radius:50%; background:linear-gradient(135deg,#342a30,#171418); color:#f1d487; font-size:5rem; box-shadow:0 0 30px rgba(213,177,96,.12); }
+.profile-picture-large img { width:100%; height:100%; object-fit:cover; }
+.profile-picture-panel > .btn-primary { width:100%; min-height:46px; }
+.profile-picture-close { position:absolute; top:9px; right:10px; display:grid; place-items:center; width:40px; height:40px; border:1px solid var(--gothic-gold-line); border-radius:50%; background:rgba(10,8,10,.7); color:#f1d487; font-size:1.4rem; cursor:pointer; }
+.avatar-modal { overflow-y:auto; padding:16px; }
+.avatar-modal-box { max-height:min(92vh, 760px); overflow-y:auto; }
+
 @media (max-width: 760px) {
   .main-content {
     flex: 1 1 auto !important;
@@ -187,7 +243,7 @@
     overflow-x: clip;
   }
   .panel { min-width: 0; width: 100%; }
-  .panel { min-height: calc(100vh - 24px); padding: 12px; margin-top: 12px; border-radius: 17px; }
+  .panel { min-height: calc(100vh - 24px); padding: 12px; margin-top: 0; border-radius: 17px; }
   .panel-header, .event-card, .event-card *, .card, .stat-card, .pub-lobby, .pub-gate, .pub-gate-loc-card { min-width: 0; max-width: 100%; }
   .event-card, .event-card p, .event-card h3, .event-card h4 { overflow-wrap: anywhere; }
   .panel-header { margin-top: 0; }
@@ -210,6 +266,19 @@
   #panel-pub[data-pub-region="west"] { --panel-art: url("../assets/backgrounds/FOL/west%20pub%20mobile.jpeg"); }
   .pub-hostess { width: 64px; height: 96px; }
   .pub-hostess-invitation { padding: 8px 12px; }
+  .pub-hostess-stage { justify-content:center; margin:0 auto 8px; }
+  .pub-hostess-portrait { width:clamp(118px, 42vw, 160px); height:clamp(158px, 56vw, 210px); }
+  .pub-hostess-stage.is-expanded .pub-hostess-portrait { transform:scale(1.32) translateY(-3%); }
+  .pub-welcome-overlay { padding:12px; }
+  .pub-welcome-card { padding:22px 18px 18px; }
+  .sidebar::before { inset:5px 4px; }
+  .event-card { padding:14px !important; }
+  .avatar-modal-box { width:min(420px, 100%); padding:18px; }
+  .avatar-modal-actions { position:sticky; bottom:-18px; padding:12px 0 4px; background:linear-gradient(transparent,rgba(28,23,28,.99) 30%); }
+}
+@media (prefers-reduced-motion:reduce) {
+  .dashboard-welcome, .pub-hostess-stage.is-welcomed .pub-hostess-portrait, .pub-travel-monitor-icon, .travel-mode-riding { animation:none !important; }
+  .pub-hostess-portrait, .pub-travel-monitor-fill, .travel-progress-marker, .pub-welcome-overlay, .pub-welcome-card { transition:none !important; }
 }
 @supports not ((backdrop-filter: blur(1px))) {
   .card, .stat-card, .profile-detail-card, .profile-avatar-card,

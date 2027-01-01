@@ -592,10 +592,10 @@ async function _checkDailyCompletion(id) {
     (r.claimed || [id]).forEach(k => window._completedQuests.add(k));
     window._bonusClaimed = !!r.bonus;
     await _finishRewardLocal(r, { gold: r.gold + (r.bonusGold || 0), items: r.given }, prevRank);
-    window.showToast(`✅ Quest complete: ${q.label}! +${r.gold} gold · +${r.expGain} EXP`, "success");
+    window.showToast(`Quest fulfilled: ${q.label}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
     logActivity('📋', `<b>Daily Quest Complete:</b> ${q.label}. +${r.gold}💰 +${r.expGain} EXP`, '#70c090');
     if (r.bonusGold) {
-      window.showToast(`🎉 All daily quests complete! +${r.bonusGold} bonus gold!`, "success");
+      window.showToast(`The day's tasks are done. Your bonus of ${r.bonusGold} gold is yours.`, "success");
       logActivity('🏆', `<b>All Daily Quests Complete!</b> +${r.bonusGold} bonus gold claimed.`, '#c9a84c');
     }
     document.getElementById("quest-bonus-bar")?.classList.toggle("achieved", window._completedQuests.size === 7);
@@ -610,7 +610,7 @@ async function _checkDailyCompletion(id) {
 // The server also writes the completedBy log on the quest document.
 async function _completeStoryQuest(q, r) {
   if (!window._storyProgress[q.id]) window._storyProgress[q.id] = { count: 0, done: false, locations: new Set() };
-  window.showToast(`📖 Story Quest complete: ${q.title}! +${r.gold} gold · +${r.expGain} EXP`, "success");
+  window.showToast(`Story fulfilled: ${q.title}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
   logActivity('📖', `<b>Story Quest Complete:</b> ${q.title}. +${r.gold}💰 +${r.expGain} EXP`, '#c9a84c');
 }
 

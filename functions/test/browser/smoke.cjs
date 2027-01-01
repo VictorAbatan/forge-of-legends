@@ -33,7 +33,8 @@ setTimeout(async () => {
     raidTurn: typeof window.doRaidTurn === "function",
     raidSkills: typeof window.openRaidSkillMenu === "function",
     raidReset: typeof window.resetBossRaid === "function",
-    raidForceEnd: typeof window.forceEndRaid === "function"
+    raidForceEnd: typeof window.forceEndRaid === "function",
+    mobilePanelTopSpacing: innerWidth > 768 || (getComputedStyle(document.querySelector(".panel")).marginTop === "0px" && getComputedStyle(document.querySelector(".main-content")).paddingTop === "52px")
   };
   try {
     window.renderInventory([{ name: "Iron", qty: 3 }]);
@@ -91,6 +92,46 @@ setTimeout(async () => {
     window._onPanelSwitch = originalPanelHook;
     window.switchPanel("worlddev");
     checks.worlddevPanelSwitch = document.getElementById("panel-worlddev")?.classList.contains("active") === true;
+    const originalArrivalPanelHook = window._onPanelSwitch;
+    window._onPanelSwitch = () => {};
+    window._charData = { ...window._charData, kingdom: "The Frosty Flagon — Frostspire", location: "The Frosty Flagon — Frostspire", continent: "Northern Continent" };
+    window._pubOnArrival("The Frosty Flagon — Frostspire", "smoke-welcome-north");
+    checks.northernWelcomeGreeting = document.getElementById("pub-welcome-overlay")?.textContent.includes("Welcome to The Frosty Flagon") === true
+      && document.querySelector("#pub-welcome-overlay img")?.src.includes("welcoming%20runa%20animation.gif") === true
+      && document.getElementById("panel-pub")?.classList.contains("active") === true
+      && document.querySelector("#pub-hostess-stage .pub-hostess-portrait img")?.src.includes("master%20runa.png") === true;
+    const northPortraitButton = document.querySelector("#pub-hostess-stage .pub-hostess-portrait");
+    northPortraitButton?.click();
+    checks.northernPortraitExpands = document.getElementById("pub-hostess-stage")?.classList.contains("is-expanded") === true;
+    northPortraitButton?.click();
+    checks.northernPortraitShrinks = !document.getElementById("pub-hostess-stage")?.classList.contains("is-expanded");
+    window._closePubWelcome("frostveil:smoke-welcome-north");
+    window.renderPubPanel();
+    checks.northernGreetingDoesNotRepeatOnRender = !document.getElementById("pub-welcome-overlay");
+    window._charData = { ...window._charData, kingdom: "The Sunken Cask — Solmere", location: "The Sunken Cask — Solmere", continent: "Western Continent" };
+    window._pubOnArrival("The Sunken Cask — Solmere", "smoke-welcome-west");
+    checks.westernWelcomeGreeting = document.getElementById("pub-welcome-overlay")?.textContent.includes("Welcome to The Sunken Cask") === true
+      && document.querySelector("#pub-welcome-overlay img")?.src.includes("welcoming%20seraphine%20animation.gif") === true
+      && document.getElementById("panel-pub")?.classList.contains("active") === true
+      && document.querySelector("#pub-hostess-stage .pub-hostess-portrait img")?.src.includes("master%20seraphine.png") === true;
+    window._closePubWelcome("verdantis:smoke-welcome-west");
+    window.renderPubPanel();
+    window._onPanelSwitch = originalArrivalPanelHook;
+    window.setBattleMode("boss");
+    checks.raidGuideContext = document.querySelector('.battle-guide-copy[data-guide-mode="boss"]')?.hidden === false
+      && document.querySelector('.battle-guide-copy[data-guide-mode="farming"]')?.hidden === true;
+    window.setBattleMode("farming");
+    checks.farmingGuideContext = document.querySelector('.battle-guide-copy[data-guide-mode="farming"]')?.hidden === false;
+    checks.sidebarIconSet = document.querySelectorAll('.sidebar-nav .nav-icon svg').length >= 15;
+    checks.dashboardWelcomePersonalized = document.getElementById("panel-welcome")?.textContent.includes(window._charData?.name || "") === true
+      && document.getElementById("panel-welcome")?.textContent.includes("realm awaits") === true;
+    window.openProfilePicturePanel();
+    checks.profilePicturePanel = document.getElementById("profile-picture-modal")?.style.display === "flex"
+      && !!document.querySelector("#profile-picture-large img, #profile-picture-large span");
+    window.editProfilePicture();
+    checks.profilePictureEditOpensExistingEditor = document.getElementById("avatar-modal")?.style.display === "flex";
+    window.closeAvatarModal();
+    window._onPanelSwitch = originalPanelHook;
 
   } catch (e) { window.__smokeErrors.push(String(e)); }
   const out = document.createElement("pre");
