@@ -2,7 +2,7 @@
 export function createMarketSystem({
   db, collection, query, orderBy, where, limit, startAfter, getDocs, httpsCallable,
   getFunctionsInstance, getUid, getCharData, isAutoBattleRunning,
-  getItemType, getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
+  getItemType, getItemIcon, renderItemArtwork, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
   ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, refreshCharData, syncAllDisplays,
   incrementQuest, logActivity, openBuyModal,
 }) {
@@ -100,8 +100,6 @@ window.openItemStatModal = function(name, enchantLevel) {
     if (found) { foodData = found; break; }
   }
 
-  const icon = recipeData?.icon || potionData?.icon || foodData?.icon || getItemIcon(baseName);
-
   // Build stat lines for equipment
   const STAT_LABELS = { str:'Strength', int:'Intelligence', def:'Defense', dex:'Dexterity', hp:'HP Bonus' };
   const GRADE_COLOURS = { E:'#aaa', D:'#70c090', C:'#5b9fe0', B:'#c9a84c', A:'#b86fde', S:'#e05555' };
@@ -150,7 +148,7 @@ window.openItemStatModal = function(name, enchantLevel) {
   }
 
   const modal = document.getElementById('item-stat-modal');
-  document.getElementById('istat-icon').textContent  = icon;
+  document.getElementById('istat-icon').innerHTML    = renderItemArtwork(baseName);
   document.getElementById('istat-name').textContent  = baseName;
   document.getElementById('istat-body').innerHTML    = bodyHtml;
   modal.style.display = 'flex';
@@ -531,7 +529,7 @@ window.renderPlayerMarketListings = function() {
     }
     const cls = l.marketClass || window._classifyExistingListing?.(l) || 'Resources';
     el.innerHTML = `
-      <div class="listing-item-icon">${l.itemIcon && l.itemIcon !== '📦' ? l.itemIcon : getItemIcon(l.itemName)}</div>
+      <div class="listing-item-icon">${renderItemArtwork(l.itemName)}</div>
       <div class="listing-item-name">${l.itemName}</div>
       <div class="listing-item-class" style="font-family:var(--font-mono);font-size:0.6rem;letter-spacing:0.1em;color:var(--gold-dim);text-transform:uppercase;margin:2px 0">${cls}</div>
       <div class="listing-item-qty">Qty: ${l.qty}</div>

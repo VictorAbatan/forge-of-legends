@@ -34,6 +34,14 @@ a{color:var(--gold);text-decoration:none}a:hover{color:var(--gold-light)}
 @media (max-width: 500px) {
   .toast { bottom: 50%; padding: 12px 16px; }
 }
+
+/* Shared CC0 item art used by player and deity item displays. */
+.item-art-image { display:inline-block; width:1.55em; height:1.55em; object-fit:contain; vertical-align:middle; filter:brightness(0) saturate(100%) invert(76%) sepia(33%) saturate(685%) hue-rotate(5deg) brightness(97%) contrast(91%); }
+.item-art-pair { display:inline-block; position:relative; width:1.55em; height:1.55em; vertical-align:middle; }
+.item-art-pair-piece { position:absolute; top:0.08em; width:0.92em!important; height:1.4em!important; object-fit:contain; }
+.item-art-pair-piece:first-child { left:0.05em; transform:rotate(-24deg); }
+.item-art-pair-piece:last-child { right:0.02em; transform:rotate(24deg); }
+.item-art-fallback { display:inline-flex; width:1.55em; height:1.55em; align-items:center; justify-content:center; color:var(--gold); font-size:1em; vertical-align:middle; }
 .loading-overlay{position:fixed;inset:0;z-index:100;background:var(--ink);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px;transition:opacity .4s}
 .loading-overlay.hidden{opacity:0;pointer-events:none}
 .loading-title{font-family:var(--ff-display);font-size:1.5rem;color:var(--gold);letter-spacing:.2em;animation:pulse 1.5s ease-in-out infinite}

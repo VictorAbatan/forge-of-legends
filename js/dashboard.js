@@ -2,6 +2,7 @@ import { createConsumableActions } from "./consumables.js?v=1";
 import { createEquipmentActions } from "./equipment.js?v=1";
 import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
 import { createMarketSystem } from "./market.js?v=2";
+import { renderItemArtwork } from "./item-art.js?v=2";
 import { createQuestSystem } from "./quests.js?v=1";
 import { createChatMentionSystem } from "./chatMentions.js?v=1";
 import { BOSS_LIST, loadFirestoreBosses } from "./bosses.js?v=1";
@@ -17,6 +18,8 @@ import { createRaidTurnActions } from "./raidTurnActions.js?v=1";
 import { createRaidStarter } from "./raidStarter.js?v=1";
 import { renderCharacterProfile, getStatAllocationSync } from "./characterProfile.js?v=2";
 import { auth, db, storage } from "../firebase/firebase.js";
+import { initEwaGuide } from "./ewa-guide.js?v=2";
+import { loadEwaUserData, shouldAutoStartEwaIntro } from "./ewa-state.js?v=1";
 import {
   onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
@@ -226,6 +229,9 @@ function loadWorldDevelopmentEventsForPlayers() {
     }).join('');
     // Add button to open full World Development panel
     listEl.innerHTML += `<div style='text-align:center;margin-top:10px'><button class='btn-secondary' style='font-size:0.8em;width:auto' onclick='switchPanel("worlddev")'>View All World Developments</button></div>`;
+  }, error => {
+    console.warn('[World Development] Could not load active events:', error);
+    listEl.innerHTML = '<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">World developments could not be loaded. Please try again later.</p>';
   });
 }
 
@@ -569,11 +575,11 @@ window._resolveEquipGrade = function(name) {
 // enchant badge, base stats + enchant bonus.
 // Cross-references window._allInvItems by base name to find enchantLevel/grade.
 function _renderEquipPanel(charData) {
-  return renderEquipPanel(charData, { getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS });
+  return renderEquipPanel(charData, { getItemIcon, renderItemArtwork, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS });
 }
 
 createEquipmentActions({
-  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, getItemIcon, itemAction: _itemAction,
+  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, getItemIcon, renderItemArtwork, itemAction: _itemAction,
   renderEquipPanel: _renderEquipPanel, populateDashboard, showToast,
 });
 
@@ -1273,7 +1279,7 @@ function updateQuotaProgress(submit=false) {
       <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;margin-bottom:4px">`;
     toList.forEach(item => {
       html += `<div style="display:flex;align-items:center;justify-content:space-between;background:var(--ink3);border-radius:6px;padding:7px 12px">
-        <span style="color:var(--text);font-size:0.87rem">${getItemIcon(item.name)} ${item.name} <span style="color:var(--text-dim);font-size:0.75rem">(\xd7${item.qty})</span></span>
+        <span style="color:var(--text);font-size:0.87rem">${renderItemArtwork(item.name)} ${item.name} <span style="color:var(--text-dim);font-size:0.75rem">(\xd7${item.qty})</span></span>
         <span style="color:var(--gold);font-size:0.78rem;font-family:var(--font-mono)">${item.price}🪙 ea</span>
       </div>`;
     });
@@ -1990,13 +1996,18 @@ export function initDashboard() {
     if (!user) { window.location.href = "auth.html"; return; }
     _uid = user.uid;
     _chatMentions.listen();
-    // Guard: if this user is a deity, they don't belong on the player dashboard
+    // Guard deity accounts and safely resume an interrupted first-entry guide.
+    // A missing/unavailable intro record never blocks the normal dashboard.
+    let _userGuideData = {};
     try {
-      const _userRoleSnap = await getDoc(doc(db, "users", user.uid));
-      if (_userRoleSnap.exists() && _userRoleSnap.data().role === "deity") {
+      _userGuideData = await loadEwaUserData(user.uid);
+      if (_userGuideData.role === "deity") {
         window.location.href = "deity-dashboard.html"; return;
       }
     } catch(_) { /* non-critical, continue */ }
+    if (shouldAutoStartEwaIntro(user.uid, _userGuideData)) {
+      window.location.href = "ewa-intro.html"; return;
+    }
     window.loadNotifications();
     window.loadDivineVisions();
     try {
@@ -2019,6 +2030,8 @@ export function initDashboard() {
       window.startBestowWatcher();
       window.startFaithWatcher();
       populateDashboard(_charData);
+      try { initEwaGuide(_charData, user.uid); }
+      catch (guideError) { console.warn('[Ewa] Guide panel could not initialise:', guideError); }
       _initPassiveRegen(); // begin offline catch-up + live regen interval
 
       loadPublicStoryQuests().catch(err => {
@@ -3007,7 +3020,7 @@ function getItemIcon(name) {
 }
 
 createInventorySystem({
-  getItemType, getItemIcon, getCharData: () => _charData, itemAction: _itemAction,
+  getItemType, getItemIcon, renderItemArtwork, getCharData: () => _charData, itemAction: _itemAction,
   refreshCharData, syncAllDisplays: _syncAllDisplays, logActivity, inkConfirm,
 });
 
@@ -4707,7 +4720,7 @@ const { buyItem, sellItem, loadPlayerListings, getItemRarity: _getItemRarity } =
   db, collection, query, orderBy, where, limit, startAfter, getDocs, httpsCallable,
   getFunctionsInstance: () => functions, getUid: () => _uid, getCharData: () => _charData,
   isAutoBattleRunning: () => _autoBattleRunning,
-  getItemType, getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
+  getItemType, getItemIcon, renderItemArtwork, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
   ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, refreshCharData, syncAllDisplays: _syncAllDisplays,
   incrementQuest: _incrementQuest, logActivity, openBuyModal: (...args) => window.openBuyModal(...args),
 });
@@ -9058,7 +9071,7 @@ function renderEquipmentRecipes(grade) {
       ? `<div class="recipe-stats">${Object.entries(r.stats).map(([k,v]) => `<span class="recipe-stat-badge">+${v} ${STAT_LABELS[k]||k.toUpperCase()}</span>`).join('')}</div>`
       : '';
     return `<div class="recipe-card">
-      <div class="recipe-icon">${r.icon||getItemIcon(r.name)}</div>
+      <div class="recipe-icon">${renderItemArtwork(r.name)}</div>
       <div class="recipe-name">${r.name}</div>
       <div class="recipe-type">${r.type}</div>
       ${statsHtml}
@@ -9081,7 +9094,7 @@ function renderFoodRecipes(type) {
     const effectHtml = r.effect ? `<div class="recipe-effect">${r.effect}</div>` : '';
     const gradeHtml  = r.grade  ? `<div class="recipe-type">${r.grade}</div>` : '';
     return `<div class="recipe-card">
-      <div class="recipe-icon">${r.icon||getItemIcon(r.name)}</div>
+      <div class="recipe-icon">${renderItemArtwork(r.name)}</div>
       <div class="recipe-name">${r.name}</div>
       ${gradeHtml}
       ${effectHtml}
@@ -9103,7 +9116,7 @@ function renderPotionRecipes(type) {
       : '';
     if (type === 'Other') {
       return `<div class="recipe-card">
-        <div class="recipe-icon">${r.icon||getItemIcon(r.name)}</div>
+        <div class="recipe-icon">${renderItemArtwork(r.name)}</div>
         <div class="recipe-name">${r.name}</div>
         <div class="recipe-effect">${r.effect}</div>
         <div class="recipe-cost">${r.cost} 🪙</div>
@@ -9112,7 +9125,7 @@ function renderPotionRecipes(type) {
     }
     const reqs = r.requires ? r.requires.map(req => `${req.qty}x ${req.name}`).join(', ') : '';
     return `<div class="recipe-card">
-      <div class="recipe-icon">${r.icon||getItemIcon(r.name)}</div>
+      <div class="recipe-icon">${renderItemArtwork(r.name)}</div>
       <div class="recipe-name">${r.name}</div>
       <div class="recipe-type">${r.type}</div>
       <div class="recipe-effect">${r.effect}</div>

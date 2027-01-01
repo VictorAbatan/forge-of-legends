@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#171418" />
+  <title>Ẹwà — Forge of Legends</title>
+  <link rel="stylesheet" href="../css/global.css" />
+  <link rel="stylesheet" href="../css/ewa.css?v=2" />
+</head>
+<body class="ewa-intro-page">
+  <main class="ewa-intro-scene" aria-label="Meet Ẹwà">
+    <a class="ewa-wordmark" href="../index.html" aria-label="Forge of Legends home">✦ <span>FORGE OF LEGENDS</span></a>
+    <div class="ewa-intro-layout">
+      <div class="ewa-intro-portrait-wrap">
+        <div class="ewa-intro-rune" aria-hidden="true">✧</div>
+        <img id="ewa-intro-portrait" class="ewa-intro-portrait" src="../assets/art/characters/ewa-optimized/welcoming%20ewa-1024.png" alt="Ẹwà welcomes you to the realm" fetchpriority="high" />
+        <div class="ewa-intro-name">Ẹwà <span>Keeper of the old paths</span></div>
+      </div>
+      <section class="ewa-intro-dialogue" aria-labelledby="ewa-intro-heading">
+        <div class="ewa-kicker">A NEW CHAPTER BEGINS</div>
+        <h1 id="ewa-intro-heading">A meeting on the road</h1>
+        <div class="ewa-dialogue-rule" aria-hidden="true"><span>✦</span></div>
+        <p id="ewa-intro-text" class="ewa-dialogue-text" aria-live="polite" aria-atomic="true">The old paths have brought you here.</p>
+        <div class="ewa-intro-progress" aria-label="Introduction progress">
+          <div class="ewa-progress-track"><span id="ewa-intro-progress-fill"></span></div>
+          <span id="ewa-intro-progress-label">1 / 4</span>
+        </div>
+        <div class="ewa-intro-actions">
+          <button id="ewa-intro-continue" class="ewa-action-primary" type="button">CONTINUE <span aria-hidden="true">→</span></button>
+          <button id="ewa-intro-skip" class="ewa-action-secondary" type="button">SKIP INTRODUCTION</button>
+        </div>
+        <p id="ewa-intro-notice" class="ewa-intro-notice" role="status" hidden></p>
+      </section>
+    </div>
+    <div class="ewa-intro-footer">THE REALM AWAITS YOUR STORY</div>
+  </main>
+  <script type="module" src="../js/ewa-intro.js?v=2"></script>
+</body>
+</html>

@@ -31,11 +31,13 @@
 .auth-content, .create-container > * {
   border-color: rgba(213, 177, 96, .35);
 }
-.auth-form, .create-card, .create-section, .creation-panel {
+.auth-form, .forgot-panel, .create-card, .create-section, .creation-panel {
   border-radius: var(--gothic-radius-panel);
-  background: var(--gothic-surface);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(29, 24, 31, .66);
+  border: 1px solid rgba(218, 184, 104, .34);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .3), inset 0 1px rgba(255, 255, 255, .055);
+  backdrop-filter: blur(18px) saturate(128%);
+  -webkit-backdrop-filter: blur(18px) saturate(128%);
 }
 .landing-nav { background: linear-gradient(to bottom, rgba(17, 13, 18, .94), rgba(17, 13, 18, .12)); }
 .nav-cta, .btn-outline { border-radius: 12px; }
@@ -43,7 +45,8 @@
 
 .auth-content, .auth-form, .field-group, .input-wrap { min-width: 0; }
 .auth-content { width: min(100%, 520px); }
-.auth-form { width: 100%; box-sizing: border-box; }
+.auth-form { width: 100%; box-sizing: border-box; padding: 24px clamp(18px, 4vw, 26px); }
+.forgot-panel { width: 100%; box-sizing: border-box; padding: 22px clamp(18px, 4vw, 26px); }
 .auth-right { box-sizing: border-box; }
 .auth-back, .auth-tabs, .auth-form > * { max-width: 100%; box-sizing: border-box; }
 .auth-form .field-input, .auth-form .input-wrap { width: 100%; max-width: 100%; box-sizing: border-box; }
@@ -56,6 +59,19 @@
 .auth-google-btn:hover { background: rgba(213,177,96,.12); border-color: rgba(213,177,96,.72); }
 .auth-google-btn span { font: 700 1.05rem Arial, sans-serif; color: #e8c86f; }
 .auth-google-btn:disabled { opacity: .65; cursor: wait; }
+
+/* Keep Chrome and Edge saved credentials within the dark entry theme. */
+.auth-form .field-input:-webkit-autofill,
+.auth-form .field-input:-webkit-autofill:hover,
+.auth-form .field-input:-webkit-autofill:focus,
+.auth-form .field-input:-webkit-autofill:active {
+  -webkit-text-fill-color: var(--text) !important;
+  caret-color: var(--text);
+  -webkit-box-shadow: 0 0 0 1000px rgba(29, 24, 29, .98) inset !important;
+  box-shadow: 0 0 0 1000px rgba(29, 24, 29, .98) inset !important;
+  border-color: rgba(213, 177, 96, .42) !important;
+  transition: background-color 9999s ease-out 0s;
+}
 
 @media (max-width: 760px) {
   .landing-bg {
@@ -75,10 +91,11 @@
   .auth-content { width: 100%; max-width: 520px; }
   .auth-tabs { width: 100%; }
   .auth-tab { min-width: 0; padding-inline: 10px; }
-  .auth-form { padding: 20px 16px; }
+  .auth-form { padding: 20px clamp(18px, 5vw, 24px); }
+  .forgot-panel { padding: 20px clamp(18px, 5vw, 24px); }
   .role-card { padding: 12px 8px; }
 }
 
 @supports not ((backdrop-filter: blur(1px))) {
-  .auth-form, .create-card, .create-section, .creation-panel { background: #211c21; }
+  .auth-form, .forgot-panel, .create-card, .create-section, .creation-panel { background: rgba(33, 28, 33, .94); }
 }

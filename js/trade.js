@@ -21,6 +21,7 @@
 
 import { db, app } from "../firebase/firebase.js";
 import { chatMessagesPath } from "./chatRoute.js";
+import { renderItemArtwork } from "./item-art.js?v=2";
 import {
   doc, getDoc, getDocFromServer, addDoc,
   collection, onSnapshot, serverTimestamp,
@@ -762,7 +763,7 @@ function _renderTradeModal(trade, tradeId) {
     } else {
       mineZone.innerHTML = myItems.map(item => `
         <div class="trade-offer-item">
-          <span class="trade-item-icon">${item.icon || _getIcon(item.name)}</span>
+          <span class="trade-item-icon">${renderItemArtwork(item.name)}</span>
           <span class="trade-item-name">${item.name}</span>
           <span class="trade-item-qty">×${item.qty}</span>
           ${!myConfirmed && isParticipant ? `<button class="trade-remove-item" onclick="window.removeTradeItem('${tradeId}','${item.name}')">✕</button>` : ''}
@@ -782,7 +783,7 @@ function _renderTradeModal(trade, tradeId) {
     } else {
       theirZone.innerHTML = theirItems.map(item => `
         <div class="trade-offer-item">
-          <span class="trade-item-icon">${item.icon || _getIcon(item.name)}</span>
+          <span class="trade-item-icon">${renderItemArtwork(item.name)}</span>
           <span class="trade-item-name">${item.name}</span>
           <span class="trade-item-qty">×${item.qty}</span>
         </div>`).join('');
@@ -942,7 +943,7 @@ function _renderTradePickerItems(items, filter) {
   }
   grid.innerHTML = filtered.map(item => `
     <div class="trade-picker-item" onclick="window._pickTradeItem('${item.name.replace(/'/g, "\'")}')">
-      <div class="trade-picker-icon">${item.icon || _getIcon(item.name)}</div>
+      <div class="trade-picker-icon">${renderItemArtwork(item.name)}</div>
       <div class="trade-picker-name">${item.name}${item.equipped ? ' <span style="color:#c9a84c;font-size:0.6rem">(E)</span>' : ''}</div>
       <div class="trade-picker-qty">×${item.qty}</div>
     </div>`).join('');
@@ -960,7 +961,7 @@ window._pickTradeItem = function(itemName) {
 
   grid.innerHTML = `
     <div class="trade-picker-qty-prompt">
-      <div style="font-size:1.4rem">${_getIcon(itemName)}</div>
+      <div class="trade-picker-icon">${renderItemArtwork(itemName)}</div>
       <div style="font-weight:600;margin:6px 0">${itemName}</div>
       <div style="color:var(--text-dim);font-size:0.8rem;margin-bottom:10px">You own: ${max}</div>
       <div style="display:flex;align-items:center;gap:8px;justify-content:center">
@@ -1002,7 +1003,7 @@ export function renderTradeCard(trade, tradeId, el) {
       const name = String(i.name || 'Item');
       return `
       <div class="tc-item">
-        <span>${_tradeEscapeHtml(i.icon || _getIcon(name))}</span>
+        <span class="trade-item-icon">${renderItemArtwork(name)}</span>
         <span>${_tradeEscapeHtml(name)}</span>
         <span class="tc-qty">×${_tradeNumber(i.qty)}</span>
       </div>`;

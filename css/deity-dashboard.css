@@ -839,6 +839,7 @@ select.dnpc-select option:checked {
   color:var(--gold); min-width:16px; text-align:center;
 }
 .reward-selected-icon { font-size:1rem; }
+.reward-selected-icon .item-art-image { width:1.5em; height:1.5em; }
 .reward-selected-name { flex:1; color:var(--text); display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
 .reward-qty-input {
   width:48px; padding:3px 6px; font-size:0.8rem; text-align:center;
@@ -1639,6 +1640,7 @@ button,
 }
 .punish-item-row:hover { background: rgba(255,255,255,0.04); }
 .punish-item-icon { font-size: 1rem; flex-shrink: 0; }
+.punish-item-icon .item-art-image { width:1.5em; height:1.5em; }
 .punish-item-name { flex: 1; color: var(--text); }
 
 /* Punish button style */

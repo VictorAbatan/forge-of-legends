@@ -152,7 +152,7 @@ setTimeout(async () => {
     statGridWidth: document.querySelector("#panel-home .stat-grid")?.getBoundingClientRect().width,
     firstStatWidth: document.querySelector("#panel-home .stat-card")?.getBoundingClientRect().width,
     horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-    characterGuideAbsent: !document.querySelector(".maerwen-guide, .hero-maerwen, .auth-maerwen, .create-maerwen")
+    characterGuideAbsent: !document.querySelector(".ewa-guide, .hero-ewa, .auth-ewa, .create-ewa")
   };
   out.textContent = JSON.stringify({ checks, initialLayout, metrics, errors: window.__smokeErrors });
   document.body.appendChild(out);

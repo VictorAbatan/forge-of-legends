@@ -184,6 +184,7 @@
   text-shadow: 0 2px 6px rgba(0,0,0,1), 0 1px 2px rgba(0,0,0,1);
 }
 .trade-item-icon { font-size: 1.1rem; flex-shrink: 0; }
+.trade-item-icon .item-art-image { width:1.6em; height:1.6em; }
 .trade-item-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .trade-item-qty  { color: #f0c84a; font-size: 0.78rem; flex-shrink: 0; font-weight: 700; }
 .trade-remove-item {
@@ -369,6 +370,7 @@
   border-color: #c9a84c66;
 }
 .trade-picker-icon { font-size: 1.5rem; }
+.trade-picker-icon .item-art-image { width:2em; height:2em; }
 .trade-picker-name { font-size: 0.68rem; color: #f0e8d0; font-weight: 600; text-align: center; line-height: 1.2; text-shadow: 0 1px 3px rgba(0,0,0,0.9); }
 .trade-picker-qty  { font-size: 0.65rem; color: #f0c84a; font-weight: 700; }
 .trade-picker-empty {

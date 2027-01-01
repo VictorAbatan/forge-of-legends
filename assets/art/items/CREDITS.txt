@@ -1,0 +1,13 @@
+Forge of Legends item artwork credits
+
+CoMiGo, “CC0 Hand-drawn Fantasy Icon Pack”
+https://comigo.itch.io/fantasy-icons-ink
+License: CC0 1.0 Universal (per creator's itch.io page and included README).
+The creator describes the icons as hand-drawn. This project uses the white PNG icon files, recolored with CSS for the game's dark UI.
+
+Mark Gosbell, “75+ Free RPG Item Icons (PNG or SVG)”
+https://markgosbell.itch.io/75-free-rpg-item-icons-png-or-svg
+License: Creative Commons Zero v1.0 Universal (CC0), as stated on the creator's itch.io page. The creator states that no generative AI was used.
+This project uses selected PNG icons from the pack.
+
+No gameplay data or item definitions were changed for this art migration.

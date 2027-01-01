@@ -7,6 +7,7 @@ import { auth, db } from "../firebase/firebase.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { doc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { showToast, hideLoading } from "./auth.js";
+import { initialiseEwaIntro } from "./ewa-state.js";
 
 // ── State ─────────────────────────────────────────────────────────────────────
 const state = {
@@ -319,7 +320,10 @@ async function createCharacter() {
 
   try {
     await setDoc(doc(db, "characters", state.uid), charDoc);
-    window.location.href = "dashboard.html";
+    // Keep onboarding state on the user document: character creation rules intentionally
+    // require an exact, security-validated character schema.
+    void initialiseEwaIntro(state.uid, charDoc);
+    window.location.href = "ewa-intro.html";
   } catch (err) {
     console.error(err);
     showToast("Failed to save character. Try again.", "error");

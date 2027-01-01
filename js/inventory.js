@@ -1,5 +1,5 @@
 // Inventory display and material-sale interface.
-export function renderEquipPanel(charData, { getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS }) {
+export function renderEquipPanel(charData, { getItemIcon, renderItemArtwork, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS }) {
   const panel = document.getElementById('equip-panel');
   if (!panel) return;
 
@@ -44,7 +44,7 @@ export function renderEquipPanel(charData, { getItemIcon, EQUIP_WEAPON_STATS, EQ
       ? statParts.join(' &thinsp;·&thinsp; ')
       : (isEmpty ? '' : '<span style="color:var(--text-dim);font-style:italic">—</span>');
 
-    const icon = baseName ? getItemIcon(baseName) : '—';
+    const icon = baseName ? renderItemArtwork(baseName) : '—';
     const gradeBadge   = !isEmpty ? `<span class="equip-item-grade" style="color:${gradeCol};border-color:${gradeCol}33;background:${gradeCol}11">${grade}</span>` : '';
     const enchantBadge = enchantLevel > 0 ? `<span class="equip-item-enchant">✨ +${enchantLevel}</span>` : '';
     const displayName  = isEmpty
@@ -75,7 +75,7 @@ export function renderEquipPanel(charData, { getItemIcon, EQUIP_WEAPON_STATS, EQ
 
 
 export function createInventorySystem({
-  getItemType, getItemIcon, getCharData, itemAction, refreshCharData,
+  getItemType, getItemIcon, renderItemArtwork, getCharData, itemAction, refreshCharData,
   syncAllDisplays, logActivity, inkConfirm,
 }) {
 window.renderInventory = function(items) {
@@ -134,7 +134,7 @@ window.renderInventory = function(items) {
     const safeBase = baseName.replace(/'/g, "\\'");
     return `
     <div class="inv-item" data-type="${type}">
-      <div class="inv-item-icon">${getItemIcon(baseName)}</div>
+      <div class="inv-item-icon">${renderItemArtwork(baseName)}</div>
       <div class="inv-item-name">${baseName}${enchantSuffix}</div>
       ${!isEquipment ? `<div class="inv-item-qty">x${item.qty ?? 1}</div>` : ''}
       ${isConsumable ? `<button class="vendor-buy-btn" style="margin-top:6px;font-size:0.6rem;padding:3px 8px" onclick="useItem('${safeBase}','${isFood?'food':'potion'}')">USE</button>` : ''}

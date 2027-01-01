@@ -1,6 +1,6 @@
 // Equipment selection and actions for the player dashboard.
 export function createEquipmentActions({
-  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, getItemIcon, itemAction,
+  ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, getItemIcon, renderItemArtwork, itemAction,
   renderEquipPanel, populateDashboard, showToast,
 }) {
 window.closeEquipModal = function() {
@@ -101,7 +101,7 @@ window.openEquipModal = function(type) {
       ? `<span style="font-family:var(--font-mono);font-size:0.55rem;padding:1px 5px;border-radius:5px;margin-left:4px;background:rgba(128,128,128,0.1);color:var(--text-dim)">${item.grade}</span>`
       : '';
     return `<div class="equip-modal-item" data-idx="${idx}" tabindex="0" style="display:flex;align-items:center;gap:10px;padding:10px 8px;cursor:pointer;border-radius:8px;border:1px solid transparent;margin-bottom:6px;transition:background 0.15s">
-      <span style="font-size:1.2rem;width:2.2em;text-align:center;flex-shrink:0">${getItemIcon(baseName)}</span>
+      <span class="equip-modal-art">${renderItemArtwork(baseName)}</span>
       <span style="flex:1;font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${baseName}${gradeBadge}${enchantBadge}</span>
       ${_countFor(item) > 1 ? `<span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-dim)">×${_countFor(item)}</span>` : ''}
     </div>`;

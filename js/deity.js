@@ -641,7 +641,7 @@ function renderQuestRewardPicker() {
         ${selected.map((item, idx) => `
           <div class="reward-selected-row">
             <span class="reward-selected-num">${idx + 1}</span>
-            <span class="reward-selected-icon">${item.icon || "📦"}</span>
+            <span class="reward-selected-icon">${renderItemArtwork(item.name)}</span>
             <span class="reward-selected-name">${item.name}${getBadge(item)}</span>
             <input type="number" min="1" value="${item.qty}" data-name="${item.name}" class="reward-qty-input"/>
             <button data-name="${item.name}" class="reward-remove-btn">✕</button>
@@ -679,7 +679,7 @@ function renderQuestRewardPicker() {
     listDiv.innerHTML = items.map(item => {
       const isSelected = !!selected.find(s => s.name === item.name);
       return `<button class="reward-item-btn${isSelected ? ' selected' : ''}" data-name="${item.name}">
-        ${item.icon || "📦"} ${item.name}${getBadge(item)}
+        ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
         ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
         ${isSelected ? `<span class="reward-item-check">✓</span>` : ""}
       </button>`;
@@ -708,7 +708,7 @@ function renderQuestRewardPicker() {
         ? items.map(item => {
             const isSelected = !!selected.find(s => s.name === item.name);
             return `<button class="reward-item-btn${isSelected ? ' selected' : ''}" data-name="${item.name}">
-              ${item.icon || "📦"} ${item.name}${getBadge(item)}
+              ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
               ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
               ${isSelected ? `<span class="reward-item-check">✓</span>` : ""}
             </button>`;
@@ -788,7 +788,7 @@ function renderFactionQuestRewardPicker() {
         ${selected.map((item, idx) => `
           <div class="reward-selected-row">
             <span class="reward-selected-num">${idx + 1}</span>
-            <span class="reward-selected-icon">${item.icon || "📦"}</span>
+            <span class="reward-selected-icon">${renderItemArtwork(item.name)}</span>
             <span class="reward-selected-name">${item.name}${getBadge(item)}</span>
             <input type="number" min="1" value="${item.qty}" data-name="${item.name}" class="reward-qty-input"/>
             <button data-name="${item.name}" class="reward-remove-btn">✕</button>
@@ -821,7 +821,7 @@ function renderFactionQuestRewardPicker() {
     listDiv.innerHTML = items.map(item => {
       const isSelected = !!selected.find(s => s.name === item.name);
       return `<button class="reward-item-btn${isSelected ? ' selected' : ''}" data-name="${item.name}">
-        ${item.icon || "📦"} ${item.name}${getBadge(item)}
+        ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
         ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
         ${isSelected ? `<span class="reward-item-check">✓</span>` : ""}
       </button>`;
@@ -847,7 +847,7 @@ function renderFactionQuestRewardPicker() {
         ? filtItems.map(item => {
             const isSel = !!selected.find(s => s.name === item.name);
             return `<button class="reward-item-btn${isSel ? ' selected' : ''}" data-name="${item.name}">
-              ${item.icon||"📦"} ${item.name}${getBadge(item)}
+              ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
               ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
               ${isSel ? `<span class="reward-item-check">✓</span>` : ""}
             </button>`;
@@ -932,7 +932,7 @@ function renderBestowItemPicker() {
         ${selected.map((item, idx) => `
           <div class="reward-selected-row">
             <span class="reward-selected-num">${idx + 1}</span>
-            <span class="reward-selected-icon">${item.icon || "📦"}</span>
+            <span class="reward-selected-icon">${renderItemArtwork(item.name)}</span>
             <span class="reward-selected-name">${item.name}${getBadge(item)}</span>
             <input type="number" min="1" value="${item.qty}" data-name="${item.name}" class="reward-qty-input"/>
             <button data-name="${item.name}" class="reward-remove-btn">✕</button>
@@ -965,7 +965,7 @@ function renderBestowItemPicker() {
     listDiv.innerHTML = items.map(item => {
       const isSel = !!selected.find(s => s.name === item.name);
       return `<button class="reward-item-btn${isSel ? ' selected' : ''}" data-name="${item.name}">
-        ${item.icon || "📦"} ${item.name}${getBadge(item)}
+        ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
         ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
         ${isSel ? `<span class="reward-item-check">✓</span>` : ""}
       </button>`;
@@ -991,7 +991,7 @@ function renderBestowItemPicker() {
         ? filtItems.map(item => {
             const isSel = !!selected.find(s => s.name === item.name);
             return `<button class="reward-item-btn${isSel ? ' selected' : ''}" data-name="${item.name}">
-              ${item.icon||"📦"} ${item.name}${getBadge(item)}
+              ${renderItemArtwork(item.name)} ${item.name}${getBadge(item)}
               ${item.stats ? `<span class="reward-item-stat">${item.stats}</span>` : ""}
               ${isSel ? `<span class="reward-item-check">✓</span>` : ""}
             </button>`;
@@ -1043,6 +1043,7 @@ document.addEventListener("DOMContentLoaded", () => {
   setTimeout(renderFactionQuestRewardPicker, 300);
 });
 
+import { renderItemArtwork } from "./item-art.js?v=2";
 import { auth, db, storage } from "../firebase/firebase.js";
 import { onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
