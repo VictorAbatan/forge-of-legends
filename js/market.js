@@ -1,11 +1,19 @@
 // Player market, NPC purchases and item previews for the dashboard.
 export function createMarketSystem({
-  db, collection, query, orderBy, where, limit, getDocs, httpsCallable,
+  db, collection, query, orderBy, where, limit, startAfter, getDocs, httpsCallable,
   getFunctionsInstance, getUid, getCharData, isAutoBattleRunning,
   getItemType, getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
   ALL_WEAPON_NAMES, ALL_ARMOR_NAMES, refreshCharData, syncAllDisplays,
   incrementQuest, logActivity, openBuyModal,
 }) {
+const MARKET_PAGE_SIZE = 100;
+let _marketBrowseCursor = null;
+let _marketBrowseHasMore = true;
+let _marketBrowseLoading = false;
+let _marketMineCursor = null;
+let _marketMineHasMore = true;
+let _marketMineLoading = false;
+let _marketLoadGeneration = 0;
 // ═══════════════════════════════════════════════════
 //  MARKETPLACE
 // ═══════════════════════════════════════════════════
@@ -494,6 +502,7 @@ window.renderPlayerMarketListings = function() {
 
   if (!listings.length) {
     container.innerHTML = `<div class="listing-empty">${showMine ? "You have no listings yet." : "No items found."}</div>`;
+    _appendMarketLoadMore(container, showMine);
     return;
   }
   container.innerHTML = "";
@@ -534,6 +543,82 @@ window.renderPlayerMarketListings = function() {
   if (!displayedAny) {
     container.innerHTML = `<div class="listing-empty">${showMine ? "You have no listings yet." : "No items found."}</div>`;
   }
+  _appendMarketLoadMore(container, showMine);
+};
+
+function _appendMarketLoadMore(container, showMine) {
+  const hasMore = showMine ? _marketMineHasMore : _marketBrowseHasMore;
+  const loading = showMine ? _marketMineLoading : _marketBrowseLoading;
+  if (!hasMore) return;
+  const button = document.createElement("button");
+  button.className = "btn-secondary";
+  button.style.cssText = "display:block;margin:14px auto;padding:9px 18px";
+  button.textContent = loading ? "Loading…" : showMine ? "Load more of my listings" : "Load more listings";
+  button.disabled = loading;
+  button.onclick = () => showMine ? window._loadMoreMyListings?.() : window._loadMoreMarketListings?.();
+  container.appendChild(button);
+}
+
+window._loadMoreMarketListings = async function() {
+  if (_marketBrowseLoading || !_marketBrowseHasMore) return;
+  _marketBrowseLoading = true;
+  const generation = _marketLoadGeneration;
+  window.renderPlayerMarketListings();
+  try {
+    const constraints = [orderBy("listedAt", "desc")];
+    if (_marketBrowseCursor) constraints.push(startAfter(_marketBrowseCursor));
+    constraints.push(limit(MARKET_PAGE_SIZE));
+    const snap = await getDocs(query(collection(db, "marketListings"), ...constraints));
+    if (generation !== _marketLoadGeneration) return;
+    const merged = new Map((window._allMarketListings || []).map(l => [l.id, l]));
+    snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
+    window._allMarketListings = Array.from(merged.values()).sort((a, b) => {
+      const at = a.listedAt?.toMillis ? a.listedAt.toMillis() : 0;
+      const bt = b.listedAt?.toMillis ? b.listedAt.toMillis() : 0;
+      return bt - at;
+    });
+    if (snap.docs.length) _marketBrowseCursor = snap.docs[snap.docs.length - 1];
+    _marketBrowseHasMore = snap.docs.length === MARKET_PAGE_SIZE;
+  } catch (err) {
+    console.error("[Market] Could not load more listings:", err);
+    window.showToast?.("Could not load more listings. Try again.", "error");
+  } finally {
+    if (generation === _marketLoadGeneration) {
+      _marketBrowseLoading = false;
+      window.renderPlayerMarketListings();
+    }
+  }
+};
+
+window._loadMoreMyListings = async function() {
+  if (_marketMineLoading || !_marketMineHasMore) return;
+  _marketMineLoading = true;
+  const generation = _marketLoadGeneration;
+  window.renderPlayerMarketListings();
+  try {
+    const constraints = [where("sellerUid", "==", getUid()), orderBy("listedAt", "desc")];
+    if (_marketMineCursor) constraints.push(startAfter(_marketMineCursor));
+    constraints.push(limit(MARKET_PAGE_SIZE));
+    const snap = await getDocs(query(collection(db, "marketListings"), ...constraints));
+    if (generation !== _marketLoadGeneration) return;
+    const merged = new Map((window._myMarketListings || []).map(l => [l.id, l]));
+    snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
+    window._myMarketListings = Array.from(merged.values()).sort((a, b) => {
+      const at = a.listedAt?.toMillis ? a.listedAt.toMillis() : 0;
+      const bt = b.listedAt?.toMillis ? b.listedAt.toMillis() : 0;
+      return bt - at;
+    });
+    if (snap.docs.length) _marketMineCursor = snap.docs[snap.docs.length - 1];
+    _marketMineHasMore = snap.docs.length === MARKET_PAGE_SIZE;
+  } catch (err) {
+    console.error("[Market] Could not load more of your listings:", err);
+    window.showToast?.("Could not load more of your listings. Try again.", "error");
+  } finally {
+    if (generation === _marketLoadGeneration) {
+      _marketMineLoading = false;
+      window.renderPlayerMarketListings();
+    }
+  }
 };
 
 // Best-effort classification for listings created before marketClass was tracked —
@@ -562,24 +647,30 @@ async function loadPlayerListings() {
   const oldAlert = document.getElementById("market-success-msg");
   if (oldAlert) oldAlert.style.display = "none";
   container.innerHTML = `<div class="listing-empty">Loading listings...</div>`;
+  const generation = ++_marketLoadGeneration;
+  _marketBrowseCursor = null;
+  _marketBrowseHasMore = true;
+  _marketBrowseLoading = false;
+  _marketMineCursor = null;
+  _marketMineHasMore = true;
+  _marketMineLoading = false;
 
   try {
-    // FIXED: previously capped at limit(100) ordered by listedAt desc — once 100+
-    // newer listings existed, a player's older (still-active, unsold) listing would
-    // fall outside the window and silently vanish from the market even though the
-    // Firestore doc still existed. We now pull a much larger window so active
-    // listings are effectively never hidden by recency, AND we separately fetch
-    // the current player's own listings (any age, any qty) so sellers can always
-    // find their listings under "My Listings" regardless of how long they've been up.
-    const q    = query(collection(db, "marketListings"), orderBy("listedAt","desc"), limit(1000));
-    const mineQ = query(collection(db, "marketListings"), where("sellerUid","==", getUid()));
+    // Load a small recent page first. Older active listings remain reachable through
+    // explicit pagination, while the seller's own history is loaded separately.
+    const q    = query(collection(db, "marketListings"), orderBy("listedAt","desc"), limit(MARKET_PAGE_SIZE));
+    const mineQ = query(collection(db, "marketListings"), where("sellerUid","==", getUid()), orderBy("listedAt", "desc"), limit(MARKET_PAGE_SIZE));
 
     const [snap, mineSnap] = await Promise.all([getDocs(q), getDocs(mineQ)]);
+    if (generation !== _marketLoadGeneration) return;
 
     window._allMarketListings = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (snap.docs.length) _marketBrowseCursor = snap.docs[snap.docs.length - 1];
+    _marketBrowseHasMore = snap.docs.length === MARKET_PAGE_SIZE;
+    if (mineSnap.docs.length) _marketMineCursor = mineSnap.docs[mineSnap.docs.length - 1];
+    _marketMineHasMore = mineSnap.docs.length === MARKET_PAGE_SIZE;
 
-    // Merge: ensure the player's own listings are present even if they fell
-    // outside the general 1000-item window, then sort by listedAt desc.
+    // Merge the seller's own listings into the browse cache even if they are old.
     const merged = new Map(window._allMarketListings.map(l => [l.id, l]));
     mineSnap.docs.forEach(d => {
       const data = { id: d.id, ...d.data() };
@@ -680,5 +771,5 @@ window._buyListing = async (listingId, name, icon, price, type, maxQty) => {
 };
 
 
-  return { buyItem, sellItem, loadPlayerListings, getItemRarity: _getItemRarity };
+  return { buyItem, sellItem, loadPlayerListings, loadMoreMyListings: () => window._loadMoreMyListings(), getItemRarity: _getItemRarity };
 }

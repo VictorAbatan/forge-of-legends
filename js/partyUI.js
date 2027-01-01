@@ -1,4 +1,4 @@
-export function createPartyUi({ state, getUid, getCharData, displayLevel, db, doc, updateDoc, collection, getDocs, arrayUnion, subscribeParty, storage }) {
+export function createPartyUi({ state, getUid, getCharData, displayLevel, db, doc, updateDoc, collection, query, where, limit, getDocs, gameAction, subscribeParty, storage }) {
   const _partyState = state;
   const _displayLevel = displayLevel;
 window.renderPartyUI = function() {
@@ -274,14 +274,12 @@ window.showJoinPartyModal = function() {
     if (!code) { errorDiv.textContent = 'Enter a party code.'; return; }
     // Fetch party by code
     errorDiv.textContent = 'Searching...';
-    const q = collection(db, 'parties');
-    let found = null;
-    const snap = await getDocs(q);
-    snap.forEach(docSnap => {
-      const d = docSnap.data();
-      if (d.code === code) found = d;
-    });
-    if (!found) { errorDiv.textContent = 'Party not found.'; return; }
+    const snap = await getDocs(query(collection(db, 'parties'), where('code', '==', code), limit(2)));
+    if (snap.empty) { errorDiv.textContent = 'Party not found.'; return; }
+    if (snap.size > 1) { errorDiv.textContent = 'This party code is duplicated. Ask the leader to create a new party.'; return; }
+    const partyDoc = snap.docs[0];
+    const found = { ...partyDoc.data(), id: partyDoc.id };
+    if (found.raid?.active) { errorDiv.textContent = 'This party is in an active raid. Try again after it ends.'; return; }
     // Show preview
     let leaderName = 'Unknown';
     if (found.members && found.leader) {
@@ -313,12 +311,8 @@ window.showJoinPartyModal = function() {
           console.warn('[JOIN DEBUG] Already in a party:', _partyState.id);
           return;
         }
-        const partyDoc = doc(db, 'parties', found.id);
-        await updateDoc(partyDoc, {
-          memberUids: arrayUnion(getCharData().uid),
-          members: arrayUnion({ uid: getCharData().uid, name: getCharData().name, avatar: getCharData().avatarUrl, rank: getCharData().rank || 'Wanderer', level: getCharData().level || 1 })
-        });
-        _partyState.id = found.id;
+        const joined = await gameAction('partyJoin', { code: found.code });
+        _partyState.id = joined.partyId;
         subscribeParty(_partyState.id);
         modal.remove();
         window.showToast('Joined party!', 'success');

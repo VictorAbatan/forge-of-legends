@@ -47,6 +47,13 @@ function countMatches(hand, tableCards) {
   return (hand || []).filter((c) => t.includes(baseId(c))).length;
 }
 const sumVals = (o) => Object.values(o || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+function loanNeeded(amount, balance) {
+  return Math.max(0, Math.floor(Number(amount) || 0) - Math.max(0, Math.floor(Number(balance) || 0)));
+}
+function debtAfterRefund(character, loanRefund) {
+  const debtGold = Math.max(0, Math.floor(Number(character?.debtGold) || 0) - Math.max(0, Math.floor(Number(loanRefund) || 0)));
+  return { debtGold, debtSource: debtGold > 0 ? (character?.debtSource || "Devil's Hand") : null };
+}
 
 // ── Scoring one round (pure) ───────────────────────────────────
 // players: [{uid,name,status,roundsWon,...}], hands: {uid:[cards]}
@@ -202,13 +209,15 @@ function createDhHandlers({ db, FieldValue, HttpsError, rng = Math.random, now =
       const stake = Math.floor(Number(esc.baseStake) || 0);
       const amount = kind === "raise" ? stake : Math.floor(stake / 2);
       const g = gold(c);
-      const loan = Math.max(0, amount - g);
+      const loan = loanNeeded(amount, g);
       const upd = { gold: g - amount };
       if (loan > 0) { upd.debtGold = (Number(c.debtGold) || 0) + loan; upd.debtSource = "Devil's Hand"; }
       tx.update(charRefOf(uid), upd);
 
       const contributions = { ...(esc.contributions || {}) };
       contributions[uid] = (Number(contributions[uid]) || 0) + amount;
+      const loans = { ...(esc.loans || {}) };
+      if (loan > 0) loans[uid] = (Number(loans[uid]) || 0) + loan;
 
       let players = game.players.map((p, i) => i === idx
         ? { ...p, status: kind === "raise" ? "raised" : "folded", totalBet: (p.totalBet || 0) + amount } : { ...p });
@@ -220,7 +229,7 @@ function createDhHandlers({ db, FieldValue, HttpsError, rng = Math.random, now =
       const waiting = players.filter((p) => p.status === "waiting");
       const activeCount = players.filter((p) => p.status !== "folded").length;
       const round = Number(game.round) || 1;
-      let escUpd = { ...esc, contributions, lastActivity: now() };
+      let escUpd = { ...esc, contributions, loans, lastActivity: now() };
 
       if (waiting.length === 0 || activeCount <= 1) {
         // Everyone has acted (or only one player is left): score the round right now.
@@ -292,4 +301,4 @@ function createDhHandlers({ db, FieldValue, HttpsError, rng = Math.random, now =
   return { start, leave, act, advance };
 }
 
-module.exports = { createDhHandlers, scoreRound, scoreGame, countMatches, buildDeck, shuffle, baseId, TOTAL_ROUNDS };
+module.exports = { createDhHandlers, scoreRound, scoreGame, countMatches, buildDeck, shuffle, baseId, loanNeeded, debtAfterRefund, TOTAL_ROUNDS };

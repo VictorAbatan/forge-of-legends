@@ -1054,7 +1054,11 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
       }
       const gold = Number(c.gold) || 0;
       if (gold < FACTION_JOIN_FEE) fail("failed-precondition", `Not enough gold to join (${FACTION_JOIN_FEE} needed).`);
-      tx.update(ref, { faction: name, gold: FieldValue.increment(-FACTION_JOIN_FEE) });
+      tx.update(ref, {
+        faction: name,
+        gold: FieldValue.increment(-FACTION_JOIN_FEE),
+        factionLeaveInfo: { cooldownUntil: until },
+      });
       return { success: true, faction: name, gold: gold - FACTION_JOIN_FEE };
     });
   }
@@ -1069,9 +1073,24 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
       if (!c.faction || c.faction !== name) fail("failed-precondition", "Not in this faction.");
       const gold = Number(c.gold) || 0;
       if (gold < FACTION_LEAVE_FEE) fail("failed-precondition", `Not enough gold to leave (${FACTION_LEAVE_FEE.toLocaleString("en-US")} required).`);
-      const factionLeaveInfo = { cooldownUntil: now() + FACTION_COOLDOWN_MS, taskCompleted: false };
+      const factionLeaveInfo = { cooldownUntil: now() + FACTION_COOLDOWN_MS };
       tx.update(ref, { faction: null, gold: FieldValue.increment(-FACTION_LEAVE_FEE), factionLeaveInfo });
       return { success: true, gold: gold - FACTION_LEAVE_FEE, factionLeaveInfo };
+    });
+  }
+
+  async function completeFactionLeaveTask(uid) {
+    const ref = db.collection("characters").doc(uid);
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) fail("not-found", "Character not found.");
+      const c = snap.data();
+      const info = c.factionLeaveInfo || {};
+      if (!c.faction || !info.task) fail("failed-precondition", "There is no active faction task.");
+      if (info.taskCompleted) fail("failed-precondition", "This faction task is already marked complete.");
+      const factionLeaveInfo = { ...info, taskCompleted: true, taskCompletedAt: now() };
+      tx.update(ref, { factionLeaveInfo });
+      return { success: true, factionLeaveInfo };
     });
   }
 
@@ -1088,9 +1107,17 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
       if (!meSnap.exists || !tSnap.exists) fail("not-found", "Character not found.");
       const me = meSnap.data(), target = tSnap.data();
       if (!me.faction) fail("failed-precondition", "You are not in a faction.");
-      // Leadership = a factionLeaders record for YOUR faction naming YOUR character.
-      const leaders = await db.collection("factionLeaders").where("faction", "==", me.faction).get();
-      if (!leaders.docs.some(d => d.data().leaderName && d.data().leaderName === me.name)) {
+      // The legacy leader profile stores a display name, not a player UID. Require that name
+      // to resolve to exactly one current character in the faction before granting authority.
+      const leaderQuery = db.collection("factionLeaders").where("faction", "==", me.faction);
+      const nameQuery = db.collection("characters").where("name", "==", me.name);
+      const [leaders, nameMatches] = await Promise.all([tx.get(leaderQuery), tx.get(nameQuery)]);
+      const matchingFactionCharacters = nameMatches.docs.filter(d => d.data().faction === me.faction);
+      if (
+        matchingFactionCharacters.length !== 1
+        || matchingFactionCharacters[0].id !== uid
+        || !leaders.docs.some(d => d.data().leaderName === me.name)
+      ) {
         fail("permission-denied", "Only the faction leader can assign a leave task.");
       }
       if (target.faction !== me.faction) fail("failed-precondition", "That player is not in your faction.");
@@ -1169,6 +1196,7 @@ function createItemHandlers({ db, FieldValue, HttpsError, getItemType, random = 
         case "joinFaction":     return joinFaction(uid, data);
         case "leaveFaction":    return leaveFaction(uid, data);
         case "assignLeaveTask": return assignLeaveTask(uid, data);
+        case "completeFactionLeaveTask": return completeFactionLeaveTask(uid);
         case "stampIids":       return stampIids(uid);
         default: fail("invalid-argument", "Unknown action.");
       }

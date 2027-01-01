@@ -27,6 +27,8 @@ let _chatLocationId = null;
 
 // Active onSnapshot unsubs keyed by duelId
 const _duelUnsubs = {};
+let _incomingChallengeUid = null;
+let _incomingChallengeUnsub = null;
 
 // Per-duel action-in-flight lock — prevents double-tap / rapid-click duplicate submissions
 const _duelActionLocks = {};   // duelId → true while a turn write is in progress
@@ -113,45 +115,6 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
   _uid = uid; _charData = charData;
 
   const me = _buildCombatant(charData, uid);
-  const stance = _getActiveStance(charData);
-
-  let targetData = _buildFallbackCombatant(targetUid, targetName);
-  let targetStanceForDuel = 'No Stance';
-  let targetSkillsForDuel = [];
-  if (targetUid.startsWith('npc_')) {
-    // Try unified cache first (covers both location & general-chat NPCs),
-    // then fall back to Firestore — works for general chat (locId='global') too.
-    const npcId    = targetUid.replace('npc_', '');
-    let   npcData  = _findNpcInCache(npcId);
-    if (!npcData) {
-      try {
-        const fetchLocId = _npcLocId(chatTab, chatLocationId || _chatLocationId || '');
-        const npcSnap = await getDoc(doc(db, 'npcs', fetchLocId, 'list', npcId));
-        if (npcSnap.exists()) npcData = { id: npcId, ...npcSnap.data() };
-      } catch (e) { console.warn('[Duel] Could not fetch NPC from Firestore:', e); }
-    }
-    if (npcData) {
-      targetData = _buildCombatant(npcData, targetUid);
-      if (npcData.stances?.length) {
-        const s = npcData.stances[0];
-        targetStanceForDuel = s.name || 'No Stance';
-        targetSkillsForDuel = s.skills || [];
-      } else if (npcData.skills?.length) {
-        targetSkillsForDuel = npcData.skills.slice(0, 3);
-        targetStanceForDuel = npcData.name ? `${npcData.name}'s Style` : 'Combat Stance';
-      }
-    }
-  } else {
-    try {
-      const snap = await getDocFromServer(doc(db, 'characters', targetUid));
-      if (!snap.exists()) throw new Error('Player not found.');
-      targetData = _buildCombatant(snap.data(), targetUid);
-    } catch (e) {
-      console.warn('[Duel] Could not fetch target data:', e);
-      throw new Error('Could not load that player. Please try again.');
-    }
-  }
-
   const tab   = chatTab        || _chatTab        || 'rp';
   const locId = chatLocationId || _chatLocationId || '';
 
@@ -159,80 +122,15 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
     throw new Error('Cannot start duel — chat location unknown. Open the chat first.');
   }
 
-  let duelId, duelRef;
-  if (targetUid.startsWith('npc_')) {
-  duelRef = await addDoc(collection(db, 'chatDuels'), {
-    challengerId:        uid,
-    challengerName:      me.name,
-    challengerData:      me,
-    challengerHp:        me.hp,
-    challengerMana:      me.mana,
-    challengerStance:    stance?.name || 'No Stance',
-    challengerSkills:    stance?.skills || [],
-    targetId:            targetUid,
-    targetName:          targetData.name || targetName,
-    targetData,
-    targetHp:            targetData.hp,
-    targetMana:          targetData.mana,
-    targetMaxHp:         targetData.maxHp,
-    targetMaxMana:       targetData.maxMana,
-    targetStance:        targetStanceForDuel,
-    targetSkills:        targetSkillsForDuel,
-    targetRank:          targetData.rank  || '',
-    targetLevel:         targetData.level || 1,
-    targetAvatar:        targetData.avatarUrl || '',
-    participants:        [uid, targetUid],
-    chatTab:             tab,
-    chatLocationId:      locId,
-    currentTurnUid:      uid,
-    round:               1,
-    status:              'pending',
-    log:                 [],
-    createdAt:           serverTimestamp(),
-  });
-  duelId = duelRef.id;
-  } else {
-    const result = await _serverDuelAction({ action: 'challenge', targetUid, targetName, chatTab: tab, chatLocationId: locId, stanceIndex: window._activeStanceIdx ?? 0 });
-    duelId = result.data.duelId;
-    duelRef = doc(db, 'chatDuels', duelId);
-    targetData = result.data.duel.targetData;
-  }
+  const result = await _serverDuelAction({ action: 'challenge', targetUid, targetName, chatTab: tab, chatLocationId: locId, stanceIndex: window._activeStanceIdx ?? 0 });
+  const duelId = result.data.duelId;
+  const duel = result.data.duel;
+  const snapshot = { ...duel };
 
-  const snapshot = {
-    challengerId:       uid,
-    challengerName:     me.name,
-    challengerData:     me,
-    challengerHp:       me.hp,
-    challengerMana:     me.mana,
-    challengerMaxHp:    me.maxHp,
-    challengerMaxMana:  me.maxMana,
-    challengerStance:   stance?.name || 'No Stance',
-    challengerRank:     me.rank,
-    challengerLevel:    me.level,
-    challengerAvatar:   me.avatarUrl,
-    targetId:           targetUid,
-    targetName:         targetData.name || targetName,
-    targetData,
-    targetHp:           targetData.hp,
-    targetMana:         targetData.mana,
-    targetMaxHp:        targetData.maxHp,
-    targetMaxMana:      targetData.maxMana,
-    targetStance:       targetStanceForDuel,
-    targetSkills:       targetSkillsForDuel,
-    targetRank:         targetData.rank  || '',
-    targetLevel:        targetData.level || 1,
-    targetAvatar:       targetData.avatarUrl || '',
-    status:             'pending',
-    round:              1,
-    currentTurnUid:     uid,
-    chatTab:            tab,
-    chatLocationId:     locId,
-  };
-
-  const cardRef = await _postDuelCard(duelId, tab, locId, me.name, targetName, snapshot);
+  const cardRef = await _postDuelCard(duelId, tab, locId, me.name, duel.targetName, snapshot);
   // Fire card message + notification + messageId update concurrently
   const postWrites = [];
-  if (cardRef && targetUid.startsWith('npc_')) postWrites.push(updateDoc(duelRef, { messageId: cardRef.id }));
+  if (cardRef) postWrites.push(_serverDuelAction({ action:'linkCard', duelId, messageId:cardRef.id }));
   // Skip notification for NPC targets — they don't have a real inbox
   if (!targetUid.startsWith('npc_')) {
     postWrites.push(addDoc(collection(db, 'notifications'), {
@@ -249,7 +147,7 @@ export async function initiateChatDuel(targetUid, targetName, chatTab, chatLocat
   }
   await Promise.all(postWrites);
 
-  window.showToast?.(`⚔️ Challenge sent to ${targetName}! Check the chat.`, '');
+  window.showToast?.(`⚔️ Challenge sent to ${duel.targetName}! Check the chat.`, '');
 }
 
 // ── Accept ─────────────────────────────────────────
@@ -294,16 +192,32 @@ export async function acceptDuelChallenge(duelId) {
 
   const accepted = (await _serverDuelAction({ action: 'accept', duelId, stanceIndex: window._activeStanceIdx ?? 0 })).data;
   Object.assign(newSnapshot, accepted);
+  let liveMessageId = accepted.messageId || duel.messageId || null;
+  let matchingCards = [];
+  if (!liveMessageId) {
+    matchingCards = await _findDuelCardMessages(duelId, tab, locId);
+    if (matchingCards.length) {
+      const linked = await _serverDuelAction({ action:'linkCard', duelId, messageId:matchingCards[0].id });
+      liveMessageId = linked.data?.messageId || matchingCards[0].id;
+    }
+  }
 
   // Update the initial pending card to show it's now active
   const writes = [];
-  if (duel.messageId) {
-    writes.push(_patchDuelCard(duel.messageId, tab, locId, newSnapshot,
+  if (liveMessageId) {
+    writes.push(_patchDuelCard(liveMessageId, tab, locId, newSnapshot,
       `⚔️ ${duel.challengerName} VS ${me.name} — THE DUEL HAS BEGUN!`));
+    for (const extra of matchingCards.filter(card => card.id !== liveMessageId)) {
+      writes.push(_demoteDuelCard(extra.id, tab, locId, newSnapshot,
+        `⚔️ ${duel.challengerName} vs ${me.name} — duplicate card archived`));
+    }
   } else {
     writes.push(_postDuelCard(duelId, tab, locId,
-      duel.challengerName, me.name, newSnapshot).then(cardRef => {
-        // The server owns player duel documents; the next turn posts a fresh live card.
+      duel.challengerName, me.name, newSnapshot).then(async cardRef => {
+        if (cardRef) {
+          const linked = await _serverDuelAction({ action:'linkCard', duelId, messageId:cardRef.id });
+          if (linked.data?.messageId) newSnapshot.messageId = linked.data.messageId;
+        }
       }));
   }
 
@@ -423,6 +337,8 @@ async function _doDuelTurnInner(duelId, action, extraArg) {
     if (result.status === 'complete') {
       await _postEventBubble(duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', duelId,
         `🏆 <b>${result.winnerName}</b> wins the duel!`, '🏆');
+      if (duel.messageId) await _patchDuelCard(duel.messageId, duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', result,
+        `🏆 ${result.winnerName} wins the duel!`);
     } else {
       const nextName = result.currentTurnUid === result.challengerId ? result.challengerName : result.targetName;
       await _postEventBubble(duel.chatTab || _chatTab || 'rp', duel.chatLocationId || _chatLocationId || '', duelId,
@@ -1095,12 +1011,15 @@ export async function clearAllDuelData() {
   const duelsSnap = await getDocs(collection(db, 'chatDuels'));
   if (!duelsSnap.empty) await _batchDelete(duelsSnap.docs);
 
-  // 2. Delete duel messages from general-chat
-  const genSnap = await getDocs(
-    query(collection(db, 'general-chat', 'global', 'messages'),
-      where('uid', '==', 'system'))
-  );
-  const genDuelMsgs = genSnap.docs.filter(d => d.data().isDuelCard || d.data().isDuelEvent);
+  // 2. Delete duel messages from general-chat by their explicit type flags.
+  // Duel cards/events now use the authenticated poster UID, so filtering for
+  // uid == 'system' would leave the current records behind.
+  const genRef = collection(db, 'general-chat', 'global', 'messages');
+  const [genCards, genEvents] = await Promise.all([
+    getDocs(query(genRef, where('isDuelCard', '==', true))),
+    getDocs(query(genRef, where('isDuelEvent', '==', true))),
+  ]);
+  const genDuelMsgs = [...genCards.docs, ...genEvents.docs];
   if (genDuelMsgs.length) await _batchDelete(genDuelMsgs);
 
   // 3. Delete duel messages from all location chat rooms
@@ -1108,10 +1027,12 @@ export async function clearAllDuelData() {
   // by collectionGroup if rules allow — otherwise scan known locationIds
   try {
     const { collectionGroup } = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js');
-    const cgSnap = await getDocs(
-      query(collectionGroup(db, 'messages'), where('uid', '==', 'system'))
-    );
-    const cgDuelMsgs = cgSnap.docs.filter(d => d.data().isDuelCard || d.data().isDuelEvent);
+    const messages = collectionGroup(db, 'messages');
+    const [cgCards, cgEvents] = await Promise.all([
+      getDocs(query(messages, where('isDuelCard', '==', true))),
+      getDocs(query(messages, where('isDuelEvent', '==', true))),
+    ]);
+    const cgDuelMsgs = [...cgCards.docs, ...cgEvents.docs];
     if (cgDuelMsgs.length) await _batchDelete(cgDuelMsgs);
   } catch(e) {
     console.warn('[Duel] collectionGroup query not available, skipping location chats:', e.message);
@@ -1154,10 +1075,15 @@ export function mountDuelCard(duelId, containerEl, fallbackSnapshot) {
 
   if (fallbackSnapshot) renderDuelCard(fallbackSnapshot, duelId, containerEl);
 
-  const unsub = onSnapshot(
+  let unsub = () => {};
+  unsub = onSnapshot(
     doc(db, 'chatDuels', duelId),
     (snap) => {
-      if (!snap.exists()) return;
+      if (!snap.exists()) {
+        unsub();
+        delete _duelUnsubs[duelId];
+        return;
+      }
       if (document.body.contains(containerEl)) {
         const prevDuel = window._duelStates?.[duelId] || null;
         // Cache live state so openDuelStancePicker can read skills/mana without a Firestore round-trip
@@ -1179,6 +1105,10 @@ export function mountDuelCard(duelId, containerEl, fallbackSnapshot) {
             setTimeout(() => doDuelTurn(duelId, 'stun_skip'), 500);
           }
         }
+        if (duel.status === 'complete' || duel.status === 'declined') {
+          unsub();
+          delete _duelUnsubs[duelId];
+        }
       } else {
         unsub();
         delete _duelUnsubs[duelId];
@@ -1194,6 +1124,13 @@ export function mountDuelCard(duelId, containerEl, fallbackSnapshot) {
     }
   );
   _duelUnsubs[duelId] = unsub;
+}
+
+export function unmountDuelCards() {
+  for (const [duelId, unsub] of Object.entries(_duelUnsubs)) {
+    unsub();
+    delete _duelUnsubs[duelId];
+  }
 }
 
 // ── Damage/heal float animation ────────────────────
@@ -1230,6 +1167,27 @@ function _spawnDuelFloats(containerEl, prevDuel, nextDuel) {
 export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
   if (!el || !duel) return;
 
+  const duelIdArg = _duelJsArg(duelId);
+  const duelStatus = ['pending', 'active', 'complete', 'declined'].includes(duel.status) ? duel.status : 'pending';
+  const challengerName = _duelEscapeHtml(duel.challengerName || 'Challenger');
+  const targetName = _duelEscapeHtml(duel.targetName || 'Opponent');
+  const winnerName = _duelEscapeHtml(duel.winnerName || '');
+  const loserName = _duelEscapeHtml(duel.loserName || '');
+  const locationLabel = _duelEscapeHtml(duel.chatLocationId || 'Arena');
+  const challengerRank = _duelEscapeHtml(duel.challengerRank || duel.challengerData?.rank || '—');
+  const targetRank = _duelEscapeHtml(duel.targetRank || duel.targetData?.rank || '—');
+  const challengerStance = _duelEscapeHtml(duel.challengerStance || 'No Stance');
+  const targetStance = _duelEscapeHtml(duel.targetStance || 'No Stance');
+  const round = _duelNumber(duel.round, 1) || 1;
+  const challengerHp = _duelDisplayNumber(duel.challengerHp);
+  const challengerMaxHp = _duelDisplayNumber(duel.challengerMaxHp || duel.challengerData?.maxHp);
+  const challengerMana = _duelDisplayNumber(duel.challengerMana);
+  const challengerMaxMana = _duelDisplayNumber(duel.challengerMaxMana || duel.challengerData?.maxMana);
+  const targetHp = _duelDisplayNumber(duel.targetHp);
+  const targetMaxHp = _duelDisplayNumber(duel.targetMaxHp || duel.targetData?.maxHp);
+  const targetMana = _duelDisplayNumber(duel.targetMana);
+  const targetMaxMana = _duelDisplayNumber(duel.targetMaxMana || duel.targetData?.maxMana);
+
   const myUid = _getUid();
 
   const isPending  = duel.status === 'pending';
@@ -1260,38 +1218,38 @@ export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
   const tgAv    = _avHtml(duel.targetAvatar     || duel.targetData?.avatarUrl     || duel.targetData?.avatar,     52);
   const hpColor = p => p > 50 ? '#4caf8a' : p > 25 ? '#e0a83c' : '#e05555';
 
-  const chStanceKey = duel.challengerStance || 'No Stance';
-  const tgStanceKey = duel.targetStance     || 'No Stance';
+  const chStanceKey = _duelEscapeHtml(duel.challengerStance || 'No Stance');
+  const tgStanceKey = _duelEscapeHtml(duel.targetStance || 'No Stance');
 
   // ── Status band ───────────────────────────────
   let statusBand = '';
   if (isPending && amTarget) {
     statusBand = `
       <div class="duel-band duel-band-pending">
-        ⚔️ <b>${duel.challengerName}</b> challenges you to a duel!
+        ⚔️ <b>${challengerName}</b> challenges you to a duel!
         <div class="duel-band-btns">
-          <button class="duel-btn duel-btn-accept"  onclick="window.acceptChatDuel('${duelId}')">ACCEPT</button>
-          <button class="duel-btn duel-btn-decline" onclick="window.declineChatDuel('${duelId}')">DECLINE</button>
+          <button class="duel-btn duel-btn-accept"  onclick="window.acceptChatDuel(${duelIdArg})">ACCEPT</button>
+          <button class="duel-btn duel-btn-decline" onclick="window.declineChatDuel(${duelIdArg})">DECLINE</button>
         </div>
       </div>`;
   } else if (isPending) {
-    statusBand = `<div class="duel-band duel-band-waiting">⏳ Waiting for <b>${duel.targetName}</b> to accept...</div>`;
+    statusBand = `<div class="duel-band duel-band-waiting">⏳ Waiting for <b>${targetName}</b> to accept...</div>`;
   } else if (isMyTurn && isNpcTurn) {
-    statusBand = `<div class="duel-band duel-band-your-turn">⚡ Choose <b>${duel.targetName}</b>'s move!</div>`;
+    statusBand = `<div class="duel-band duel-band-your-turn">⚡ Choose <b>${targetName}</b>'s move!</div>`;
   } else if (isMyTurn) {
     statusBand = `<div class="duel-band duel-band-your-turn">⚡ YOUR TURN — Choose your move!</div>`;
   } else if (isActive) {
     const isNpcTurnNow = duel.currentTurnUid?.startsWith('npc_');
     const turnName = isNpcTurnNow
-      ? duel.targetName                                                    // NPC's turn — deity controls
-      : (duel.currentTurnUid === duel.challengerId ? duel.challengerName : duel.targetName);
+      ? targetName
+      : (duel.currentTurnUid === duel.challengerId ? challengerName : targetName);
     statusBand = isNpcTurnNow
       ? `<div class="duel-band duel-band-watching">⏳ Waiting for <b>${turnName}</b>'s move...</div>`
       : `<div class="duel-band duel-band-watching">👁 ${turnName} is making their move...</div>`;
   } else if (isComplete) {
     const badge = duel.forfeit
-      ? `🏳️ ${duel.loserName} forfeited! ${duel.winnerName} wins!`
-      : `🏆 ${duel.winnerName} wins! ${duel.loserName} is defeated!`;
+      ? `🏳️ ${loserName} forfeited! ${winnerName} wins!`
+      : `🏆 ${winnerName} wins! ${loserName} is defeated!`;
     statusBand = `<div class="duel-band duel-band-complete">${badge}</div>`;
   } else if (isDeclined) {
     statusBand = `<div class="duel-band duel-band-declined">❌ Duel was declined.</div>`;
@@ -1317,8 +1275,8 @@ export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
     }
     const hasStance = mySkills.length > 0;
     const stanceBtn = hasStance
-      ? `<button class="duel-act-btn duel-act-skill" onclick="window.openDuelStancePicker('${duelId}')">
-          <span>⚔️</span><span>Stance${myStanceName && myStanceName !== 'No Stance' ? ': ' + myStanceName : ''}</span>
+      ? `<button class="duel-act-btn duel-act-skill" onclick="window.openDuelStancePicker(${duelIdArg})">
+          <span>⚔️</span><span>Stance${myStanceName && myStanceName !== 'No Stance' ? ': ' + _duelEscapeHtml(myStanceName) : ''}</span>
         </button>`
       : `<button class="duel-act-btn duel-act-skill" style="opacity:0.4;cursor:not-allowed" title="No stance set — go to Skills to create one">
           <span>⚔️</span><span>No Stance</span>
@@ -1326,10 +1284,10 @@ export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
     actionPanel = `
       <div class="duel-action-panel">
 
-        <button class="duel-act-btn duel-act-melee" onclick="window.duelTurn('${duelId}','melee')">
+        <button class="duel-act-btn duel-act-melee" onclick="window.duelTurn(${duelIdArg},'melee')">
           <span>⚔️</span><span>Strike</span>
         </button>
-        <button class="duel-act-btn duel-act-defend" onclick="window.duelTurn('${duelId}','defend')">
+        <button class="duel-act-btn duel-act-defend" onclick="window.duelTurn(${duelIdArg},'defend')">
           <span>🛡️</span><span>Defend</span>
         </button>
         ${stanceBtn}
@@ -1338,33 +1296,33 @@ export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
 
   const canForfeit = !isStaticSnapshot && isActive && (amTarget || amChallenger || _isDeity);
   const forfeitBtn = canForfeit
-    ? `<div class="duel-forfeit-row"><button class="duel-forfeit-btn" onclick="window.forfeitChatDuel('${duelId}')">🏳️ Forfeit</button></div>`
+    ? `<div class="duel-forfeit-row"><button class="duel-forfeit-btn" onclick="window.forfeitChatDuel(${duelIdArg})">🏳️ Forfeit</button></div>`
     : '';
 
   el.innerHTML = `
-<div class="duel-card ${duel.status || 'pending'}">
+<div class="duel-card ${duelStatus}">
   <div class="duel-card-header">
     <div class="duel-header-label"><span class="duel-crossed-swords">⚔</span> DUEL</div>
-    <div class="duel-round-pill">Round ${duel.round || 1}</div>
-    <div class="duel-location-tag">${duel.chatTab === 'general' ? '🌍 General' : `📍 ${duel.chatLocationId || 'Arena'}`}</div>
+    <div class="duel-round-pill">Round ${round}</div>
+    <div class="duel-location-tag">${duel.chatTab === 'general' ? '🌍 General' : `📍 ${locationLabel}`}</div>
   </div>
 
   <div class="duel-arena">
     <div class="duel-fighter ${duel.currentTurnUid === duel.challengerId && isActive ? 'fighter-active' : ''} ${isComplete && duel.winnerId === duel.challengerId ? 'fighter-winner' : ''} ${isComplete && duel.winnerId !== duel.challengerId && isComplete ? 'fighter-loser' : ''}">
       <div class="duel-fighter-av">${chAv}</div>
-      <div class="duel-fighter-name">${duel.challengerName}</div>
-      <div class="duel-fighter-rank">${duel.challengerRank || duel.challengerData?.rank || '—'} Lv.${duel.challengerLevel || duel.challengerData?.level || 1}</div>
+      <div class="duel-fighter-name">${challengerName}</div>
+      <div class="duel-fighter-rank">${challengerRank} Lv.${_duelNumber(duel.challengerLevel || duel.challengerData?.level, 1)}</div>
       <div class="duel-stance-tag">${chStanceKey}</div>
       ${_statusIconsHtml(duel.challengerState)}
       <div class="duel-hp-row">
         <span class="duel-hp-label">HP</span>
         <div class="duel-hp-track"><div class="duel-hp-fill" style="width:${chHpPct}%;background:${hpColor(chHpPct)}"></div></div>
-        <span class="duel-hp-num">${duel.challengerHp ?? '?'}<span class="duel-hp-max">/${(duel.challengerMaxHp || duel.challengerData?.maxHp) ?? '?'}</span></span>
+        <span class="duel-hp-num">${challengerHp}<span class="duel-hp-max">/${challengerMaxHp}</span></span>
       </div>
       <div class="duel-mp-row">
         <span class="duel-hp-label" style="color:#6ab0f5">MP</span>
         <div class="duel-hp-track"><div class="duel-hp-fill" style="width:${chMpPct}%;background:#6ab0f5"></div></div>
-        <span class="duel-hp-num" style="color:#6ab0f5">${duel.challengerMana ?? '?'}<span class="duel-hp-max">/${(duel.challengerMaxMana || duel.challengerData?.maxMana) ?? '?'}</span></span>
+        <span class="duel-hp-num" style="color:#6ab0f5">${challengerMana}<span class="duel-hp-max">/${challengerMaxMana}</span></span>
       </div>
       ${isComplete && duel.winnerId === duel.challengerId ? '<div class="duel-winner-badge">🏆 WINNER</div>' : ''}
     </div>
@@ -1377,19 +1335,19 @@ export function renderDuelCard(duel, duelId, el, isStaticSnapshot = false) {
 
     <div class="duel-fighter ${duel.currentTurnUid === duel.targetId && isActive ? 'fighter-active' : ''} ${isComplete && duel.winnerId === duel.targetId ? 'fighter-winner' : ''} ${isComplete && duel.winnerId !== duel.targetId && isComplete ? 'fighter-loser' : ''}">
       <div class="duel-fighter-av">${tgAv}</div>
-      <div class="duel-fighter-name">${duel.targetName}</div>
-      <div class="duel-fighter-rank">${isPending ? 'Awaiting...' : ((duel.targetRank || duel.targetData?.rank || '—') + ' Lv.' + (duel.targetLevel || duel.targetData?.level || 1))}</div>
+      <div class="duel-fighter-name">${targetName}</div>
+      <div class="duel-fighter-rank">${isPending ? 'Awaiting...' : `${targetRank} Lv.${_duelNumber(duel.targetLevel || duel.targetData?.level, 1)}`}</div>
       <div class="duel-stance-tag">${tgStanceKey}</div>
       ${_statusIconsHtml(duel.targetState)}
       <div class="duel-hp-row">
         <span class="duel-hp-label">HP</span>
         <div class="duel-hp-track"><div class="duel-hp-fill" style="width:${tgHpPct}%;background:${hpColor(tgHpPct)}"></div></div>
-        <span class="duel-hp-num">${duel.targetHp ?? '?'}<span class="duel-hp-max">/${(duel.targetMaxHp || duel.targetData?.maxHp) ?? '?'}</span></span>
+        <span class="duel-hp-num">${targetHp}<span class="duel-hp-max">/${targetMaxHp}</span></span>
       </div>
       <div class="duel-mp-row">
         <span class="duel-hp-label" style="color:#6ab0f5">MP</span>
         <div class="duel-hp-track"><div class="duel-hp-fill" style="width:${tgMpPct}%;background:#6ab0f5"></div></div>
-        <span class="duel-hp-num" style="color:#6ab0f5">${duel.targetMana ?? '?'}<span class="duel-hp-max">/${(duel.targetMaxMana || duel.targetData?.maxMana) ?? '?'}</span></span>
+        <span class="duel-hp-num" style="color:#6ab0f5">${targetMana}<span class="duel-hp-max">/${targetMaxMana}</span></span>
       </div>
       ${isComplete && duel.winnerId === duel.targetId ? '<div class="duel-winner-badge">🏆 WINNER</div>' : ''}
     </div>
@@ -1494,11 +1452,20 @@ export function openDuelStancePicker(duelId) {
 function _listenForIncomingChallenges() {
   const uid = _getUid();
   if (!uid) return;
-  onSnapshot(
-    query(collection(db, 'chatDuels'), where('targetId', '==', uid), where('status', '==', 'pending')),
+  if (_incomingChallengeUid === uid && _incomingChallengeUnsub) return;
+  _incomingChallengeUnsub?.();
+  _incomingChallengeUid = uid;
+  const listenStartMs = Date.now();
+  const freshSince = new Date(listenStartMs - 5000);
+  _incomingChallengeUnsub = onSnapshot(
+    query(collection(db, 'chatDuels'), where('targetId', '==', uid), where('status', '==', 'pending'), where('createdAt', '>=', freshSince)),
     (snap) => {
       snap.docChanges().forEach(ch => {
-        if (ch.type === 'added') _showChallengeToast(ch.doc.id, ch.doc.data().challengerName);
+        if (ch.type !== 'added') return;
+        const duel = ch.doc.data();
+        const createdMs = duel.createdAt?.toMillis?.() ?? null;
+        if (createdMs !== null && createdMs < listenStartMs - 5000) return;
+        _showChallengeToast(ch.doc.id, duel.challengerName);
       });
     }
   );
@@ -1508,10 +1475,11 @@ function _listenForIncomingChallenges() {
 let _npcChallengeUnsub = null;
 function _listenForNpcChallenges() {
   if (_npcChallengeUnsub) { _npcChallengeUnsub(); _npcChallengeUnsub = null; }
-  // Query for pending duels where targetId starts with "npc_" — we can't use
-  // a prefix query directly, so we poll on 'pending' duels and filter client-side.
+  // NPC-targeted duels are tagged at creation so deities don't download every
+  // pending player duel just to find the NPC requests.
+  const freshSince = new Date(Date.now() - 5000);
   _npcChallengeUnsub = onSnapshot(
-    query(collection(db, 'chatDuels'), where('status', '==', 'pending')),
+    query(collection(db, 'chatDuels'), where('targetIsNpc', '==', true), where('status', '==', 'pending'), where('createdAt', '>=', freshSince)),
     (snap) => {
       snap.docChanges().forEach(ch => {
         if (ch.type !== 'added') return;
@@ -1563,116 +1531,28 @@ export async function acceptNpcDuelChallenge(duelId, npcUid) {
   if (duel.status !== 'pending') { window.showToast?.('Duel already handled.', 'error'); return; }
   if (!duel.targetId?.startsWith('npc_')) { window.showToast?.('Target is not an NPC.', 'error'); return; }
 
-  // Resolve the NPC's data — try local deity cache first, then Firestore
-  const resolvedNpcId = (npcUid || duel.targetId).replace('npc_', '');
-  let npcData = _findNpcInCache(resolvedNpcId);
-  if (!npcData) {
-    try {
-      const fetchLocId2 = _npcLocId(duel.chatTab, duel.chatLocationId || _chatLocationId || '');
-      const npcSnap2 = await getDoc(doc(db, 'npcs', fetchLocId2, 'list', resolvedNpcId));
-      if (npcSnap2.exists()) npcData = { id: resolvedNpcId, ...npcSnap2.data() };
-    } catch (e2) { console.warn('[Duel] acceptNpcDuelChallenge: could not fetch NPC', e2); }
-  }
-  npcData = npcData || {};
-
-  // Build combatant from NPC doc fields
-  const npcCombatant = _buildCombatant({
-    ...npcData,
-    hp:      npcData.hp      ?? npcData.hpMax   ?? 120,
-    hpMax:   npcData.hpMax   ?? npcData.hp      ?? 120,
-    mana:    npcData.mana    ?? npcData.manaMax  ?? 60,
-    manaMax: npcData.manaMax ?? npcData.mana     ?? 60,
-    str:     npcData.str     ?? 12,
-    dex:     npcData.dex     ?? 10,
-    int:     npcData.int     ?? 10,
-    def:     npcData.def     ?? 6,
-  }, duel.targetId);
-
-  // Pick NPC stance — use first stance if available, else auto-build from skills
-  let npcStanceName = 'No Stance';
-  let npcSkills     = [];
-  if (npcData.stances?.length) {
-    const s = npcData.stances[0];
-    npcStanceName = s.name || 'No Stance';
-    npcSkills     = s.skills || [];
-  } else if (npcData.skills?.length) {
-    // Auto-build: use first 3 skills as a default stance
-    npcSkills     = npcData.skills.slice(0, 3);
-    npcStanceName = npcData.name ? `${npcData.name}'s Style` : 'Combat Stance';
-  }
-
   const tab   = duel.chatTab        || _chatTab        || 'rp';
   const locId = duel.chatLocationId || _chatLocationId || '';
-
-  const newSnapshot = {
-    challengerId:       duel.challengerId      || '',
-    challengerName:     duel.challengerName    || '',
-    challengerData:     duel.challengerData    || {},
-    challengerHp:       duel.challengerHp      ?? duel.challengerData?.hp    ?? 100,
-    challengerMana:     duel.challengerMana    ?? duel.challengerData?.mana  ?? 50,
-    challengerMaxHp:    duel.challengerMaxHp   ?? duel.challengerData?.maxHp ?? 100,
-    challengerMaxMana:  duel.challengerMaxMana ?? duel.challengerData?.maxMana ?? 50,
-    challengerStance:   duel.challengerStance  || 'No Stance',
-    challengerSkills:   duel.challengerSkills  || [],
-    challengerRank:     duel.challengerData?.rank  || 'Wanderer',
-    challengerLevel:    duel.challengerData?.level || 1,
-    challengerAvatar:   duel.challengerData?.avatarUrl || '',
-    targetId:           duel.targetId          || '',
-    targetName:         duel.targetName        || '',
-    targetData:         npcCombatant,
-    targetHp:           npcCombatant.hp,
-    targetMana:         npcCombatant.mana,
-    targetMaxHp:        npcCombatant.maxHp,
-    targetMaxMana:      npcCombatant.maxMana,
-    targetStance:       npcStanceName,
-    targetSkills:       npcSkills,
-    targetRank:         npcCombatant.rank,
-    targetLevel:        npcCombatant.level,
-    targetAvatar:       npcCombatant.avatarUrl,
-    chatTab:            tab,
-    chatLocationId:     locId,
-    status:             'active',
-    round:              1,
-    currentTurnUid:     duel.challengerId || '',
-    log:                [],
-  };
-
-  await updateDoc(duelRef, {
-    status:         'active',
-    targetData:     npcCombatant,
-    targetHp:       npcCombatant.hp,
-    targetMana:     npcCombatant.mana,
-    targetMaxHp:    npcCombatant.maxHp,
-    targetMaxMana:  npcCombatant.maxMana,
-    targetStance:   npcStanceName,
-    targetSkills:   npcSkills,
-    targetRank:     npcCombatant.rank,
-    targetLevel:    npcCombatant.level,
-    targetAvatar:   npcCombatant.avatarUrl,
-    targetName:     npcData.name || duel.targetName || '',
-    chatTab:        tab,
-    chatLocationId: locId,
-    acceptedAt:     serverTimestamp(),
-    log:            [],
-  });
-
+  const accepted = (await _serverDuelAction({ action: 'acceptNpc', duelId, npcUid })).data;
+  const newSnapshot = { ...duel, ...accepted };
   const writes = [];
   if (duel.messageId) {
     writes.push(_patchDuelCard(duel.messageId, tab, locId, newSnapshot,
-      `⚔️ ${duel.challengerName} VS ${duel.targetName} — THE DUEL HAS BEGUN!`));
+      `⚔️ ${duel.challengerName} VS ${accepted.targetName} — THE DUEL HAS BEGUN!`));
   } else {
     writes.push(_postDuelCard(duelId, tab, locId,
-      duel.challengerName, duel.targetName, newSnapshot).then(cardRef => {
-        if (cardRef) updateDoc(duelRef, { messageId: cardRef.id });
+      duel.challengerName, accepted.targetName, newSnapshot).then(cardRef => {
+        if (cardRef) return _serverDuelAction({ action: 'linkCard', duelId, messageId: cardRef.id });
       }));
   }
   writes.push(_postEventBubble(tab, locId, duelId,
-    `⚔️ <b>${duel.challengerName}</b> vs <b>${duel.targetName}</b> — the duel has begun! <b>${duel.challengerName}</b> takes the first move.`,
+    `⚔️ <b>${duel.challengerName}</b> vs <b>${accepted.targetName}</b> — the duel has begun! <b>${duel.challengerName}</b> takes the first move.`,
     '🔔'));
-  // NOTE: No _postDuelSnapshot here — live card handles display.
   await Promise.all(writes);
+  window.showToast?.(`⚔️ ${accepted.targetName} accepts the challenge!`, '');
+  return;
 
-  window.showToast?.(`⚔️ ${duel.targetName} accepts the challenge!`, '');
+
 }
 
 function _showChallengeToast(duelId, challengerName) {
@@ -1705,12 +1585,19 @@ function _msgRef(tab, locId) {
   return null;
 }
 
+async function _findDuelCardMessages(duelId, tab, locId) {
+  const ref = _msgRef(tab, locId);
+  if (!ref) return [];
+  const snap = await getDocs(query(ref, where('duelId', '==', duelId)));
+  return snap.docs.filter(d => d.data().isDuelCard === true);
+}
+
 // Post a NEW pending duel card message (initial challenge only)
 async function _postDuelCard(duelId, tab, locId, challengerName, targetName, snapshot) {
   const ref = _msgRef(tab, locId);
   if (!ref) return null;
   return addDoc(ref, {
-    uid:            'system',
+    uid:            _uid,
     charName:       '⚔️ DUEL',
     isDuelCard:     true,
     isLiveDuelCard: true,
@@ -1771,7 +1658,7 @@ async function _postEventBubble(tab, locId, duelId, richText, icon) {
   if (!ref) return null;
   const plainText = richText.replace(/<[^>]*>/g, '').slice(0, 900);
   return addDoc(ref, {
-    uid:           'system',
+    uid:           _uid,
     charName:      '⚔️ DUEL',
     isDuelEvent:   true,
     duelId,
@@ -1788,7 +1675,7 @@ async function _postDuelSnapshot(duelId, tab, locId, snapshot) {
   if (!ref) return null;
   const label = '⚔️ ' + (snapshot.challengerName || '') + ' vs ' + (snapshot.targetName || '') + ' — Round ' + (snapshot.round || 1);
   return addDoc(ref, {
-    uid:            'system',
+    uid:            _uid,
     charName:       '⚔️ DUEL',
     isDuelCard:     true,
     isLiveDuelCard: false,
@@ -2036,12 +1923,30 @@ function _statusIconsHtml(state) {
   }
   if (!icons.length) return '';
   return `<div class="duel-status-icons">${icons.map(i =>
-    `<span class="duel-status-icon" title="${i.label}">${i.icon}</span>`).join('')}</div>`;
+    `<span class="duel-status-icon" title="${_duelEscapeHtml(i.label)}">${i.icon}</span>`).join('')}</div>`;
 }
 function _avHtml(url, sz) {
-  if (url?.startsWith('http'))
-    return `<img src="${url}" style="width:${sz}px;height:${sz}px;border-radius:50%;object-fit:cover"/>`;
-  return `<span style="font-size:${Math.round(sz * 0.5)}px;line-height:${sz}px">${url || '⚔️'}</span>`;
+  const avatar = String(url || '⚔️');
+  try {
+    const parsed = new URL(avatar);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      return `<img src="${_duelEscapeHtml(parsed.href)}" style="width:${sz}px;height:${sz}px;border-radius:50%;object-fit:cover"/>`;
+  } catch (_) {}
+  return `<span style="font-size:${Math.round(sz * 0.5)}px;line-height:${sz}px">${_duelEscapeHtml(avatar)}</span>`;
+}
+
+function _duelEscapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[char]);
+}
+function _duelJsArg(value) {
+  return _duelEscapeHtml(JSON.stringify(String(value ?? '')));
+}
+function _duelNumber(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, number) : fallback;
+}
+function _duelDisplayNumber(value) {
+  return Number.isFinite(Number(value)) ? _duelNumber(value) : '?';
 }
 
 // ── Global window bindings ─────────────────────────
@@ -2067,6 +1972,7 @@ window.forfeitChatDuel      = forfeitChatDuel;
 window.clearAllChatDuels    = clearAllChatDuels;
 window.clearAllDuelData     = clearAllDuelData;
 window.mountDuelCard        = mountDuelCard;
+window.unmountDuelCards     = unmountDuelCards;
 window.renderDuelCard       = (duel, duelId, el, isStaticSnapshot) => renderDuelCard(duel, duelId, el, isStaticSnapshot);
 window.openDuelStancePicker  = openDuelStancePicker;
 window.closeDuelSkillPicker  = () => { const e = document.getElementById('duel-skill-overlay'); if (e) e.style.display = 'none'; };

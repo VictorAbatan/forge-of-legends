@@ -43,11 +43,27 @@ setTimeout(async () => {
     window.closeEquipModal();
     await window._loadPlayerListings();
     checks.marketLoad = Array.isArray(window._allMarketListings);
+    const duelCard = document.createElement("div");
+    document.body.appendChild(duelCard);
+    window.renderDuelCard({
+      status: "active", round: 2, challengerId: "player", targetId: "npc_test",
+      challengerName: "Player", targetName: "Guide", currentTurnUid: "npc_test",
+      challengerHp: 80, challengerMaxHp: 100, targetHp: 60, targetMaxHp: 100,
+      challengerMana: 20, challengerMaxMana: 50, targetMana: 30, targetMaxMana: 50
+    }, "local-duel", duelCard, true);
+    checks.duelSnapshot = duelCard.textContent.includes("Guide") && duelCard.textContent.includes("Round 2");
+    checks.duelSnapshotReadOnly = !duelCard.querySelector(".duel-action-panel");
+    duelCard.remove();
 
   } catch (e) { window.__smokeErrors.push(String(e)); }
   const out = document.createElement("pre");
   out.id = "local-smoke-result";
-  out.textContent = JSON.stringify({ checks, errors: window.__smokeErrors });
+  const navigation = performance.getEntriesByType("navigation")[0];
+  const metrics = {
+    domContentLoadedMs: navigation ? Math.round(navigation.domContentLoadedEventEnd) : null,
+    localResourceCount: performance.getEntriesByType("resource").filter(r => r.name.startsWith(location.origin)).length
+  };
+  out.textContent = JSON.stringify({ checks, metrics, errors: window.__smokeErrors });
   document.body.appendChild(out);
 }, 1500);
 </script>`;

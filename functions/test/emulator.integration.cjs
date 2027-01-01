@@ -37,12 +37,136 @@ async function main() {
     const started = await call("startBattle", { grade:"D", zoneName:"Gremlin Hollows", mode:"manual" });
     assert.equal(started.status, "active");
     assert.equal(started.monster.hp, started.monster.maxHp);
+    const staleTurn = await fetch("http://127.0.0.1:5001/" + project + "/europe-west1/battleTurn", {
+      method:"POST", headers:{"Content-Type":"application/json",Authorization:"Bearer "+user.idToken},
+      body:JSON.stringify({data:{action:"melee",expectedTurn:started.turn + 1}}),
+    });
+    assert.equal(staleTurn.ok, false, "battle actions must match the current server turn");
     const forgedBattleWrite = await fetch("http://" + firestoreHost + "/v1/projects/" + project + "/databases/(default)/documents/battles/" + user.localId + "?updateMask.fieldPaths=status", {
       method:"PATCH", headers:{"Content-Type":"application/json",Authorization:"Bearer "+user.idToken},
       body:JSON.stringify({fields:{status:{stringValue:"victory"}}}),
     });
     assert.equal(forgedBattleWrite.status, 403, "players cannot modify server-owned battles");
-    const kill = await call("battleTurn", { action:"melee" });
+    await ref.update({ faction: "The Iron Covenant" });
+    const chatUrl = "http://" + firestoreHost + "/v1/projects/" + project + "/databases/(default)/documents/faction_chats";
+    const chatHeaders = { "Content-Type": "application/json", Authorization: "Bearer " + user.idToken };
+    const postFactionMessage = (faction, sender) => fetch(chatUrl, {
+      method: "POST", headers: chatHeaders,
+      body: JSON.stringify({ fields: {
+        faction: { stringValue: faction }, sender: { stringValue: sender },
+        text: { stringValue: "Hello faction" }, uid: { stringValue: user.localId },
+        timestamp: { timestampValue: new Date().toISOString() },
+      } }),
+    });
+    assert.equal((await postFactionMessage("The Veil of Dusk", "Local Hero")).status, 403,
+      "players cannot post to a different faction");
+    assert.equal((await postFactionMessage("The Iron Covenant", "Impersonated Hero")).status, 403,
+      "players cannot impersonate another sender name");
+    assert.ok((await postFactionMessage("The Iron Covenant", "Local Hero")).ok,
+      "faction members can post as their own character");
+    const locationChatUrl = "http://" + firestoreHost + "/v1/projects/" + project
+      + "/databases/(default)/documents/chats/audit-town/messages";
+    const validChatMessage = await fetch(locationChatUrl, {
+      method: "POST", headers: chatHeaders,
+      body: JSON.stringify({ fields: {
+        uid: { stringValue: user.localId }, charName: { stringValue: "Local Hero" },
+        text: { stringValue: "Hello from the audit" }, timestamp: { timestampValue: new Date().toISOString() },
+      } }),
+    });
+    assert.ok(validChatMessage.ok, "players can post their own location messages");
+    const validChatDoc = await validChatMessage.json();
+    const chatMessageId = validChatDoc.name.split("/").pop();
+    const forgedIdentity = await fetch(locationChatUrl + "/" + chatMessageId + "?updateMask.fieldPaths=uid", {
+      method: "PATCH", headers: chatHeaders,
+      body: JSON.stringify({ fields: { uid: { stringValue: "someone-else" } } }),
+    });
+    assert.equal(forgedIdentity.status, 403, "a message owner cannot change its author UID");
+    const fakeSystemMessage = await fetch(locationChatUrl, {
+      method: "POST", headers: chatHeaders,
+      body: JSON.stringify({ fields: {
+        uid: { stringValue: "system" }, charName: { stringValue: "SYSTEM" },
+        text: { stringValue: "Forged system message" }, timestamp: { timestampValue: new Date().toISOString() },
+      } }),
+    });
+    assert.equal(fakeSystemMessage.status, 403, "players cannot post as system");
+    await db.collection("chatDuels").doc("rule-duel").set({
+      serverOwned: true, participants: [user.localId], challengerId: user.localId, targetId: "other-player",
+    });
+    const duelCard = await fetch(locationChatUrl, {
+      method: "POST", headers: chatHeaders,
+      body: JSON.stringify({ fields: {
+        uid: { stringValue: user.localId }, charName: { stringValue: "Duel" }, text: { stringValue: "Duel card" },
+        isDuelCard: { booleanValue: true }, isLiveDuelCard: { booleanValue: true }, duelId: { stringValue: "rule-duel" },
+        timestamp: { timestampValue: new Date().toISOString() },
+      } }),
+    });
+    assert.ok(duelCard.ok, "duel participants can post a live duel card");
+    const duelCardId = (await duelCard.json()).name.split("/").pop();
+    const patchDuelCard = await fetch(locationChatUrl + "/" + duelCardId + "?updateMask.fieldPaths=text", {
+      method: "PATCH", headers: chatHeaders,
+      body: JSON.stringify({ fields: { text: { stringValue: "Updated duel card" } } }),
+    });
+    assert.ok(patchDuelCard.ok, "a duel participant can update their duel card text");
+    await db.collection("chatDuels").doc("rule-duel").delete();
+
+    await db.collection("npcs").doc("audit-town").collection("list").doc("npc-mira").set({
+      name: "Mira", avatar: "🧙", autoResponses: [{ trigger: "dragon", reply: "The old dragon sleeps below the hill." }],
+    });
+    const npcTriggerRef = db.collection("chats").doc("audit-town").collection("messages").doc("npc-trigger");
+    await npcTriggerRef.set({ uid: user.localId, charName: "Local Hero", text: "@Mira tell me about the dragon", timestamp: new Date() });
+    const npcReply = await call("npcAutoReply", { locationId: "audit-town", messageId: "npc-trigger" });
+    assert.equal(npcReply.replied, true);
+    assert.equal((await call("npcAutoReply", { locationId: "audit-town", messageId: "npc-trigger" })).duplicate, true);
+    assert.equal((await db.collection("chats").doc("audit-town").collection("messages").where("isAutoReply", "==", true).get()).size, 1,
+      "retries cannot duplicate an NPC auto-reply");
+    const fakeNpcReply = await fetch(locationChatUrl, {
+      method: "POST", headers: chatHeaders,
+      body: JSON.stringify({ fields: {
+        uid: { stringValue: "npc_npc-mira" }, charName: { stringValue: "Mira" },
+        text: { stringValue: "Forged NPC reply" }, isNpc: { booleanValue: true }, isAutoReply: { booleanValue: true },
+        timestamp: { timestampValue: new Date().toISOString() },
+      } }),
+    });
+    assert.equal(fakeNpcReply.status, 403, "players cannot write NPC replies directly");
+    console.log("PASS chat author integrity and server-owned NPC auto-replies");
+    await db.collection("faction_chats").doc("other-faction-message").set({
+      faction: "The Veil of Dusk", sender: "Other Hero", text: "Private message", uid: "other", timestamp: new Date(),
+    });
+    const crossFactionRead = await fetch(chatUrl + "/other-faction-message", { headers: chatHeaders });
+    assert.equal(crossFactionRead.status, 403, "players cannot read another faction's chat");
+    await ref.update({
+      faction: "The Iron Covenant",
+      factionLeaveInfo: { task: "Deliver 3 iron ingots", taskCompleted: false, assignedBy: "Faction Leader" },
+      gold: 5000,
+    });
+    const completedFactionTask = await call("itemAction", { action: "completeFactionLeaveTask" });
+    assert.equal(completedFactionTask.factionLeaveInfo.taskCompleted, true);
+    await call("itemAction", { action: "leaveFaction", name: "The Iron Covenant" });
+    const factionExit = (await ref.get()).data();
+    assert.equal(factionExit.faction, null);
+    assert.equal(factionExit.factionLeaveInfo.task, undefined, "leaving clears the active task but keeps cooldown state");
+    assert.ok(factionExit.factionLeaveInfo.cooldownUntil > Date.now());
+    await ref.update({ faction: "The Iron Covenant" });
+    await db.collection("factionLeaders").doc("local-faction-leader").set({
+      faction: "The Iron Covenant", leaderName: "Local Hero",
+    });
+    const factionTargetRef = db.collection("characters").doc("local-faction-member");
+    await factionTargetRef.set({ uid: "local-faction-member", name: "Faction Member", faction: "The Iron Covenant" });
+    await call("itemAction", {
+      action: "assignLeaveTask", memberUid: "local-faction-member", task: "Deliver 3 iron ingots",
+    });
+    assert.equal((await factionTargetRef.get()).data().factionLeaveInfo.assignedBy, "Local Hero");
+    const duplicateLeaderRef = db.collection("characters").doc("duplicate-faction-leader");
+    await duplicateLeaderRef.set({ uid: "duplicate-faction-leader", name: "Local Hero", faction: "The Iron Covenant" });
+    await assert.rejects(call("itemAction", {
+      action: "assignLeaveTask", memberUid: "local-faction-member", task: "Another task",
+    }), /Only the faction leader/);
+    await duplicateLeaderRef.delete();
+    await factionTargetRef.delete();
+    await db.collection("factionLeaders").doc("local-faction-leader").delete();
+    await ref.update({ faction: null });
+    console.log("PASS faction chat and leave task flows");
+    const kill = await call("battleTurn", { action:"melee", expectedTurn:started.turn });
     let char = (await ref.get()).data();
     const serverQuestProgress = (await db.collection("dailyQuests").doc(user.localId).get()).data();
     assert.equal(serverQuestProgress.progress.hunter, 1);
@@ -90,6 +214,27 @@ async function main() {
     const questChar = (await ref.get()).data();
     assert.equal(questChar.gold, char.gold + 50);
     console.log("PASS daily quest payout");
+
+    const storyQuestId = "integration-story-quest";
+    const storySubmissionRef = db.collection("questSubmissions").doc("integration-story-submission");
+    await db.collection("storyQuests").doc(storyQuestId).set({
+      title: "Integration reward test", completionType: "repeatable", completedBy: [],
+      reward: { gold: 125, exp: 0, items: [] },
+    });
+    await storySubmissionRef.set({
+      uid: user.localId, questId: storyQuestId, playerName: "Local Hero", status: "approved", rewarded: false,
+    });
+    const beforeStoryReward = (await ref.get()).data().gold;
+    await call("claimQuestSubmissionReward", { kind: "story", questId: storyQuestId });
+    const afterStoryReward = (await ref.get()).data().gold;
+    assert.equal(afterStoryReward, beforeStoryReward + 125);
+    await storySubmissionRef.update({ rewarded: false }); // emulate a deity's legacy recovery action
+    await assert.rejects(call("claimQuestSubmissionReward", { kind: "story", questId: storyQuestId }), /already been paid/);
+    assert.equal((await ref.get()).data().gold, afterStoryReward, "a recorded reward cannot be paid a second time");
+    questChar.gold = afterStoryReward;
+    await storySubmissionRef.delete();
+    await db.collection("storyQuests").doc(storyQuestId).delete();
+    console.log("PASS quest reward receipt prevents repeat payout");
 
     const buyerSignup = await fetch("http://" + authHost + "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=local-test", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -188,6 +333,30 @@ async function main() {
     assert.equal(char.guildId, null);
     assert.equal((await guildRef.get()).exists, false);
     console.log("PASS atomic guild creation, membership, promotion and cleanup");
+
+    await ref.update({ gold: 10000 });
+    const createdParty = await call("gameAction", { action: "partyCreate" });
+    const partyId = createdParty.party.id;
+    const partyRef = db.collection("parties").doc(partyId);
+    await call("gameAction", { action: "partyJoin", code: createdParty.party.code }, buyer.idToken);
+    let party = (await partyRef.get()).data();
+    assert.deepEqual(party.memberUids, [user.localId, buyer.localId]);
+    assert.deepEqual(party.members.map(entry => entry.uid), [user.localId, buyer.localId]);
+
+    const forgedPartyEdit = await fetch("http://" + firestoreHost + "/v1/projects/" + project
+      + "/databases/(default)/documents/parties/" + partyId + "?updateMask.fieldPaths=members", {
+      method: "PATCH", headers: { "Content-Type": "application/json", Authorization: "Bearer " + buyer.idToken },
+      body: JSON.stringify({ fields: { members: { arrayValue: { values: [] } } } }),
+    });
+    assert.equal(forgedPartyEdit.status, 403, "clients cannot directly change party membership");
+
+    await call("gameAction", { action: "partyKick", partyId, targetUid: buyer.localId });
+    party = (await partyRef.get()).data();
+    assert.deepEqual(party.memberUids, [user.localId]);
+    assert.deepEqual(party.members.map(entry => entry.uid), [user.localId]);
+    await call("gameAction", { action: "partyLeave", partyId });
+    assert.equal((await partyRef.get()).exists, false, "last leader leaving removes the empty party");
+    console.log("PASS server-owned party join, kick, leave and client write denial");
   } finally { await deleteApp(app); }
 }
 main().catch(err => { console.error(err); process.exitCode = 1; });

@@ -1190,7 +1190,6 @@ function _tdRenderGameState(game, gameId) {
       }, 2500);
     }
 
-    if (amPlaying) _pubDebugSettlement(gameId, game.winnerUid, game.prize, _uid);
 
     if (amPlaying) {
       const myBet = game.players.find(p => p.uid === _uid)?.bet || 0;
@@ -1715,7 +1714,6 @@ function _hrRenderGameState(game, gameId) {
         } catch(e) { console.warn('[Pub] post-win gold sync failed:', e); }
       }, 2500);
     }
-    if (amPlaying) _pubDebugSettlement(gameId, game.winnerUid, game.prize, _uid);
     if (amPlaying) {
       const myBet = game.players.find(p => p.uid === _uid)?.bet || 0;
       setTimeout(() => _showResultOverlay(didWin, game.rollResult, game.winnerName, game.prize, didWin ? game.prize : myBet), 800);
@@ -2716,43 +2714,6 @@ async function _dhPay(kind) {
     window.showToast?.(e.userAbort ? e.message : 'Payment failed. Try again.', 'error');
     return null;
   }
-}
-
-// ═══════════════════════════════════════════════════════════════
-//  SETTLEMENT DEBUG
-// ═══════════════════════════════════════════════════════════════
-const _debuggedGameIds = new Set();
-
-async function _pubDebugSettlement(gameId, expectedWinnerUid, pot, myUid) {
-  if (_debuggedGameIds.has(gameId)) return;
-  _debuggedGameIds.add(gameId);
-
-  const label = `[PubDebug][${gameId.slice(0,8)}]`;
-  console.group(`${label} Settlement check — pot: ${pot}g, winner: ${expectedWinnerUid.slice(0,8)}`);
-  console.log(`${label} status=complete seen by client at`, new Date().toISOString());
-
-  let goldBefore = null;
-  try {
-    const snap = await getDoc(doc(db, 'characters', expectedWinnerUid));
-    goldBefore = snap.data()?.gold ?? null;
-    console.log(`${label} Winner gold RIGHT NOW: ${goldBefore}`);
-  } catch(e) { console.warn(`${label} Could not read winner gold:`, e.message); }
-
-  setTimeout(async () => {
-    try {
-      const [gameSnap, charSnap] = await Promise.all([
-        getDoc(doc(db, 'pubGames', gameId)),
-        getDoc(doc(db, 'characters', expectedWinnerUid)),
-      ]);
-      const settled   = gameSnap.data()?.goldSettled;
-      const goldAfter = charSnap.data()?.gold ?? null;
-      const gained    = goldBefore !== null && goldAfter !== null ? goldAfter - goldBefore : '?';
-      console.log(`goldSettled: ${settled}, Winner gold: ${goldBefore} → ${goldAfter} (Δ ${gained >= 0 ? '+':''}${gained})`);
-      if (settled && gained === pot) console.log(`%c✅ SETTLEMENT OK`, 'color:green;font-weight:bold');
-      else if (!settled) console.warn(`⏳ Trigger hasn't fired yet`);
-      console.groupEnd();
-    } catch(e) { console.warn(`${label} 3s check error:`, e.message); }
-  }, 3000);
 }
 
 // ── Map pin support ────────────────────────────────────────────

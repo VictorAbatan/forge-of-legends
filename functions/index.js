@@ -6,8 +6,8 @@
 // ── IMPORTS (only once, at the very top) ──
 const { onCall, HttpsError }        = require("firebase-functions/v2/https");
 const { onSchedule }                = require("firebase-functions/v2/scheduler");
-const { onDocumentUpdated }         = require("firebase-functions/v2/firestore");
-const { getFirestore, FieldValue }  = require("firebase-admin/firestore");
+const { onDocumentUpdated, onDocumentWritten } = require("firebase-functions/v2/firestore");
+const { getFirestore, FieldValue, FieldPath } = require("firebase-admin/firestore");
 const { initializeApp }             = require("firebase-admin/app");
 const crypto                         = require("node:crypto");
 
@@ -16,11 +16,19 @@ const db = getFirestore();
 
 // Server-authoritative player-to-player trades (escrow engine in ./trades.js)
 const { createTradeHandlers } = require("./trades");
+const { createNpcAutoReplyHandler } = require("./npcAutoReply");
 const { createChatDuelHandler } = require("./chatDuels");
+const { isSoloHostTable, isSupportedPubGame, isValidD20Pick, isSafeGoldStake, readOpenPubTable } = require("./pubGameGuards");
 
 // Server-side gold / death / travel / party / PvP-wager actions (./gameActions.js)
-const { createGameHandlers } = require("./gameActions");
+const { createGameHandlers, FEES } = require("./gameActions");
+const { payFleeFee } = require("./battleEconomy");
 const { createItemHandlers } = require("./itemActions");
+const { applyFaithUpdate } = require("./faithProgression");
+const { createEnchantActions } = require("./enchantActions");
+const { sanitizeBestowRequest } = require("./bestowValidation");
+const { marketPurchaseTotal } = require("./marketMoney");
+const { guildPromotionDenial } = require("./guildRules");
 const { createRaidHandlers } = require("./raidActions");
 const { levelBonuses, RANK_ORDER: progressionRanks } = require("./progression");
 const { createDailyQuestProgress, dailyDateKey } = require("./dailyQuestProgress");
@@ -34,6 +42,12 @@ const { resolveTurn: resolveServerBattleTurn, createMonster: createServerMonster
 const { effectiveMaxHp, effectiveMaxMana } = require("./combatStats");
 const { oneTimeQuestClaimBlock } = require("./questSubmissionRules");
 const { raidClaimDenial } = require("./raidRewardClaims");
+const { publicCharacterProfile } = require("./publicCharacterProfile");
+
+function timestampAtOrAfter(left, right) {
+  if (!left || !right) return false;
+  return left.seconds > right.seconds || (left.seconds === right.seconds && left.nanoseconds >= right.nanoseconds);
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  STATIC DATA (mirrors docs)
@@ -45,9 +59,6 @@ const RANK_ORDER = [
 ];
 
 const RANK_MULTIPLIERS = [1,2,3,4,5,7,9,11,13,15];
-
-const RANK_BASE_EXP = [100,150,225,340,500,750,1100,1600,2300,3200];
-const EXP_MULTIPLIER = 1.10;
 
 const MONSTER_STATS = {
   E: { hp:[80,120],    atk:[8,12],    def:[5,10],    dex:[5,10]    },
@@ -119,24 +130,6 @@ const PROFESSION_RESOURCE_POOLS = {
   },
 };
 
-const ENCHANT_REQS = {
-  E: [{stones:2,coins:100},{stones:4,coins:200},{stones:6,coins:300},{stones:8,coins:400},{stones:10,coins:500}],
-  D: [{stones:2,coins:200},{stones:4,coins:300},{stones:6,coins:400},{stones:8,coins:500},{stones:10,coins:600}],
-  C: [{stones:2,coins:300},{stones:4,coins:400},{stones:6,coins:500},{stones:8,coins:600},{stones:10,coins:700}],
-  B: [{stones:4,coins:500},{stones:6,coins:700},{stones:8,coins:900},{stones:10,coins:1000},{stones:12,coins:1300}],
-  A: [{stones:4,coins:600},{stones:6,coins:900},{stones:8,coins:1000},{stones:10,coins:1300},{stones:12,coins:1500}],
-  S: [{stones:6,coins:700},{stones:8,coins:1000},{stones:10,coins:1500},{stones:12,coins:2500},{stones:15,coins:4000}],
-};
-
-const ENCHANT_SUCCESS_RATES = {
-  E:[1.0,0.95,0.85,0.75,0.65],
-  D:[1.0,0.95,0.85,0.75,0.65],
-  C:[1.0,0.95,0.85,0.75,0.65],
-  B:[1.0,0.85,0.70,0.55,0.40],
-  A:[1.0,0.85,0.70,0.55,0.40],
-  S:[0.70,0.50,0.30,0.10,0.03],
-};
-
 const GUILD_RANKS = ["Leader","Officer","Member"];
 
 const CORS_ORIGINS = [
@@ -150,6 +143,57 @@ const CORS_ORIGINS = [
 const CALL_OPTS = { cors: CORS_ORIGINS, region: "europe-west1", invoker: "public" };
 
 exports.chatDuelAction = onCall(CALL_OPTS, createChatDuelHandler({ db, fieldValue: FieldValue }));
+exports.npcAutoReply = onCall(CALL_OPTS, createNpcAutoReplyHandler({ db, FieldValue, HttpsError }));
+exports.syncPublicCharacterProfile = onDocumentWritten(
+  { document: "characters/{uid}", region: "europe-west1" },
+  async (event) => {
+    const uid = event.params.uid;
+    const after = event.data?.after;
+    const profileRef = db.collection("characterProfiles").doc(uid);
+    if (!after?.exists) {
+      await profileRef.delete();
+      return;
+    }
+    const profile = publicCharacterProfile(after.data(), uid);
+    const before = event.data?.before;
+    if (before?.exists && JSON.stringify(publicCharacterProfile(before.data(), uid)) === JSON.stringify(profile)) return;
+    const sourceUpdatedAt = after.updateTime;
+    await db.runTransaction(async (tx) => {
+      const current = await tx.get(profileRef);
+      if (current.exists && timestampAtOrAfter(current.data().sourceUpdatedAt, sourceUpdatedAt)) return;
+      tx.set(profileRef, { ...profile, sourceUpdatedAt });
+    });
+  },
+);
+
+// One-page admin migration for profiles that existed before the projection trigger.
+// Call again with nextCursor until it returns null.
+exports.backfillPublicCharacterProfiles = onCall(CALL_OPTS, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
+  if (request.auth.token.email_verified !== true) throw new HttpsError("permission-denied", "Verified deity access is required.");
+  const user = await db.collection("users").doc(uid).get();
+  if (user.data()?.role !== "deity") throw new HttpsError("permission-denied", "Verified deity access is required.");
+  const cursor = request.data?.cursor;
+  if (cursor != null && (typeof cursor !== "string" || cursor.length > 128 || cursor.includes("/"))) {
+    throw new HttpsError("invalid-argument", "Invalid migration cursor.");
+  }
+  let query = db.collection("characters").orderBy(FieldPath.documentId()).limit(300);
+  if (cursor) query = query.startAfter(db.collection("characters").doc(cursor));
+  const page = await query.get();
+  if (page.empty) return { processed: 0, nextCursor: null };
+  await db.runTransaction(async (tx) => {
+    const profileRefs = page.docs.map((character) => db.collection("characterProfiles").doc(character.id));
+    const existingProfiles = await tx.getAll(...profileRefs);
+    page.docs.forEach((character, index) => {
+      const sourceUpdatedAt = character.updateTime;
+      if (existingProfiles[index].exists && timestampAtOrAfter(existingProfiles[index].data().sourceUpdatedAt, sourceUpdatedAt)) return;
+      tx.set(profileRefs[index], { ...publicCharacterProfile(character.data(), character.id), sourceUpdatedAt });
+    });
+  });
+  return { processed: page.size, nextCursor: page.size === 300 ? page.docs[page.size - 1].id : null };
+});
+
 const raidHandlers = createRaidHandlers({ db, HttpsError });
 exports.raidAction = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
@@ -312,23 +356,6 @@ function calcSkillDamage(skillName, stats, currentMana, charClass) {
   return { damage, manaCost: skill.mana, effect: skill.effect || null };
 }
 
-function processExp(currentXp, currentXpMax, currentLevel, currentRank, expGain) {
-  let xp        = currentXp + expGain;
-  let level     = currentLevel;
-  let xpMax     = currentXpMax;
-  let leveledUp = false;
-
-  while (xp >= xpMax && level < 100) {
-    xp -= xpMax;
-    level++;
-    leveledUp = true;
-    xpMax = Math.round(xpMax * EXP_MULTIPLIER);
-  }
-  if (level >= 100) { level = 100; xp = Math.min(xp, xpMax); }
-
-  return { newXp: xp, newLevel: level, newRank: currentRank, leveledUp, xpMax };
-}
-
 function getCraftingRecipes() {
   // Full recipe list mirroring the frontend CANONICAL_* recipe objects.
   // Keyed by npc type — the craftItem function looks up by npc + recipeName.
@@ -471,7 +498,7 @@ function getCraftingRecipes() {
   };
 
   // Flatten all equipment grades into a single blacksmith list
-  const blacksmith = Object.values(EQUIP).flat();
+  const blacksmith = Object.entries(EQUIP).flatMap(([grade, items]) => items.map(item => ({ ...item, grade })));
 
   const alchemist = [
     // ── HP Potions ───────────────────────────────────────────────────────────
@@ -610,8 +637,11 @@ exports.startBattle = onCall(CALL_OPTS, async (request) => {
 exports.battleTurn = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-  const { action, skillName = null, stanceIndex = null } = request.data || {};
+  const { action, skillName = null, stanceIndex = null, expectedTurn } = request.data || {};
   if (!['melee','skill','flee'].includes(action)) throw new HttpsError("invalid-argument", "Invalid battle action.");
+  if (!Number.isInteger(expectedTurn) || expectedTurn < 1) {
+    throw new HttpsError("invalid-argument", "Battle turn is missing. Refresh the battle and try again.");
+  }
   const charRef = db.collection("characters").doc(uid);
   const battleRef = db.collection("battles").doc(uid);
   const limitRef = db.collection("killClaims").doc(uid);
@@ -623,6 +653,9 @@ exports.battleTurn = onCall(CALL_OPTS, async (request) => {
       throw new HttpsError("failed-precondition", "No active server battle.");
     }
     const char = cSnap.data(), battle = bSnap.data();
+    if (battle.turn !== expectedTurn) {
+      throw new HttpsError("failed-precondition", "That battle turn has already advanced. Refresh the battle state and try again.");
+    }
     if (char.isDead) throw new HttpsError("failed-precondition", "You are dead and cannot battle.");
     let resolved;
     try { resolved = resolveServerBattleTurn({ char, battle, action, skillName, stanceIndex }); }
@@ -666,15 +699,13 @@ exports.battleTurn = onCall(CALL_OPTS, async (request) => {
       tx.set(battleRef, savedBattle);
       return { ...resolved, battle:savedBattle, rewards:{ ...savedBattle.rewards, local:{ ...localUpdate, inventory:update.inventory } } };
     }
-    tx.update(charRef, { hp:resolved.hp, mana:resolved.mana, lastActive:now });
+    const characterUpdate = { hp:resolved.hp, mana:resolved.mana, lastActive:now };
+    const fleePayment = action === "flee" ? payFleeFee(char.gold, FEES.flee) : null;
+    if (fleePayment) characterUpdate.gold = fleePayment.gold;
+    tx.update(charRef, characterUpdate);
     tx.set(battleRef, savedBattle);
-    return { ...resolved, battle:savedBattle };
+    return { ...resolved, battle:savedBattle, ...(fleePayment ? { gold:fleePayment.gold } : {}) };
   });
-
-  if (action === "flee") {
-    const fee = await gameHandlers.handle(uid, { action:"fee", kind:"flee" });
-    result.gold = fee.gold;
-  }
   if (result.status === "defeat") {
     const death = await gameHandlers.handle(uid, { action:"die" });
     result.resurrectAt = death.resurrectAt;
@@ -808,6 +839,7 @@ exports.craftItem = onCall(CALL_OPTS, async (request) => {
 
     const typeIcons = { weapon:"⚔️", armor:"🛡️", consumable:"🧪" };
     craftedItem = { name: recipe.name, icon: recipe.icon || typeIcons[recipe.type] || "📦", type: recipe.type, qty: 1 };
+    if (isEquipmentType(recipe.type) && recipe.grade) craftedItem.grade = recipe.grade;
     if (isEquipmentType(recipe.type)) craftedItem.iid = makeIid();
     const merged = mergeInventory(inv, [craftedItem]);
 
@@ -821,56 +853,19 @@ exports.craftItem = onCall(CALL_OPTS, async (request) => {
 //  ENCHANTMENT
 // ═══════════════════════════════════════════════════════════════
 
+const enchantCharacter = createEnchantActions({
+  HttpsError,
+  gradeForName: (name) => getCraftingRecipes().blacksmith.find(recipe => recipe.name === name)?.grade || "E",
+});
+
 exports.enchantItem = onCall(CALL_OPTS, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
-
-  const { iid, itemName, itemGrade, currentEnchantLevel } = request.data;
-  if (currentEnchantLevel >= 5) throw new HttpsError("failed-precondition", "Item is already at maximum enchant level (+5).");
-
-  const reqs  = ENCHANT_REQS[itemGrade]?.[currentEnchantLevel];
-  const rates = ENCHANT_SUCCESS_RATES[itemGrade];
-  if (!reqs || !rates) throw new HttpsError("invalid-argument", "Invalid item grade.");
-
-  const successRate   = rates[currentEnchantLevel];
-  const runestoneName = `${itemGrade}-grade Runestone`;
-
-  // Transaction prevents race condition where another op overwrites inventory mid-enchant
   let result;
   await withCharTransaction(uid, async (char) => {
-    const inv = [...(char.inventory||[])];
-
-    const runeItem = inv.find(i => i.name === runestoneName);
-    if (!runeItem || runeItem.qty < reqs.stones)
-      throw new HttpsError("failed-precondition", `Need ${reqs.stones}x ${runestoneName}. Have ${runeItem?.qty||0}.`);
-    if ((char.gold||0) < reqs.coins)
-      throw new HttpsError("failed-precondition", `Need ${reqs.coins} gold. Have ${char.gold||0}.`);
-
-    const targetItem = inv.find(i => i.iid === iid);
-    if (!targetItem) throw new HttpsError("not-found", `Item not found in inventory.`);
-
-    runeItem.qty -= reqs.stones;
-    if (runeItem.qty <= 0) inv.splice(inv.indexOf(runeItem), 1);
-    const newGold = (char.gold||0) - reqs.coins;
-
-    const success = Math.random() < successRate;
-    let message, newEnchantLevel = currentEnchantLevel;
-
-    if (success) {
-      newEnchantLevel = currentEnchantLevel + 1;
-      const baseName = itemName.replace(/\s*\+\d+$/, "");
-      targetItem.enchantLevel = newEnchantLevel;
-      targetItem.name = `${baseName} +${newEnchantLevel}`;
-      if (["A","S"].includes(itemGrade) && (newEnchantLevel === 3 || newEnchantLevel === 5)) {
-        targetItem.bonusEffect = newEnchantLevel === 3 ? "Minor Effect Unlocked" : "Major Effect Unlocked";
-      }
-      message = `✨ Enchantment succeeded! ${targetItem.name}`;
-    } else {
-      message = `💔 Enchantment failed. ${reqs.stones}x ${runestoneName} and ${reqs.coins} gold were consumed.`;
-    }
-
-    result = { success, message, newEnchantLevel, successRate: Math.round(successRate * 100), item: targetItem };
-    return { inventory: inv, gold: newGold };
+    const attempt = enchantCharacter(char, request.data || {});
+    result = attempt.result;
+    return attempt.updates;
   });
   return result;
 });
@@ -1016,8 +1011,25 @@ exports.promoteGuildMember = onCall(CALL_OPTS, async (request) => {
     if (!targetSnap.exists) throw new HttpsError("not-found", "Guild member not found.");
     const guild = guildSnap.data();
     const members = Array.isArray(guild.members) ? guild.members : [];
-    if (!members.some(member => member.uid === targetUid)) {
-      throw new HttpsError("failed-precondition", "That player is not a member of your guild.");
+    const denial = guildPromotionDenial({
+      actorUid: uid,
+      actor,
+      guild: { ...guild, id: actor.guildId, members },
+      targetUid,
+      target: targetSnap.data(),
+      newRank,
+    });
+    if (denial) throw new HttpsError("permission-denied", denial);
+    if (newRank === "Leader") {
+      const nextMembers = members.map(member => {
+        if (member.uid === uid) return { ...member, rank: "Officer" };
+        if (member.uid === targetUid) return { ...member, rank: "Leader" };
+        return member;
+      });
+      tx.update(guildRef, { leaderId: targetUid, members: nextMembers });
+      tx.update(charRef, { guildRank: "Officer" });
+      tx.update(targetRef, { guildRank: "Leader" });
+      return;
     }
     tx.update(guildRef, { members: members.map(member => member.uid === targetUid ? { ...member, rank: newRank } : member) });
     tx.update(targetRef, { guildRank: newRank });
@@ -1083,17 +1095,30 @@ exports.bestowResources = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
   await requireDeity(uid);
 
-  const { targetUid, items, gold } = request.data;
+  const { targetUid, items, gold } = sanitizeBestowRequest(request.data || {}, {
+    HttpsError,
+    getItemType: rewardItemType,
+    makeIid,
+  });
+  if (targetUid === uid) throw new HttpsError("failed-precondition", "Choose one of your worshippers.");
+  const deityChar = await getCharacter(uid);
+  const deityName = deityChar.charClass || deityChar.deity;
+  if (typeof deityName !== "string" || !deityName.trim())
+    throw new HttpsError("failed-precondition", "Your deity identity is not set.");
+  const deityDisplayName = deityChar.name || deityName;
+
   let targetName;
   const bestowId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   await withCharTransaction(targetUid, async (targetChar) => {
+    if (targetChar.deity !== deityName)
+      throw new HttpsError("permission-denied", "You can bestow resources only on your worshippers.");
     targetName = targetChar.name;
-    const inv = mergeInventory(targetChar.inventory||[], items||[]);
+    const inv = mergeInventory(targetChar.inventory||[], items);
     const updates = {
       inventory:      inv,
       lastBestowId:   bestowId,
-      lastBestowItems: (items||[]).reduce((s, i) => s + (i.qty||1), 0),
-      lastBestowGold: gold || 0,
+      lastBestowItems: items.reduce((s, i) => s + (i.qty||1), 0),
+      lastBestowGold: gold,
     };
     // Use increment so concurrent gold changes (battle loot, market) are never overwritten
     if (gold > 0) {
@@ -1103,12 +1128,10 @@ exports.bestowResources = onCall(CALL_OPTS, async (request) => {
   });
   // Write a bestow record so deities can review history per worshipper
   try {
-    const deitySnap = await db.collection('characters').doc(uid).get();
-    const deityName = deitySnap.data()?.name || 'A Deity';
     await db.collection('deityNotifications').add({
       type:       'bestow',
       deityUid:   uid,
-      deityName,
+      deityName: deityDisplayName,
       playerUid:  targetUid,
       playerName: targetName,
       items:      items || [],
@@ -1151,12 +1174,18 @@ exports.updateFaithLevel = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
   await requireDeity(uid);
 
-  const { targetUid, amount } = request.data;
-  const targetChar = await getCharacter(targetUid);
-  const oldFaith   = targetChar.faithLevel || 0;
-  const newFaith   = Math.max(0, oldFaith + (amount || 1));
-
-  await db.collection("characters").doc(targetUid).update({ faithLevel: newFaith });
+  const { targetUid, amount } = request.data || {};
+  if (targetUid === uid) throw new HttpsError("failed-precondition", "Choose one of your worshippers.");
+  const deityChar = await getCharacter(uid);
+  const deityName = deityChar.charClass || deityChar.deity;
+  const faithUpdate = await applyFaithUpdate({
+    db,
+    targetUid,
+    deityName,
+    amount: amount === undefined ? 1 : amount,
+    HttpsError,
+  });
+  const { targetChar, oldFaith, newFaith } = faithUpdate;
 
   // Notify the deity if faith increased
   if (newFaith > oldFaith) {
@@ -1433,9 +1462,8 @@ exports.buyListing = onCall(CALL_OPTS, async (request) => {
     const buyer   = buyerSnap.data();
 
     if (listing.sellerUid === buyerUid) throw new HttpsError("failed-precondition", "Cannot buy your own listing.");
-    if (!(listing.qty >= qty)) throw new HttpsError("failed-precondition", `Only ${Math.max(0, listing.qty || 0)} left in stock.`);
-
-    const totalPrice = listing.pricePerUnit * qty;
+    const totalPrice = marketPurchaseTotal(listing, qty,
+      (code, message) => new HttpsError(code, message));
     if ((buyer.gold || 0) < totalPrice) throw new HttpsError("failed-precondition", "Not enough gold.");
 
     const sellerRef = db.collection("characters").doc(listing.sellerUid);
@@ -1838,6 +1866,9 @@ exports.claimQuestSubmissionReward = onCall(CALL_OPTS, async (request) => {
       if (approved.length) throw new HttpsError("already-exists", "That quest's reward was already claimed.");
       throw new HttpsError("failed-precondition", "That quest has not been approved.");
     }
+    const receiptRef = db.collection("questRewardClaims").doc(waiting.id);
+    const receiptSnap = await tx.get(receiptRef);
+    if (receiptSnap.exists) throw new HttpsError("already-exists", "That quest submission has already been paid.");
     if (!qSnap.exists) throw new HttpsError("not-found", "Quest not found.");
 
     const quest = qSnap.data();
@@ -1855,6 +1886,7 @@ exports.claimQuestSubmissionReward = onCall(CALL_OPTS, async (request) => {
 
     tx.update(charRef, upd);
     tx.update(waiting.ref, { rewarded: true, rewardedAt: Date.now() });
+    tx.create(receiptRef, { uid, kind, questId, submissionId: waiting.id, paidAt: Date.now() });
     // Completion log shown to the deity (and used by one-time quests)
     const doneBy = Array.isArray(quest.completedBy) ? quest.completedBy : [];
     if (!doneBy.some(c => c && c.uid === uid)) {
@@ -1885,7 +1917,7 @@ exports.tradeAction = onCall(CALL_OPTS, async (request) => {
   return tradeHandlers.handle(uid, request.data || {});
 });
 
-// gameAction — fee, changeName, partyCreate, die, travelStart, travelArrive, pvpSettle.
+// gameAction — fees, names, party membership, death, travel and pub actions.
 // Identity = request.auth.uid. See functions/gameActions.js.
 const gameHandlers = createGameHandlers({ db, FieldValue, HttpsError, getItemType: rewardItemType });
 exports.gameAction = onCall(CALL_OPTS, async (request) => {
@@ -1991,23 +2023,26 @@ exports.cancelStalePubGames = onSchedule({
       await db.runTransaction(async (tx) => {
         const freshSnap = await tx.get(docSnap.ref);
         if (!freshSnap.exists) return; // already deleted by client cancel
-        const freshStatus = freshSnap.data()?.status;
-        // Only proceed if still open/lobby — client cancel sets 'cancelled' first
-        if (freshStatus !== "open" && freshStatus !== "lobby") return;
+        const freshGame = freshSnap.data();
+        // The host must still be alone in the current transaction snapshot. A
+        // join that lands after the scheduled query must keep every stake safe.
+        if (!isSoloHostTable(freshGame)) return;
+        const freshHostUid = freshGame.hostUid;
+        const freshIsRegularGame = freshGame.gameType !== "devils-hand" && freshHostUid && freshGame.tableStake > 0;
 
         // Refund the stake recorded in the pubEscrow ledger, NOT game.tableStake
         // (players can edit that field on the table document).
         const escRef  = db.collection("pubEscrow").doc(docSnap.id);
         const escSnap = await tx.get(escRef);
         const stake   = escSnap.exists
-          ? Math.floor(Number(escSnap.data().stakes?.[game.hostUid]) || 0)
+          ? Math.floor(Number(escSnap.data().stakes?.[freshHostUid]) || 0)
           : 0;
 
         tx.delete(docSnap.ref);
         if (escSnap.exists) tx.delete(escRef);
 
-        if (isRegularGame && stake > 0) {
-          const charRef = db.collection("characters").doc(game.hostUid);
+        if (freshIsRegularGame && stake > 0) {
+          const charRef = db.collection("characters").doc(freshHostUid);
           tx.update(charRef, { gold: FieldValue.increment(stake) });
         }
       });
@@ -2028,7 +2063,8 @@ exports.createPubGame = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
   const { gameType, pick: playerPick, bet, pubLocation, playerName } = request.data;
-  if (!gameType || !bet || bet < 1 || !pubLocation || !Number.isInteger(bet))
+  if (!isSupportedPubGame(gameType) || !isSafeGoldStake(bet, 10) || !pubLocation
+      || (gameType === "tavern-dice" && !isValidD20Pick(playerPick)))
     throw new HttpsError("invalid-argument", "Missing required fields.");
 
   const charRef = db.collection("characters").doc(uid);
@@ -2041,12 +2077,7 @@ exports.createPubGame = onCall(CALL_OPTS, async (request) => {
       throw new HttpsError("failed-precondition", "Not enough gold. You have " + (char.gold || 0) + ".");
 
     // Block if a table is already open at this pub for this game type
-    const openSnap = await db.collection("pubGames")
-      .where("gameType",    "==", gameType)
-      .where("status",      "==", "open")
-      .where("pubLocation", "==", pubLocation)
-      .limit(1)
-      .get();
+    const openSnap = await readOpenPubTable(tx, db.collection("pubGames"), gameType, pubLocation);
     if (!openSnap.empty)
       throw new HttpsError("already-exists", "A table is already open — join it instead!");
 
@@ -2108,9 +2139,15 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
     if (game.status !== "open")
       throw new HttpsError("failed-precondition", "Table is no longer open.");
 
+    if (!isSupportedPubGame(game.gameType))
+      throw new HttpsError("failed-precondition", "This table uses an unsupported game type.");
+    if (game.gameType === "tavern-dice" && !isValidD20Pick(playerPick))
+      throw new HttpsError("invalid-argument", "Choose a number from 1 to 20.");
+
     // The stake is the one recorded by the server when the table was created
     // (game.tableStake on the document can be edited by the host).
     const bet = escSnap.data().tableStake || 100;
+    if (!isSafeGoldStake(bet, 10)) throw new HttpsError("failed-precondition", "This table has an invalid stake and cannot accept players.");
 
     if ((char.gold || 0) < bet)
       throw new HttpsError("failed-precondition", "Not enough gold for this table's stake (" + bet + ").");
@@ -2118,7 +2155,8 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
       throw new HttpsError("already-exists", "Already seated at this table.");
     if (game.gameType === "tavern-dice" && game.players.some(p => p.pick === playerPick))
       throw new HttpsError("failed-precondition", "That number is already taken.");
-    if (game.players.length >= 10)
+    const maxPlayers = game.gameType === "tavern-dice" ? 8 : 10;
+    if (game.players.length >= maxPlayers)
       throw new HttpsError("failed-precondition", "Table is full.");
 
     const playerEntry = game.gameType === "tavern-dice"
@@ -2228,7 +2266,7 @@ exports.createDevilsHandGame = onCall(CALL_OPTS, async (request) => {
   if (!uid) throw new HttpsError("unauthenticated", "Must be logged in.");
 
   const { baseStake, pubLocation, playerName } = request.data;
-  if (!baseStake || baseStake < 1 || !pubLocation || !Number.isInteger(baseStake))
+  if (!isSafeGoldStake(baseStake, 20) || !pubLocation)
     throw new HttpsError("invalid-argument", "Missing required fields.");
 
   const charRef = db.collection("characters").doc(uid);
@@ -2246,12 +2284,7 @@ exports.createDevilsHandGame = onCall(CALL_OPTS, async (request) => {
       );
 
     // Block if a lobby is already open at this pub
-    const openSnap = await db.collection("pubGames")
-      .where("gameType",    "==", "devils-hand")
-      .where("status",      "==", "lobby")
-      .where("pubLocation", "==", pubLocation)
-      .limit(1)
-      .get();
+    const openSnap = await readOpenPubTable(tx, db.collection("pubGames"), "devils-hand", pubLocation, "lobby");
     if (!openSnap.empty)
       throw new HttpsError("already-exists", "A Devil's Hand table is already open — join it instead!");
 
@@ -2306,21 +2339,21 @@ exports.joinDevilsHandGame = onCall(CALL_OPTS, async (request) => {
     const char = charSnap.data();
 
     // Find the open lobby
-    const lobbySnap = await db.collection("pubGames")
-      .where("gameType",    "==", "devils-hand")
-      .where("status",      "==", "lobby")
-      .where("pubLocation", "==", pubLocation)
-      .limit(1)
-      .get();
+    const lobbySnap = await readOpenPubTable(tx, db.collection("pubGames"), "devils-hand", pubLocation, "lobby");
     if (lobbySnap.empty)
       throw new HttpsError("not-found", "No open Devil's Hand table found.");
 
     const gameRef  = lobbySnap.docs[0].ref;
-    const game     = lobbySnap.docs[0].data();
     const escRef   = db.collection("pubEscrow").doc(lobbySnap.docs[0].id);
-    const escSnap  = await tx.get(escRef);
+    const [gameSnap, escSnap] = await Promise.all([tx.get(gameRef), tx.get(escRef)]);
+    if (!gameSnap.exists || gameSnap.data().gameType !== "devils-hand"
+        || gameSnap.data().status !== "lobby" || gameSnap.data().pubLocation !== pubLocation) {
+      throw new HttpsError("failed-precondition", "That Devil's Hand lobby is no longer open.");
+    }
+    const game = gameSnap.data();
     if (!escSnap.exists) throw new HttpsError("failed-precondition", "This table predates an update — please open a new one.");
     const baseStake = escSnap.data().baseStake || 100;   // the server-recorded stake
+    if (!isSafeGoldStake(baseStake, 20)) throw new HttpsError("failed-precondition", "This table has an invalid stake and cannot accept players.");
     const minGold   = baseStake * 5;
 
     if ((char.gold || 0) < minGold)

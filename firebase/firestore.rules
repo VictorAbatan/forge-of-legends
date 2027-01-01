@@ -10,6 +10,10 @@ service cloud.firestore {
       return isVerified()
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'deity';
     }
+    function isFactionChatMember(faction) {
+      return isAuth()
+        && get(/databases/$(database)/documents/characters/$(request.auth.uid)).data.faction == faction;
+    }
 
     // A brand-new character must start exactly like character.js creates it: nobody can
     // register with their own gold / level / inventory / stats. Only these fields exist.
@@ -24,6 +28,18 @@ service cloud.firestore {
           'companion','inventory','equipment','createdAt'
         ])
         && d.uid == uid
+        && d.race in ['Human', 'Elf', 'Orc', 'Dwarf', 'Fairy', 'Undead', 'Dragonborn']
+        && d.charClass in ['Warrior', 'Guardian', 'Arcanist', 'Hunter', 'Assassin', 'Cleric', 'Summoner']
+        && d.deity in ['Sah\'run', 'Alistor', 'Elionidas', 'Mah\'run', 'Freyja', 'Arion', 'Veil']
+        && d.kingdom in ['Frostspire — Gladys Kingdom', 'Solmere — Elaria Kingdom']
+        && (
+          (d.kingdom == 'Frostspire — Gladys Kingdom'
+            && d.continent == 'Northern Continent' && d.region == 'Frostveil'
+            && d.location == 'Frostspire — Gladys Kingdom')
+          || (d.kingdom == 'Solmere — Elaria Kingdom'
+            && d.continent == 'Western Continent' && d.region == 'Verdantis'
+            && d.location == 'Solmere — Elaria Kingdom')
+        )
         && d.gold == 2000
         && d.level == 1 && d.xp == 0 && d.xpMax == 100
         && d.rank == 'Wanderer'
@@ -31,6 +47,12 @@ service cloud.firestore {
         && d.statPoints == 20
         && d.stats['str'] == 10 && d.stats['int'] == 10 && d.stats['def'] == 10 && d.stats['dex'] == 10
         && d.inventory is list && d.inventory.size() == 0
+        && d.equipment is map
+        && d.equipment.keys().hasOnly(['weapon', 'armor'])
+        && d.equipment.keys().hasAll(['weapon', 'armor'])
+        && d.equipment.weapon == null && d.equipment.armor == null
+        && d.faction == null && d.party == null
+        && d.titles is list && d.titles.size() == 1 && d.titles[0] == 'Wanderer'
         && d.faithLevel == 0 && d.reputation == 0 && d.professionXp == 0
         && d.companion == null && d.profession == null
         && d.createdAt == request.time;
@@ -41,20 +63,49 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
-    // THE LOCK. A player's own browser may change ONLY these harmless fields of their own
-    // character, each with a sane value. Everything else (gold, inventory, xp, level, rank,
-    // stats, statPoints, race / class / deity, faith, faction, companion, profession, buffs,
-    // equipment, zone pools ...) can only be written by the Cloud Functions (admin SDK) or by a
-    // deity account.
+    function partyRaidInactive() {
+      let raid = resource.data.get('raid', {});
+      return !(raid is map && raid.get('active', false) == true);
+    }
+
+    function noQuestRewardReceipt(subId) {
+      return !exists(/databases/$(database)/documents/questRewardClaims/$(subId));
+    }
+
+    function isChatDuelParticipant(duelId) {
+      let duelPath = /databases/$(database)/documents/chatDuels/$(duelId);
+      return duelId is string
+        && exists(duelPath)
+        && get(duelPath).data.get('serverOwned', false) == true
+        && get(duelPath).data.get('participants', []) is list
+        && request.auth.uid in get(duelPath).data.participants;
+    }
+
+    function canEditOwnChatMessage() {
+      return resource.data.uid == request.auth.uid
+        && request.resource.data.uid == resource.data.uid
+        && changedKeys().hasOnly(['text', 'edited'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 1000;
+    }
+
+    function canEditDuelCardMessage() {
+      return resource.data.isDuelCard == true
+        && isChatDuelParticipant(resource.data.duelId)
+        && request.resource.data.uid == resource.data.uid
+        && changedKeys().hasOnly(['text', 'timestamp', 'duelSnapshot', 'isLiveDuelCard'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 1000;
+    }
+
+    // THE LOCK. A player's own browser may edit profile and stance fields. HP/mana and lastActive
+    // are server-only so clients cannot alter combat resources or forge passive recovery.
+    // Everything else (gold,
+    // inventory, xp, level, rank, stats, statPoints, race / class / deity, faith, faction,
+    // companion, profession, buffs, equipment, zone pools ...) is server/deity-only.
     function isSafePlayerEdit() {
       let d = request.resource.data;
-      return changedKeys().hasOnly(['hp', 'mana', 'lastActive', 'avatarUrl', 'bio', 'stances'])
-        && (!changedKeys().hasAny(['hp'])
-            || (d.hp is number && d.hp >= 0 && d.hp <= d.hpMax + 500))
-        && (!changedKeys().hasAny(['mana'])
-            || (d.mana is number && d.mana >= 0 && d.mana <= d.manaMax * 2))
-        && (!changedKeys().hasAny(['lastActive'])
-            || d.lastActive is number)
+      return changedKeys().hasOnly(['avatarUrl', 'bio', 'stances'])
         && (!changedKeys().hasAny(['avatarUrl'])
             || (d.avatarUrl is string && d.avatarUrl.size() <= 2000))
         && (!changedKeys().hasAny(['bio'])
@@ -76,10 +127,16 @@ service cloud.firestore {
     }
 
     match /characters/{uid} {
-      allow read:   if isAuth();
+      allow read:   if isOwner(uid) || isDeity();
       allow create: if isOwner(uid) && isFreshCharacter(uid);
       allow update: if isDeity() || (isOwner(uid) && isSafePlayerEdit());
       allow delete: if false;
+    }
+
+    // Safe, server-maintained fields used by public player cards and faction rosters.
+    match /characterProfiles/{uid} {
+      allow read: if isAuth();
+      allow create, update, delete: if false;
     }
 
     match /factions/{factionId} {
@@ -116,18 +173,9 @@ service cloud.firestore {
         && request.resource.data.text.size() <= 1000
         && (
              request.resource.data.uid == request.auth.uid
-          || request.resource.data.uid == 'system'
           || isDeity()
-          || (
-               request.resource.data.isNpc == true
-            && request.resource.data.isAutoReply == true
-          )
         );
-      allow update: if isAuth() && (
-        resource.data.uid == request.auth.uid
-        || resource.data.uid == 'system'
-        || isDeity()
-      );
+      allow update: if isAuth() && (canEditOwnChatMessage() || canEditDuelCardMessage() || isDeity());
       allow delete: if isAuth() && (
         resource.data.uid == request.auth.uid
         || isDeity()
@@ -143,15 +191,10 @@ service cloud.firestore {
         && hasField('timestamp')
         && (
              request.resource.data.uid == request.auth.uid
-          || request.resource.data.uid == 'system'
           || isDeity()
         )
         && request.resource.data.text.size() <= 1000;
-      allow update: if isAuth() && (
-        resource.data.uid == request.auth.uid
-        || resource.data.uid == 'system'
-        || isDeity()
-      );
+      allow update: if isAuth() && (canEditOwnChatMessage() || canEditDuelCardMessage() || isDeity());
       allow delete: if isAuth() && (
         resource.data.uid == request.auth.uid
         || isDeity()
@@ -264,6 +307,8 @@ service cloud.firestore {
           && request.resource.data.status in ['approved', 'rejected', 'punished']
           && request.resource.data.diff(resource.data).affectedKeys()
               .hasOnly(['status', 'reviewedAt', 'reward', 'punishedAt', 'rewarded'])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['rewarded'])
+              || noQuestRewardReceipt(subId))
         )
       );
       allow delete: if false;
@@ -295,6 +340,8 @@ service cloud.firestore {
           isDeity()
           && request.resource.data.diff(resource.data).affectedKeys()
               .hasOnly(['status', 'reviewedAt', 'reward', 'punishedAt', 'rewarded'])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['rewarded'])
+              || noQuestRewardReceipt(subId))
         )
       );
       allow delete: if false;
@@ -317,99 +364,48 @@ service cloud.firestore {
       allow delete: if isDeity();
     }
 
-    // Parties. The members array holds maps ({uid, name, ...}) and rules cannot
-    // search inside a list of maps, so "is this person a member" cannot be checked
-    // directly. Instead each kind of change is limited to the fields the game
-    // actually uses for it:
-    //   - leader:        any change, and only the leader can delete
-    //   - join:          only 'members' changes, it grows by one, and the new
-    //                    entry (arrayUnion appends it last) is the caller's own
-    //   - join/leave changes only the membership arrays
-    //   - raid state is server-owned and is written only by the raidAction callable.
+    // Party membership is changed only by gameAction's transactional membership
+    // handlers. Clients may edit non-membership presentation fields as leader;
+    // raid state is server-owned and written only by raidAction.
     match /parties/{partyId} {
       allow read: if isAuth();
+      allow create: if false;
+      allow update: if isAuth()
+        && resource.data.leader == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['name', 'profilePic', 'memberOrder']);
 
-      allow create: if isAuth()
-        && request.resource.data.leader == request.auth.uid
-        && request.resource.data.members is list
-        && request.resource.data.members.size() == 1
-        && request.resource.data.members[0].uid == request.auth.uid;
-
-      allow update: if isAuth() && (
-        (
-          resource.data.leader == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys()
-              .hasOnly(['name', 'profilePic', 'memberOrder', 'leader', 'memberUids', 'members'])
-        )
-        || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberUids'])
-          && request.resource.data.members.size() == resource.data.members.size() + 1
-          && request.resource.data.members[request.resource.data.members.size() - 1].uid
-              == request.auth.uid
-          && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
-          && request.auth.uid in request.resource.data.memberUids
-        )
-        || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberUids'])
-          && request.resource.data.members.size() == resource.data.members.size() - 1
-          && request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1
-          && !(request.auth.uid in request.resource.data.memberUids)
-        )
-      );
-
-      allow delete: if isAuth() && resource.data.leader == request.auth.uid;
+      allow delete: if isAuth() && resource.data.leader == request.auth.uid && partyRaidInactive();
     }
 
-    // PvP duels. The fight itself is still played by the two browsers, but:
-    //   - the two duelists, the target and the wager are fixed when the challenge is
-    //     created and can never change afterwards
-    //   - a wagered duel must start as 'pending'; ONLY the challenged player can move it
-    //     on (accept -> 'active', or 'declined'), so nobody can be forced into a wager
-    //   - once a duel is 'complete' it is frozen (the wager is paid by the pvpSettle
-    //     Cloud Function exactly once, so the winner field must not be edited afterwards)
-    // Known limit: during an accepted duel either duelist's browser can still write the
-    // result; the worst case is losing a wager you agreed to.
+    // Retired separate PvP arena records are readable by participants only. Chat duels
+    // use the server-owned /chatDuels path below.
     match /pvpChallenges/{challengeId} {
-      allow read: if isAuth() && (
+      allow get: if isAuth() && (
         resource.data.challengerId == request.auth.uid
         || resource.data.targetId == request.auth.uid
         || (resource.data.participants is list && request.auth.uid in resource.data.participants)
       );
-      allow list: if isAuth();
-      allow create: if isAuth()
-        && request.resource.data.challengerId == request.auth.uid
-        && request.resource.data.targetId is string
-        && request.resource.data.challengerId is string
-        && request.resource.data.status is string
-        && request.resource.data.participants == [request.auth.uid, request.resource.data.targetId]
-        && request.resource.data.get('wager', 0) is number
-        && request.resource.data.get('wager', 0) >= 0
-        && (request.resource.data.get('wager', 0) == 0 || request.resource.data.status == 'pending');
-      allow update: if isAuth() && (
-        resource.data.challengerId == request.auth.uid
-        || resource.data.targetId == request.auth.uid
-      )
-        && resource.data.status != 'complete'
-        && request.resource.data.challengerId == resource.data.challengerId
-        && request.resource.data.targetId == resource.data.targetId
-        && request.resource.data.participants == resource.data.participants
-        && request.resource.data.get('wager', 0) == resource.data.get('wager', 0)
-        && (
-          resource.data.status != 'pending'
-          || request.resource.data.status == 'pending'
-          || (
-            request.auth.uid == resource.data.targetId
-            && request.resource.data.status in ['active', 'declined']
-          )
-        );
-      allow delete: if isAuth() && (
-        resource.data.challengerId == request.auth.uid
-        || isDeity()
-      );
+      // This separate PvP arena was retired. Current chat duels use /chatDuels
+      // and server-owned actions; the old wager records cannot be client-written.
+      allow list, create, update, delete: if false;
     }
 
     match /chatDuels/{duelId} {
-      allow read, list: if isAuth();
+      // Duel documents contain both fighters' combat state and skill setup.
+      // Chat cards can show a public snapshot; the backing record stays private.
+      allow get: if isAuth() && (
+        isDeity()
+        || resource.data.challengerId == request.auth.uid
+        || resource.data.targetId == request.auth.uid
+        || (resource.data.participants is list && request.auth.uid in resource.data.participants)
+      );
+      allow list: if isAuth() && (
+        isDeity()
+        || resource.data.challengerId == request.auth.uid
+        || resource.data.targetId == request.auth.uid
+        || (resource.data.participants is list && request.auth.uid in resource.data.participants)
+      );
       allow create: if isAuth()
         && request.resource.data.challengerId == request.auth.uid
         && request.resource.data.targetId is string
@@ -431,7 +427,20 @@ service cloud.firestore {
     }
 
     match /trades/{tradeId} {
-      allow read, list: if isAuth();
+      // Trade records include private item and gold offers. Participants can
+      // read their own records; deity tooling can manage NPC trades.
+      allow get: if isAuth() && (
+        isDeity()
+        || resource.data.initiatorId == request.auth.uid
+        || resource.data.targetId == request.auth.uid
+        || (resource.data.settleFor is list && request.auth.uid in resource.data.settleFor)
+      );
+      allow list: if isAuth() && (
+        isDeity()
+        || resource.data.initiatorId == request.auth.uid
+        || resource.data.targetId == request.auth.uid
+        || (resource.data.settleFor is list && request.auth.uid in resource.data.settleFor)
+      );
       // Every trade change goes through the tradeAction Cloud Function (admin SDK).
       allow create, update: if false;
       allow delete: if isDeity();
@@ -448,22 +457,28 @@ service cloud.firestore {
     }
 
     match /faction_chats/{docId} {
-      allow read: if isAuth();
+      allow read: if isAuth() && (isDeity() || isFactionChatMember(resource.data.faction));
       allow create: if isAuth()
         && hasField('faction')
         && hasField('sender')
         && hasField('text')
         && hasField('timestamp')
         && hasField('uid')
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 200
         && (
-          request.resource.data.uid == request.auth.uid
+          (request.resource.data.uid == request.auth.uid
+            && isFactionChatMember(request.resource.data.faction)
+            && request.resource.data.sender == get(/databases/$(database)/documents/characters/$(request.auth.uid)).data.name)
           || (isDeity() && request.resource.data.uid == ('leader_' + request.auth.uid))
-        )
-        && request.resource.data.text.size() <= 200;
+        );
       allow update: if isAuth() && (
         resource.data.uid == request.auth.uid
         || (isDeity() && resource.data.uid == ('leader_' + request.auth.uid))
-      );
+      )
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 200;
       allow delete: if isAuth() && (
         resource.data.uid == request.auth.uid
         || (isDeity() && resource.data.uid == ('leader_' + request.auth.uid))
@@ -530,8 +545,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Everything not listed above (including pvpSettlements, written only by the
-    // pvpSettle Cloud Function) is closed to browsers.
+    // Everything not listed above is closed to browsers.
     match /{document=**} {
       allow read, write: if false;
     }

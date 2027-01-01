@@ -8,6 +8,13 @@ const character = {
 const user = { uid: "test-player", email: "test@example.invalid" };
 const app = {};
 const auth = { currentUser: user };
+const deityCharacter = { uid: "test-player", name: "Test Deity", rank: "Wanderer", level: 1,
+  charClass: "Veil", deity: "Veil", role: "deity", faction: null, inventory: [], equipment: {} };
+const deityTestMembers = Array.from({ length: 53 }, (_, index) => {
+  const id = "member-" + String(index + 1).padStart(3, "0");
+  return { id, value: { uid: id, name: "Member " + (index + 1), rank: "Follower", level: index + 1,
+    deity: "Veil", faction: "Dawn", kingdom: "Solmere", gold: 100, hp: 100, hpMax: 100 } };
+});
 export const initializeApp = () => app, getApp = () => app, getAuth = () => auth;
 export const getFirestore = () => ({}), getStorage = () => ({}), getFunctions = () => ({});
 export const onAuthStateChanged = (_, next) => { queueMicrotask(() => next(user)); return () => {}; };
@@ -20,14 +27,31 @@ export const where = (...args) => args, orderBy = (...args) => args;
 export const limit = n => n, limitToLast = n => n;
 export const startAfter = cursor => ({ cursor });
 const snapshot = ref => {
-  const data = ref?.path === "characters/test-player" ? character
-    : ref?.path === "users/test-player" ? { role: "player" } : null;
+  const data = ref?.path === "characters/test-player" ? (globalThis.__FOL_DEITY_TEST ? deityCharacter : character)
+    : ref?.path === "users/test-player" ? { role: globalThis.__FOL_DEITY_TEST ? "deity" : "player" } : null;
   return { id: ref?.path?.split("/").at(-1), exists: () => !!data, data: () => data,
     docs: [], empty: true, size: 0, metadata: { hasPendingWrites: false },
     forEach: () => {}, docChanges: () => [] };
 };
 export const getDoc = async ref => snapshot(ref), getDocFromServer = getDoc;
-export const getDocs = async ref => snapshot(ref);
+const memberQuery = (ref, applyPage = true) => {
+  if (!globalThis.__FOL_DEITY_TEST || ref?.path !== "characters") return null;
+  const filter = ref.constraints?.find(item => Array.isArray(item) && item.length === 3 && item[1] === "==");
+  let rows = filter?.[0] === "deity" ? [...deityTestMembers, { id: "test-player", value: deityCharacter }] : deityTestMembers;
+  if (filter) rows = rows.filter(row => row.value[filter[0]] === filter[2]);
+  const cursor = applyPage ? ref.constraints?.find(item => item?.cursor)?.cursor : null;
+  if (cursor) rows = rows.filter(row => row.id > cursor.id);
+  const max = applyPage ? ref.constraints?.find(item => typeof item === "number") : null;
+  return rows.slice(0, max || rows.length).map(row => ({ id: row.id, data: () => row.value }));
+};
+export const getDocs = async ref => {
+  if (globalThis.__FOL_DEITY_TEST && String(ref?.path || "").startsWith("activity/")) {
+    return { docs: [{ id: "event-1", data: () => ({ icon: "✨", message: "Member activity", timestamp: { toMillis: () => 1000, toDate: () => new Date(1000) } }) }], empty: false, size: 1 };
+  }
+  const docs = memberQuery(ref);
+  return docs ? { docs, empty: !docs.length, size: docs.length } : snapshot(ref);
+};
+export const getCountFromServer = async ref => ({ data: () => ({ count: memberQuery(ref, false)?.length || 0 }) });
 export const onSnapshot = (ref, optionsOrNext, callback) => {
   const next = typeof optionsOrNext === "function" ? optionsOrNext : callback;
   let active = true;

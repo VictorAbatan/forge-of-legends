@@ -29,7 +29,8 @@ const MAP_IMAGES = {
   nyx_abyss:           "https://firebasestorage.googleapis.com/v0/b/inkcraftrp.firebasestorage.app/o/maps%2Fnyx-abyss%2Fnyx-abyss.jpeg?alt=media&token=f53427ea-4393-48e1-93d7-c83f7823dd8a",
 };
 
-Object.values(MAP_IMAGES).forEach(url=>{ const i=new Image(); i.src=url; });
+// Map views request their own image when opened. Avoid downloading every
+// region and settlement image during dashboard startup.
 
 const RANK_ORDER_MAP = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"];
 

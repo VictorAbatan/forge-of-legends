@@ -529,10 +529,11 @@ function _listenForIncomingTradeRequests() {
   _tradeRequestListenerUid = uid;
 
   const listenStartMs = Date.now();
+  const freshSince = new Date(listenStartMs - 5000);
   // Only MY pending requests — this used to listen to the whole trades collection,
   // so every player downloaded every trade ever made (reads + privacy + slowness).
   _tradeRequestListenerUnsub = onSnapshot(
-    query(collection(db, 'trades'), where('targetId', '==', uid), where('status', '==', 'pending')),
+    query(collection(db, 'trades'), where('targetId', '==', uid), where('status', '==', 'pending'), where('createdAt', '>=', freshSince)),
     (snap) => {
       snap.docChanges().forEach(ch => {
         if (ch.type !== 'added') return;
@@ -554,8 +555,9 @@ let _npcTradeListenerUnsub = null;
 function _listenForNpcTrades() {
   if (_npcTradeListenerUnsub) { _npcTradeListenerUnsub(); _npcTradeListenerUnsub = null; }
   const listenStartMs = Date.now();
+  const freshSince = new Date(listenStartMs - 5000);
   _npcTradeListenerUnsub = onSnapshot(
-    query(collection(db, 'trades'), where('targetIsNpc', '==', true), where('status', '==', 'pending')),
+    query(collection(db, 'trades'), where('targetIsNpc', '==', true), where('status', '==', 'pending'), where('createdAt', '>=', freshSince)),
     (snap) => {
       snap.docChanges().forEach(ch => {
         if (ch.type !== 'added') return;
@@ -996,18 +998,24 @@ export function renderTradeCard(trade, tradeId, el) {
     complete:  '🤝 Complete',
     cancelled: '❌ Cancelled',
   }[trade.status] || '🔄 Trade';
+  const safeStatus = ['pending', 'active', 'complete', 'cancelled'].includes(trade.status) ? trade.status : 'pending';
 
   const initItems  = (trade.initiatorItems  || []);
   const targItems  = (trade.targetItems     || []);
 
   function renderItemList(items, gold) {
-    const parts = items.map(i => `
+    const parts = (Array.isArray(items) ? items : []).slice(0, 30).map(item => {
+      const i = item && typeof item === 'object' ? item : {};
+      const name = String(i.name || 'Item');
+      return `
       <div class="tc-item">
-        <span>${i.icon || _getIcon(i.name)}</span>
-        <span>${i.name}</span>
-        <span class="tc-qty">×${i.qty}</span>
-      </div>`).join('');
-    const goldPart = gold ? `<div class="tc-item"><span>💰</span><span>${gold} Gold</span></div>` : '';
+        <span>${_tradeEscapeHtml(i.icon || _getIcon(name))}</span>
+        <span>${_tradeEscapeHtml(name)}</span>
+        <span class="tc-qty">×${_tradeNumber(i.qty)}</span>
+      </div>`;
+    }).join('');
+    const safeGold = _tradeNumber(gold);
+    const goldPart = safeGold ? `<div class="tc-item"><span>💰</span><span>${safeGold} Gold</span></div>` : '';
     return (parts + goldPart) || `<div class="tc-empty">Nothing offered</div>`;
   }
 
@@ -1015,27 +1023,38 @@ export function renderTradeCard(trade, tradeId, el) {
   const tConf = trade.targetConfirmed    ? '✅' : '⬜';
 
   el.innerHTML = `
-<div class="trade-card ${trade.status || 'pending'}">
+<div class="trade-card ${safeStatus}">
   <div class="trade-card-header">
     <div class="trade-card-title">🔄 TRADE</div>
     <div class="trade-card-status">${statusLabel}</div>
   </div>
   <div class="trade-card-body">
     <div class="trade-card-side">
-      <div class="trade-card-player">${iConf} ${trade.initiatorName}</div>
+      <div class="trade-card-player">${iConf} ${_tradeEscapeHtml(trade.initiatorName || 'Player')}</div>
       <div class="trade-card-items">${renderItemList(initItems, trade.initiatorGold)}</div>
     </div>
     <div class="trade-card-vs">⇌</div>
     <div class="trade-card-side">
-      <div class="trade-card-player">${tConf} ${trade.targetName}</div>
+      <div class="trade-card-player">${tConf} ${_tradeEscapeHtml(trade.targetName || 'Player')}</div>
       <div class="trade-card-items">${renderItemList(targItems, trade.targetGold)}</div>
     </div>
   </div>
-  ${(trade.status === 'active' || trade.status === 'pending') && isParticipant ? `
+  ${(safeStatus === 'active' || safeStatus === 'pending') && isParticipant ? `
   <div class="trade-card-footer">
-    <button class="trade-card-open-btn" onclick="window._openTradeModal('${tradeId}')">Open Trade Window</button>
+    <button class="trade-card-open-btn" onclick="window._openTradeModal(${_tradeJsArg(tradeId)})">Open Trade Window</button>
   </div>` : ''}
 </div>`;
+}
+
+function _tradeEscapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[char]);
+}
+function _tradeJsArg(value) {
+  return _tradeEscapeHtml(JSON.stringify(String(value ?? '')));
+}
+function _tradeNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
 }
 
 // ── Global bindings ────────────────────────────────
@@ -1060,14 +1079,23 @@ window._openTradeModal      = _openTradeModal;
 const _tradeCardUnsubs = new Map();
 
 window.mountTradeCard = (tradeId, el, snapshot) => {
-  // Render immediately with the snapshot so there's no blank flash
-  if (snapshot) renderTradeCard(snapshot, tradeId, el);
-
-  // Tear down any existing listener for this tradeId
+  if (!el) return;
   if (_tradeCardUnsubs.has(tradeId)) {
     _tradeCardUnsubs.get(tradeId)();
     _tradeCardUnsubs.delete(tradeId);
   }
+  // Chat carries a deliberately shareable snapshot for spectators. Only the
+  // participants (and deity operators handling NPC trades) may subscribe to
+  // the private backing trade document.
+  if (!snapshot || typeof snapshot !== 'object') {
+    el.innerHTML = '<div class="trade-card trade-card-unavailable">Trade details are unavailable.</div>';
+    return;
+  }
+  renderTradeCard(snapshot, tradeId, el);
+  const uid = _getUid();
+  const isParticipant = snapshot.initiatorId === uid || snapshot.targetId === uid;
+  const isNpcOperator = snapshot.targetId?.startsWith('npc_') && (_isDeity || window._charData?.isDeity);
+  if (!isParticipant && !isNpcOperator) return;
 
   // Attach a live listener — updates whenever the trade doc changes
   const unsub = onSnapshot(doc(db, 'trades', tradeId), (snap) => {
@@ -1088,4 +1116,9 @@ window.mountTradeCard = (tradeId, el, snapshot) => {
     }
   });
   _tradeCardUnsubs.set(tradeId, unsub);
+};
+
+window.unmountTradeCards = () => {
+  for (const unsub of _tradeCardUnsubs.values()) unsub();
+  _tradeCardUnsubs.clear();
 };

@@ -2,10 +2,33 @@
 
 const { HttpsError } = require("firebase-functions/v2/https");
 const { resolveCombatStats, calcCritChance, calcDodgeChance, healingReceivedMult, combatRegenAmount, lifestealChance } = require("./combatStats");
+const { SKILL_TIERS } = require("./battleSkills");
 const SKILL_DATA = require("./duelSkills");
 
 const RANKS = ["Wanderer", "Follower", "Disciple", "Master", "Exalted", "Crown", "Supreme", "Legend", "Myth", "Eternal"];
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+
+function unlockedDuelSkills(character) {
+  const rankIdx = Math.max(0, RANKS.indexOf(character?.rank || "Wanderer"));
+  const tiers = SKILL_TIERS[character?.charClass] || {};
+  return new Set([
+    ...(tiers.basic || []),
+    ...(rankIdx >= 1 ? tiers.intermediate || [] : []),
+    ...(rankIdx >= 2 ? tiers.advanced || [] : []),
+  ]);
+}
+
+function resolveDuelStance(character, stanceIndex = 0) {
+  const allowed = unlockedDuelSkills(character);
+  const configured = Array.isArray(character?.stances) ? character.stances[stanceIndex] : null;
+  const requested = Array.isArray(configured?.skills) && configured.skills.length
+    ? configured.skills
+    : [...allowed];
+  return {
+    name: configured?.name || "Class skills",
+    skills: [...new Set(requested.filter((name) => allowed.has(name) && SKILL_DATA[name]))],
+  };
+}
 
 function characterLocationId(character) {
   return String(character?.kingdom || character?.location || "")
@@ -37,6 +60,50 @@ function combatant(c, uid) {
     str: stats.str, int: stats.int, def: stats.def, dex: stats.dex,
     avatarUrl: c?.avatarUrl || "", stances: c?.stances || [],
   };
+}
+
+function npcLocationId(chatTab, chatLocationId) {
+  return chatTab === "general" ? "global" : String(chatLocationId || "");
+}
+
+function npcCombatant(npc, uid) {
+  const hpMax = clamp(Number(npc?.hpMax ?? npc?.hp ?? 120) || 120, 1, 100000);
+  const manaMax = clamp(Number(npc?.manaMax ?? npc?.mana ?? 60) || 60, 0, 100000);
+  const number = (value, fallback) => clamp(Number(value) || fallback, 0, 100000);
+  const currentHpValue = Number(npc?.hp ?? hpMax);
+  const currentManaValue = Number(npc?.mana ?? manaMax);
+  return {
+    uid,
+    name: String(npc?.name || npc?.charName || "Opponent").slice(0, 80),
+    charClass: String(npc?.charClass || "Warrior"),
+    rank: RANKS.includes(npc?.rank) ? npc.rank : "Wanderer",
+    level: clamp(Math.floor(Number(npc?.level) || 1), 1, 1000),
+    race: String(npc?.race || ""),
+    companionName: "",
+    companionLevel: 1,
+    hp: clamp(Number.isFinite(currentHpValue) ? currentHpValue : hpMax, 0, hpMax),
+    maxHp: hpMax,
+    mana: clamp(Number.isFinite(currentManaValue) ? currentManaValue : manaMax, 0, manaMax),
+    maxMana: manaMax,
+    str: number(npc?.str, 12), int: number(npc?.int, 10),
+    def: number(npc?.def, 6), dex: number(npc?.dex, 10),
+    avatarUrl: String(npc?.avatarUrl || npc?.avatar || ""),
+    stances: Array.isArray(npc?.stances) ? npc.stances : [],
+  };
+}
+
+function npcSkills(npc) {
+  const configured = Array.isArray(npc?.stances?.[0]?.skills) && npc.stances[0].skills.length
+    ? npc.stances[0].skills
+    : (Array.isArray(npc?.skills) ? npc.skills.slice(0, 3) : []);
+  return [...new Set(configured.filter((name) => typeof name === "string" && SKILL_DATA[name]))];
+}
+
+async function isVerifiedDeity(db, request) {
+  const uid = request.auth?.uid;
+  if (!uid || request.auth?.token?.email_verified !== true) return false;
+  const user = await db.doc(`users/${uid}`).get();
+  return user.exists && user.data()?.role === "deity";
 }
 
 function attackStat(f, skillStat, state) {
@@ -93,6 +160,8 @@ function resolveTurn(duel, uid, action, skillName) {
   } else {
     let skill = action === "melee" ? { mana:0, type:"damage", mult:1 } : SKILL_DATA[skillName];
     if (action === "skill" && !skill) throw new HttpsError("invalid-argument", "That skill is not available.");
+    const isNpcFighter = String(a ? duel.challengerId : duel.targetId || "").startsWith("npc_");
+    if (action === "skill" && !isNpcFighter && !unlockedDuelSkills(me).has(skillName)) throw new HttpsError("permission-denied", "That skill is not unlocked for your class and rank.");
     if (action === "skill" && !(duel[a ? "challengerSkills" : "targetSkills"] || []).includes(skillName)) throw new HttpsError("permission-denied", "That skill is not in your active stance.");
     if (myMana < (skill.mana || 0)) throw new HttpsError("failed-precondition", "Not enough mana.");
     myMana -= skill.mana || 0;
@@ -175,26 +244,99 @@ function createChatDuelHandler({ db, fieldValue }) {
     const { action, duelId, move, skillName, targetUid, targetName, chatTab, chatLocationId, stanceIndex = 0 } = request.data || {};
     if (!duelId && action !== "challenge") throw new HttpsError("invalid-argument", "Missing duel id.");
     if (action === "challenge") {
-      if (!targetUid || targetUid === uid || String(targetUid).startsWith("npc_")) throw new HttpsError("invalid-argument", "Choose another player.");
-      const [meSnap, targetSnap] = await Promise.all([db.doc(`characters/${uid}`).get(), db.doc(`characters/${targetUid}`).get()]);
-      if (!meSnap.exists || !targetSnap.exists) throw new HttpsError("not-found", "Player not found.");
-      const rawMe = meSnap.data(), rawTarget = targetSnap.data();
+      if (typeof targetUid !== "string" || targetUid === uid || targetUid.length > 140) throw new HttpsError("invalid-argument", "Choose a valid target.");
+      const rawMeSnap = await db.doc(`characters/${uid}`).get();
+      if (!rawMeSnap.exists) throw new HttpsError("not-found", "Your character was not found.");
+      const rawMe = rawMeSnap.data();
       const tab = chatTab || "rp";
-      const locationId = String(chatLocationId || "").trim().toLowerCase();
-      if (locationId.length > 80) throw new HttpsError("invalid-argument", "Invalid chat location.");
-      const contextError = duelContextError(rawMe, rawTarget, tab, locationId);
-      if (contextError) throw new HttpsError("failed-precondition", contextError);
-      const me=combatant(rawMe,uid), target=combatant(rawTarget,targetUid);
+      const requestedLocation = String(chatLocationId || "").trim().toLowerCase();
+      if (requestedLocation.length > 80) throw new HttpsError("invalid-argument", "Invalid chat location.");
+      const locationId = npcLocationId(tab, requestedLocation);
+      const isNpcTarget = targetUid.startsWith("npc_");
+      let rawTarget, target, targetSkills = [], targetStance = "No Stance";
+      if (isNpcTarget) {
+        if (!/^npc_[A-Za-z0-9_-]{1,128}$/.test(targetUid)) throw new HttpsError("invalid-argument", "Invalid NPC target.");
+        if (tab !== "rp" && tab !== "general") throw new HttpsError("invalid-argument", "Choose a valid chat channel.");
+        if (rawMe.isDead) throw new HttpsError("failed-precondition", "Dead characters cannot duel.");
+        if (tab === "rp" && (!characterLocationId(rawMe) || characterLocationId(rawMe) !== locationId)) {
+          throw new HttpsError("failed-precondition", "Travel to this location before challenging its NPCs.");
+        }
+        const npcId = targetUid.slice(4);
+        const npcSnap = await db.doc(`npcs/${locationId}/list/${npcId}`).get();
+        if (!npcSnap.exists) throw new HttpsError("not-found", "That NPC is not available in this chat.");
+        rawTarget = npcSnap.data();
+        target = npcCombatant(rawTarget, targetUid);
+        targetSkills = npcSkills(rawTarget);
+        targetStance = rawTarget.stances?.[0]?.name || (targetSkills.length ? `${target.name}'s Style` : "No Stance");
+      } else {
+        const targetSnap = await db.doc(`characters/${targetUid}`).get();
+        if (!targetSnap.exists) throw new HttpsError("not-found", "Player not found.");
+        rawTarget = targetSnap.data();
+        const contextError = duelContextError(rawMe, rawTarget, tab, requestedLocation);
+        if (contextError) throw new HttpsError("failed-precondition", contextError);
+        target = combatant(rawTarget, targetUid);
+      }
+      const me = combatant(rawMe, uid);
       if (!Number.isInteger(stanceIndex) || stanceIndex < 0 || stanceIndex > 25) throw new HttpsError("invalid-argument", "Invalid stance selection.");
-      const stance=me.stances?.[stanceIndex]||{};
+      const stance=resolveDuelStance(rawMe, stanceIndex);
       const ref=db.collection("chatDuels").doc();
-      const data={challengerId:uid,challengerName:me.name,challengerData:me,challengerHp:me.hp,challengerMana:me.mana,challengerMaxHp:me.maxHp,challengerMaxMana:me.maxMana,challengerStance:stance.name||"No Stance",challengerSkills:stance.skills||[],targetId:targetUid,targetName:target.name||targetName,targetData:target,targetHp:target.hp,targetMana:target.mana,targetMaxHp:target.maxHp,targetMaxMana:target.maxMana,targetStance:"No Stance",targetSkills:[],targetRank:target.rank,targetLevel:target.level,targetAvatar:target.avatarUrl,participants:[uid,targetUid],chatTab:tab,chatLocationId:tab === "general" ? "global" : locationId,currentTurnUid:uid,round:1,status:"pending",log:[],serverOwned:true,createdAt:fieldValue.serverTimestamp()};
+      const data={challengerId:uid,challengerName:me.name,challengerData:me,challengerHp:me.hp,challengerMana:me.mana,challengerMaxHp:me.maxHp,challengerMaxMana:me.maxMana,challengerStance:stance.name||"No Stance",challengerSkills:stance.skills||[],targetId:targetUid,targetName:target.name||targetName||"Opponent",targetData:target,targetHp:target.hp,targetMana:target.mana,targetMaxHp:target.maxHp,targetMaxMana:target.maxMana,targetStance,targetSkills,targetRank:target.rank,targetLevel:target.level,targetAvatar:target.avatarUrl,participants:[uid,targetUid],chatTab:tab,chatLocationId:locationId,currentTurnUid:uid,round:1,status:"pending",log:[],serverOwned:true,targetIsNpc:isNpcTarget,...(isNpcTarget?{npcId:targetUid.slice(4),npcLocationId:locationId}:{}),createdAt:fieldValue.serverTimestamp()};
       await ref.create(data); return {duelId:ref.id, duel:data};
     }
     const ref=db.doc(`chatDuels/${duelId}`);
     return db.runTransaction(async tx=>{
       const snap=await tx.get(ref); if(!snap.exists) throw new HttpsError("not-found","Duel not found.");
       const duel=snap.data();
+      if (action === "linkCard") {
+        const deityMayLinkNpc = duel.targetId?.startsWith("npc_") && await isVerifiedDeity(db, request);
+        if (!duel.serverOwned || (!duel.participants?.includes(uid) && !deityMayLinkNpc)) {
+          throw new HttpsError("permission-denied", "You cannot link a card to this duel.");
+        }
+        const messageId = String(request.data?.messageId || "");
+        if (!messageId || messageId.length > 128 || messageId.includes("/")) {
+          throw new HttpsError("invalid-argument", "Invalid duel card.");
+        }
+        if (duel.messageId && duel.messageId !== messageId) return { messageId:duel.messageId };
+        if (!duel.messageId) tx.update(ref, { messageId });
+        return { messageId };
+      }
+      if (action === "acceptNpc") {
+        if (!(await isVerifiedDeity(db, request))) throw new HttpsError("permission-denied", "Verified deity access is required.");
+        if (!duel.serverOwned || !duel.targetIsNpc || !duel.targetId?.startsWith("npc_") || duel.status !== "pending") {
+          throw new HttpsError("failed-precondition", "This NPC challenge is no longer pending.");
+        }
+        const npcRef = db.doc(`npcs/${duel.npcLocationId}/list/${duel.npcId}`);
+        const playerRef = db.doc(`characters/${duel.challengerId}`);
+        const [npcSnap, playerSnap] = await tx.getAll(npcRef, playerRef);
+        if (!npcSnap.exists || !playerSnap.exists) throw new HttpsError("not-found", "The challenger or NPC could not be found.");
+        const rawPlayer = playerSnap.data();
+        if (rawPlayer.isDead) throw new HttpsError("failed-precondition", "Dead characters cannot duel.");
+        if (duel.chatTab === "rp" && characterLocationId(rawPlayer) !== duel.npcLocationId) {
+          throw new HttpsError("failed-precondition", "The challenger has left this location.");
+        }
+        const npc = rawPlayer && npcSnap.data();
+        const target = npcCombatant(npc, duel.targetId);
+        const skills = npcSkills(npc);
+        const stance = npc.stances?.[0]?.name || (skills.length ? `${target.name}'s Style` : "No Stance");
+        const fields = {
+          targetData: target, targetHp: target.hp, targetMana: target.mana,
+          targetMaxHp: target.maxHp, targetMaxMana: target.maxMana,
+          targetName: target.name, targetStance: stance, targetSkills: skills,
+          targetRank: target.rank, targetLevel: target.level, targetAvatar: target.avatarUrl,
+          status: "active", acceptedAt: fieldValue.serverTimestamp(),
+          currentTurnUid: duel.challengerId, round: 1, log: [], serverOwned: true,
+        };
+        tx.update(ref, fields);
+        return { ...duel, ...fields };
+      }
+      if (action === "declineNpc") {
+        if (!(await isVerifiedDeity(db, request))) throw new HttpsError("permission-denied", "Verified deity access is required.");
+        if (!duel.serverOwned || !duel.targetIsNpc || duel.status !== "pending") {
+          throw new HttpsError("failed-precondition", "This NPC challenge is no longer pending.");
+        }
+        tx.update(ref, { status: "declined", serverOwned: true });
+        return { ...duel, status: "declined", serverOwned: true };
+      }
       if (action === "accept") {
         if (duel.targetId!==uid || duel.status!=="pending") throw new HttpsError("failed-precondition","This challenge is no longer pending for you.");
         const [cs, challengerSnap] = await tx.getAll(db.doc(`characters/${uid}`), db.doc(`characters/${duel.challengerId}`));
@@ -202,7 +344,7 @@ function createChatDuelHandler({ db, fieldValue }) {
         const contextError = duelContextError(challengerSnap.data(), cs.data(), duel.chatTab, duel.chatLocationId);
         if (contextError) throw new HttpsError("failed-precondition", contextError);
         if (!Number.isInteger(stanceIndex) || stanceIndex < 0 || stanceIndex > 25) throw new HttpsError("invalid-argument", "Invalid stance selection.");
-        const c=combatant(cs.data(),uid), stance=c.stances?.[stanceIndex]||{};
+        const c=combatant(cs.data(),uid), stance=resolveDuelStance(cs.data(), stanceIndex);
         const fields={targetData:c,targetHp:c.hp,targetMana:c.mana,targetMaxHp:c.maxHp,targetMaxMana:c.maxMana,targetStance:stance.name||"No Stance",targetSkills:stance.skills||[],targetRank:c.rank,targetLevel:c.level,targetAvatar:c.avatarUrl,status:"active",acceptedAt:fieldValue.serverTimestamp(),currentTurnUid:duel.challengerId,round:1,log:[],serverOwned:true};
         tx.update(ref,fields); return { ...duel,...fields };
       }
@@ -211,19 +353,26 @@ function createChatDuelHandler({ db, fieldValue }) {
         tx.update(ref,{status:"declined",serverOwned:true}); return { ...duel,status:"declined" };
       }
       if (action === "forfeit") {
-        if(!duel.participants?.includes(uid)||duel.status!=="active") throw new HttpsError("permission-denied","You cannot forfeit this duel.");
-        const winnerId=duel.challengerId===uid?duel.targetId:duel.challengerId;
-        const winnerName=duel.challengerId===uid?duel.targetName:duel.challengerName;
-        const loserName=duel.challengerId===uid?duel.challengerName:duel.targetName;
+        const deityForfeitsNpc = duel.targetId?.startsWith("npc_") && await isVerifiedDeity(db, request);
+        if((!duel.participants?.includes(uid) && !deityForfeitsNpc)||duel.status!=="active") throw new HttpsError("permission-denied","You cannot forfeit this duel.");
+        const challengerForfeits = duel.challengerId === uid;
+        const winnerId=challengerForfeits?duel.targetId:duel.challengerId;
+        const winnerName=challengerForfeits?duel.targetName:duel.challengerName;
+        const loserName=challengerForfeits?duel.challengerName:duel.targetName;
         const fields={status:"complete",winnerId,winnerName,loserName,forfeit:true,currentTurnUid:null,serverOwned:true}; tx.update(ref,fields); return { ...duel,...fields };
       }
       if (action === "turn") {
-        if(duel.status!=="active"||duel.currentTurnUid!==uid) throw new HttpsError("failed-precondition","It is not your turn.");
-        const fields=resolveTurn(duel,uid,move,skillName); tx.update(ref,{...fields,serverOwned:true,lastActionAt:fieldValue.serverTimestamp()}); return { ...duel,...fields };
+        if (!duel.serverOwned) throw new HttpsError("failed-precondition", "This legacy duel must be restarted before it can continue.");
+        const deityActsForNpc = duel.targetId?.startsWith("npc_")
+          && duel.currentTurnUid === duel.targetId
+          && await isVerifiedDeity(db, request);
+        if(duel.status!=="active"||(duel.currentTurnUid!==uid&&!deityActsForNpc)) throw new HttpsError("failed-precondition","It is not your turn.");
+        const actorUid = deityActsForNpc ? duel.targetId : uid;
+        const fields=resolveTurn(duel,actorUid,move,skillName); tx.update(ref,{...fields,serverOwned:true,lastActionAt:fieldValue.serverTimestamp()}); return { ...duel,...fields };
       }
       throw new HttpsError("invalid-argument","Unknown duel action.");
     });
   };
 }
 
-module.exports={createChatDuelHandler,resolveTurn,characterLocationId,duelContextError};
+module.exports={createChatDuelHandler,resolveTurn,characterLocationId,duelContextError,unlockedDuelSkills,resolveDuelStance};

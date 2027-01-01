@@ -1,5 +1,5 @@
 // Party membership actions and leader/member controls.
-export function createPartyActions({ state, db, doc, updateDoc, deleteDoc, collection, getDocs, arrayUnion, arrayRemove, getUid, getCharData, gameAction, subscribeParty, inkConfirm }) {
+export function createPartyActions({ state, db, doc, updateDoc, deleteDoc, collection, query, where, limit, getDocs, getUid, getCharData, gameAction, subscribeParty, inkConfirm }) {
   const _partyState = state;
 window.setPartyProfilePic = async function(url) {
   if (!_partyState.id || !_partyState.party || _partyState.party.leader !== getCharData().uid) return window.showToast('Only leader can set party picture.');
@@ -55,16 +55,18 @@ window.joinParty = async function(code) {
   if (_partyState.id) return window.showToast('Already in a party.', 'error');
   _showPartyLoader('join');
   try {
-    const q = collection(db, 'parties');
-    let found = null;
+    const q = query(collection(db, 'parties'), where('code', '==', code), limit(2));
     const snap = await getDocs(q);
-    snap.forEach(docSnap => { const d = docSnap.data(); if (d.code === code) found = d; });
-    if (!found) { window.showToast('Party not found.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
-    await updateDoc(doc(db, 'parties', found.id), {
-      memberUids: arrayUnion(getUid()),
-      members: arrayUnion({ uid: getUid(), name: getCharData().name, avatar: getCharData().avatarUrl, rank: getCharData().rank || 'Wanderer', level: getCharData().level || 1 })
-    });
-    _partyState.id = found.id;
+    if (snap.empty) { window.showToast('Party not found.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
+    if (snap.size > 1) { window.showToast('That party code is duplicated. Ask the leader to create a new party.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
+    const partyDoc = snap.docs[0];
+    const found = { ...partyDoc.data(), id: partyDoc.id };
+    if (found.raid?.active) {
+      window.showToast('You cannot join while this party is in a raid.', 'error');
+      window._raidState = 'init'; window.showBossSelect(); return;
+    }
+    const joined = await gameAction('partyJoin', { code: found.code });
+    _partyState.id = joined.partyId;
     subscribeParty(_partyState.id);
     window.showToast('Joined party!', 'success');
     window._raidState = 'party'; window.showBossSelect();
@@ -78,10 +80,11 @@ window.enterParty = async function() {
   if (_partyState.id && _partyState.party) { window._raidState = 'party'; window.showBossSelect(); window.showToast('Entered party.', 'info'); return; }
   _showPartyLoader('enter');
   try {
-    const snap = await getDocs(collection(db, 'parties'));
-    let found = null;
-    snap.forEach(docSnap => { const d = docSnap.data(); if (d.members && d.members.some(m => m.uid === getUid())) found = d; });
-    if (!found) { window.showToast('Not in a party.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
+    const q = query(collection(db, 'parties'), where('memberUids', 'array-contains', getUid()), limit(1));
+    const snap = await getDocs(q);
+    if (snap.empty) { window.showToast('Not in a party.', 'error'); window._raidState = 'init'; window.showBossSelect(); return; }
+    const partyDoc = snap.docs[0];
+    const found = { ...partyDoc.data(), id: partyDoc.id };
     _partyState.id = found.id;
     subscribeParty(_partyState.id);
     window._raidState = 'party'; window.showBossSelect();
@@ -94,6 +97,7 @@ window.enterParty = async function() {
 
 window.leaveParty = async function() {
   if (!_partyState.id || !_partyState.party) return;
+  if (_partyState.party.raid?.active) return window.showToast('Finish or clear the active raid before leaving the party.', 'error');
 
   const isLeader = _partyState.party.leader === getCharData().uid;
   const otherMembers = (_partyState.party.members || []).filter(m => m.uid !== getCharData().uid);
@@ -103,13 +107,7 @@ window.leaveParty = async function() {
     const chosen = await _pickNewLeader(otherMembers);
     if (chosen === null) return; // cancelled
 
-    const partyDoc = doc(db, 'parties', _partyState.id);
-    const selfMember = (_partyState.party.members || []).find(m => m.uid === getCharData().uid) || { uid: getCharData().uid, name: getCharData().name, avatar: getCharData().avatarUrl, rank: getCharData().rank || 'Wanderer', level: getCharData().level || 1 };
-    await updateDoc(partyDoc, {
-      leader: chosen.uid,
-      memberUids: arrayRemove(getCharData().uid),
-      members: arrayRemove(selfMember),
-    });
+    await gameAction('partyLeave', { partyId: _partyState.id, newLeaderUid: chosen.uid });
     _partyState.id = null; _partyState.party = null;
     if (_partyState.unsub) _partyState.unsub();
     window.showToast(`Left party. ${chosen.name} is the new leader.`, 'info');
@@ -121,12 +119,7 @@ window.leaveParty = async function() {
   const confirmed = await inkConfirm('Leave the party?');
   if (!confirmed) return;
 
-  const partyDoc = doc(db, 'parties', _partyState.id);
-  const selfMember = (_partyState.party.members || []).find(m => m.uid === getCharData().uid) || { uid: getCharData().uid, name: getCharData().name, avatar: getCharData().avatarUrl, rank: getCharData().rank || 'Wanderer', level: getCharData().level || 1 };
-  await updateDoc(partyDoc, {
-    memberUids: arrayRemove(getCharData().uid),
-    members: arrayRemove(selfMember),
-  });
+  await gameAction('partyLeave', { partyId: _partyState.id });
   _partyState.id = null; _partyState.party = null;
   if (_partyState.unsub) _partyState.unsub();
   window.showToast('Left party.', 'info');
@@ -179,6 +172,7 @@ function _pickNewLeader(members) {
 
 window.deleteParty = async function() {
   if (!_partyState.id || !_partyState.party || _partyState.party.leader !== getCharData().uid) return window.showToast('Only leader can delete.');
+  if (_partyState.party.raid?.active) return window.showToast('Clear the active raid before deleting the party.', 'error');
   await deleteDoc(doc(db, 'parties', _partyState.id));
   _partyState.id = null; _partyState.party = null;
   if (_partyState.unsub) _partyState.unsub();
@@ -188,13 +182,10 @@ window.deleteParty = async function() {
 
 window.kickMember = async function(uid) {
   if (!_partyState.id || !_partyState.party || _partyState.party.leader !== getCharData().uid) return window.showToast('Only leader can kick.');
-  const partyDoc = doc(db, 'parties', _partyState.id);
+  if (_partyState.party.raid?.active) return window.showToast('Finish or clear the active raid before changing membership.', 'error');
   const member = _partyState.party.members.find(m => m.uid === uid);
   if (!member) return;
-  await updateDoc(partyDoc, {
-    memberUids: arrayRemove(uid),
-    members: arrayRemove(member)
-  });
+  await gameAction('partyKick', { partyId: _partyState.id, targetUid: uid });
   window.showToast('Member kicked.', 'info');
 };
 

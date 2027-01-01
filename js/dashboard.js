@@ -1,12 +1,12 @@
 import { createConsumableActions } from "./consumables.js?v=1";
 import { createEquipmentActions } from "./equipment.js?v=1";
 import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
-import { createMarketSystem } from "./market.js?v=1";
+import { createMarketSystem } from "./market.js?v=2";
 import { createQuestSystem } from "./quests.js?v=1";
 import { createChatMentionSystem } from "./chatMentions.js?v=1";
 import { BOSS_LIST, loadFirestoreBosses } from "./bosses.js?v=1";
-import { createPartyActions } from "./partyActions.js?v=1";
-import { createPartyUi } from "./partyUI.js?v=1";
+import { createPartyActions } from "./partyActions.js?v=2";
+import { createPartyUi } from "./partyUI.js?v=2";
 import { createRaidSetup } from "./raidSetup.js?v=1";
 import { createRaidMechanics } from "./raidMechanics.js?v=1";
 import { createRaidView } from "./raidView.js?v=1";
@@ -21,10 +21,10 @@ import {
   onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  doc, getDoc, getDocFromServer, setDoc, updateDoc, addDoc, deleteDoc,
+  doc, getDoc, getDocFromServer, getCountFromServer, setDoc, updateDoc, addDoc, deleteDoc,
   collection, query, where, orderBy, limit, limitToLast,
   onSnapshot, serverTimestamp, getDocs, increment, runTransaction,
-  arrayUnion, arrayRemove
+  arrayUnion, arrayRemove, startAfter
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {
   ref as storageRef,
@@ -327,7 +327,7 @@ function isValidParty(party) {
 
 const _partyState = { party:null, picFile:null, id:null, unsub:null, profilePic:null };
 const _partyActions = createPartyActions({
-  state:_partyState, db, doc, updateDoc, deleteDoc, collection, getDocs, arrayUnion, arrayRemove,
+  state:_partyState, db, doc, updateDoc, deleteDoc, collection, query, where, limit, getDocs, arrayUnion, arrayRemove,
   getUid:() => _uid, getCharData:() => _charData, gameAction:_gameAction,
   subscribeParty:partyId => subscribeParty(partyId), inkConfirm,
 });
@@ -380,7 +380,7 @@ function subscribeParty(partyId) {
           if (typeof window.updateBattleModeUI === 'function') window.updateBattleModeUI('boss');
           return;
         }
-        // Already on boss panel — sync and show arena (do NOT call switchPanel here;
+      // Already on boss panel — sync and show arena (do NOT call switchPanel here;
         // calling it while already in the battle panel resets the UI and ejects everyone).
         _bossRaidState = _partyState.party.raid.state;
         if (_bossRaidState && Array.isArray(_bossRaidState.party) && typeof _uid !== 'undefined') {
@@ -429,42 +429,22 @@ function subscribeParty(partyId) {
         return;
       }
 
-      // Already on boss panel, no state yet — launch stance → startBossRaid.
-      // Guard against Firestore firing multiple snapshots before state is written.
+      // Server raid starts write `active` and the authoritative state atomically.
+      // A missing state is a stale legacy record; never rebuild the party battle
+      // from client-readable character data.
       if (_raidLaunchInProgress) return;
       _raidLaunchInProgress = true;
-
-      const boss = BOSS_LIST.find(b => b.id === _partyState.party.raid.bossId);
-      if (boss && Array.isArray(_partyState.party.members) && _partyState.party.members.length > 0) {
-        const memberUids = _partyState.party.members.map(m => m.uid);
-        console.debug('[RAID DEBUG] Fetching party member UIDs:', memberUids);
-        Promise.all(memberUids.map(uid => getDoc(doc(db, 'characters', uid)).then(snap => {
-          if (!snap.exists()) {
-            console.warn('[RAID DEBUG] No character doc for UID:', uid);
-            return null;
-          }
-          return { uid, ...snap.data() };
-        })))
-          .then(fullMembers => {
-            console.debug('[RAID DEBUG] Full member data fetched:', fullMembers);
-            const validMembers = fullMembers.filter(Boolean);
-            window.startBossRaid(validMembers, boss);
-          })
-          .catch(err => {
-            console.error('[RAID DEBUG] Member fetch failed, resetting guard:', err);
-            _raidLaunchInProgress = false;
-          });
-      } else {
-        // Nothing to launch — release guard so a retry snapshot can proceed
-        _raidLaunchInProgress = false;
-      }
+      console.error('[RAID] Active party raid has no server state; the party leader must clear and restart it.');
+      window.showToast('This raid has incomplete setup data. Ask the party leader to end it, then start it again.', 'error');
+      _raidLaunchInProgress = false;
     }
   });
 }
 
 const _partyUi = createPartyUi({
   state:_partyState, getUid:() => _uid, getCharData:() => _charData, displayLevel:_displayLevel,
-  db, doc, updateDoc, collection, getDocs, arrayUnion, subscribeParty:partyId => subscribeParty(partyId), storage,
+  db, doc, updateDoc, collection, query, where, limit, getDocs, gameAction:_gameAction,
+  subscribeParty:partyId => subscribeParty(partyId), storage,
 });
 window.renderPartyUI = _partyUi.renderPartyUI;
 window._openPartyArrangeModal = _partyUi.openPartyArrangeModal;
@@ -1834,8 +1814,8 @@ window._doShrineSacrifice = async function() {
         // Look up deity UID by matching the deity name against both
         // the character's `name` field and `charClass` field for resilience
         const [deityByName, deityByClass] = await Promise.all([
-          getDocs(query(collection(db, 'characters'), where('isDeity', '==', true), where('name',      '==', c.deity))),
-          getDocs(query(collection(db, 'characters'), where('isDeity', '==', true), where('charClass', '==', c.deity))),
+          getDocs(query(collection(db, 'characterProfiles'), where('isDeity', '==', true), where('name',      '==', c.deity))),
+          getDocs(query(collection(db, 'characterProfiles'), where('isDeity', '==', true), where('charClass', '==', c.deity))),
         ]);
         const deityDoc = (!deityByName.empty ? deityByName : deityByClass).docs[0];
         if (deityDoc) {
@@ -1978,7 +1958,7 @@ async function _migrateAccountStats(c) {
   const effectiveXpMax = updates.xpMax || (c.xpMax || 100);
   if (levelWithinRankM === 100) {
     // At the rank cap the game stores xp === xpMax to mean "ready to ascend"
-    // (_processExp clamps there and doRankAscension requires xp >= xpMax).
+    // (server progression clamps there and ascension requires xp >= xpMax).
     // Only clamp genuine overflow — resetting a full bar to xpMax-1 made the
     // ascend button vanish after every relog until another point of XP landed.
     if ((c.xp || 0) > effectiveXpMax) {
@@ -2067,6 +2047,9 @@ export function initDashboard() {
           if (!snap.exists()) return;
           const d = snap.data();
           if (!_charData) return; // not yet initialised
+          const previousFaction = _charData.faction;
+          const previousFactionTask = JSON.stringify(_charData.factionLeaveInfo || null);
+          const previousGuild = `${_charData.guildId || ''}|${_charData.guildName || ''}|${_charData.guildRank || ''}`;
           // Update display-critical fields on _charData
           _charData.xp           = d.xp;
           _charData.xpMax        = d.xpMax;
@@ -2077,6 +2060,13 @@ export function initDashboard() {
           _charData.gold         = d.gold;
           _charData.statPoints   = d.statPoints ?? _charData.statPoints;
           if (d.stats) _charData.stats = d.stats;
+          // Relationship fields are server-owned and must stay live for faction and guild views.
+          for (const key of ['faction', 'guildId', 'guildName', 'guildRank', 'party', 'avatarUrl', 'companion', 'profession']) {
+            if (Object.prototype.hasOwnProperty.call(d, key)) _charData[key] = d[key];
+            else if (key in _charData) delete _charData[key];
+          }
+          if (Object.prototype.hasOwnProperty.call(d, 'factionLeaveInfo')) _charData.factionLeaveInfo = d.factionLeaveInfo;
+          else delete _charData.factionLeaveInfo;
           // During auto-battle the battle loop owns live HP/mana — never let a
           // background Firestore write (regen tick, XP award, etc.) snap those
           // values back to a stale server state. Only update the maximums, which
@@ -2121,6 +2111,13 @@ export function initDashboard() {
           window._charData = _charData;
           // Refresh all stat displays and XP bars
           _syncAllDisplays(_charData);
+          const nextGuild = `${_charData.guildId || ''}|${_charData.guildName || ''}|${_charData.guildRank || ''}`;
+          if (
+            (previousFaction !== _charData.faction
+              || previousFactionTask !== JSON.stringify(_charData.factionLeaveInfo || null)
+              || previousGuild !== nextGuild)
+            && document.getElementById('panel-faction')?.classList.contains('active')
+          ) renderFactionsPanel();
           showActiveProfession(_charData);
           // Keep pub system in sync (affects gold balance shown in pub)
           window.updatePubCharData?.(_charData);
@@ -2142,6 +2139,8 @@ export function initDashboard() {
   window._leaveWorld = async function() {
     // Clean up live listeners before signing out
     if (_charLiveUnsub) { _charLiveUnsub(); _charLiveUnsub = null; }
+    _stopPresenceListener();
+    await clearActivePresence();
     try {
       await signOut(auth);
     } catch(e) {
@@ -2174,8 +2173,8 @@ function populateDashboard(c) {
   const _manaClamped = Math.min(c.mana ?? 50,  effectiveMaxMana(c));
   if (_hpClamped !== (c.hp ?? 100) || _manaClamped !== (c.mana ?? 50)) {
     c.hp = _hpClamped; c.mana = _manaClamped;
-    // Persist correction to Firestore silently
-    if (_uid) updateDoc(doc(db, 'characters', _uid), { hp: _hpClamped, mana: _manaClamped }).catch(()=>{});
+    // Persist corrections through the server-owned recovery action.
+    if (_uid) _applyServerRegen(false);
   }
   // Max HP including armor HP — same helper every battle, regen and potion uses
   const _effectiveHpMax = effectiveMaxHp(c);
@@ -3320,7 +3319,7 @@ async function _completeTravelArrival() {
   try { await _incrementQuest("location", dest); } catch (e) { console.warn('[quest]', e); }
   try {
     if (_chatUnsub) { _chatUnsub(); _chatUnsub = null; }
-    if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
+    _stopPresenceListener();
     set("chat-loc-name", dest);
     initChat();
   } catch (e) { console.warn('[chat switch]', e); }
@@ -3344,6 +3343,10 @@ window._getActiveChatTab = () => _chatTab;
 // Expose sendChat for chat send button/textarea
 window._sendChat = sendChat;
 let _presenceUnsub = null;
+let _presenceHeartbeat = null;
+let _presenceExpiryInterval = null;
+let _activePresenceLocation = null;
+let _presenceChangeQueue = Promise.resolve();
 
 // ── Chat background images keyed by locationId slug ──────────────────────────
 const CHAT_LOCATION_BG = {
@@ -3473,12 +3476,11 @@ async function initChat() {
   // even if a player opens the duel popup before startChatListener fires.
   if (window.updateDuelContext) window.updateDuelContext(_chatTab || 'rp', locationId);
 
-  // Write presence so others can see us
-  await writePresence(locationId);
+  // Keep one current room presence fresh so online lists can expire stale sessions.
+  await setActivePresence(_chatTab === "general" ? "general" : locationId);
 
   // Listen to active players in location (or general if starting there)
   if (_chatTab === "general") {
-    await writePresence("general");
     _listenGeneralPresence();
   } else {
     listenPresence(locationId);
@@ -3515,6 +3517,7 @@ async function initChat() {
       tab = "general"; // redirect to general
     }
     _chatTab = tab;
+    void setActivePresence(tab === "general" ? "general" : locationId);
     if (_chatUnsub) { _chatUnsub(); _chatUnsub = null; }
     // Wipe container so the new listener does a clean first-load render
     const _chatContainer = document.getElementById("chat-messages");
@@ -3545,12 +3548,11 @@ async function initChat() {
 
     // On General tab, listen to players currently in General chat
     if (tab === "general") {
-      writePresence("general");
       _listenGeneralPresence();
       _loadGeneralNpcsForSidebar();
     } else {
       // Re-listen to local presence
-      if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
+      _stopPresenceListener();
       startPresenceListener(locationId);
     }
   };
@@ -3572,22 +3574,67 @@ async function writePresence(locationId) {
   } catch(e) { console.error("Presence write:", e); }
 }
 
+function setActivePresence(locationId) {
+  _presenceChangeQueue = _presenceChangeQueue.catch(() => {}).then(async () => {
+    if (!_uid || !_charData || !locationId) return;
+    const previous = _activePresenceLocation;
+    _activePresenceLocation = locationId;
+    const characterLocation = (_charData.kingdom || _charData.location || "unknown")
+      .split("—")[0].trim().toLowerCase().replace(/[^a-z0-9]/g, "-");
+    const staleLocations = new Set([previous, "general", characterLocation]);
+    for (const staleLocation of staleLocations) {
+      if (!staleLocation || staleLocation === locationId) continue;
+      try { await deleteDoc(doc(db, "presence", staleLocation, "players", _uid)); }
+      catch (e) { console.warn("Presence cleanup:", e); }
+    }
+    await writePresence(locationId);
+    if (_presenceHeartbeat) clearInterval(_presenceHeartbeat);
+    _presenceHeartbeat = setInterval(() => {
+      if (_activePresenceLocation === locationId) void writePresence(locationId);
+    }, 120_000);
+  });
+  return _presenceChangeQueue;
+}
+
+async function clearActivePresence() {
+  await _presenceChangeQueue.catch(() => {});
+  if (_presenceHeartbeat) { clearInterval(_presenceHeartbeat); _presenceHeartbeat = null; }
+  const locationId = _activePresenceLocation;
+  _activePresenceLocation = null;
+  if (locationId && _uid) {
+    try { await deleteDoc(doc(db, "presence", locationId, "players", _uid)); }
+    catch (e) { console.warn("Presence cleanup:", e); }
+  }
+}
+
+function _stopPresenceListener() {
+  if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
+  if (_presenceExpiryInterval) { clearInterval(_presenceExpiryInterval); _presenceExpiryInterval = null; }
+}
+
+function _presenceIsFresh(data) {
+  const lastSeen = data?.lastSeen;
+  const seenAt = lastSeen?.toMillis ? lastSeen.toMillis() : new Date(lastSeen).getTime();
+  return Number.isFinite(seenAt) && Date.now() - seenAt <= 5 * 60 * 1000;
+}
+
 function startPresenceListener(locationId) { return listenPresence(locationId); }
 function listenPresence(locationId) {
-  if (_presenceUnsub) _presenceUnsub();
+  _stopPresenceListener();
   const presCol = collection(db, "presence", locationId, "players");
   // Active = seen in last 5 minutes
   const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
-  const q = query(presCol, where("lastSeen", ">=", fiveMinAgo));
+  const q = query(presCol, where("lastSeen", ">=", fiveMinAgo), orderBy("lastSeen", "desc"), limit(100));
 
-  _presenceUnsub = onSnapshot(q, snap => {
+  let latestSnap = null;
+  const render = () => {
     const listEl   = document.getElementById("chat-players-list");
     const onlineEl = document.getElementById("chat-online");
-    if (!listEl) return;
+    if (!listEl || !latestSnap) return;
 
-    const players = snap.docs.map(d => d.data()).filter(p => p.uid !== _uid);
+    const players = latestSnap.docs.map(d => d.data()).filter(p => p.uid !== _uid && _presenceIsFresh(p));
     const total   = players.length + 1; // include self
-    onlineEl.textContent = `● ${total} online`;
+    if (onlineEl) onlineEl.textContent = `● ${total} online`;
 
     listEl.innerHTML = players.map(p => {
       const av = p.avatarUrl?.startsWith("http")
@@ -3598,40 +3645,9 @@ function listenPresence(locationId) {
         <span class="chat-player-name">${p.name}</span>
       </div>`;
     }).join("") || `<span style="color:var(--ash);font-size:0.72rem;font-style:italic">No other players here yet</span>`;
-  }, () => {});
-}
-
-async function _loadAllPlayers() {
-  const listEl  = document.getElementById("chat-players-list");
-  if (!listEl) return;
-
-  // Stop location presence listener while on General
-  if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
-
-  try {
-    const snap = await getDocs(collection(db, "characters"));
-    // Exclude deities, keep all players including self
-    const all = snap.docs.map(d => d.data()).filter(p => !p.isDeity);
-    const total = all.length;
-
-    const onlineEl = document.getElementById("chat-online");
-    if (onlineEl) onlineEl.textContent = `● ${total} online`;
-
-    listEl.innerHTML = all.map(p => {
-      const isMe = p.uid === _uid;
-      const av = p.avatarUrl?.startsWith("http")
-        ? `<img src="${p.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-        : `<span style="font-size:0.9rem">${p.avatarUrl || "⚔️"}</span>`;
-      const loc = (p.kingdom || p.location || "").split("—")[0].trim();
-      const label = isMe ? `${p.name} (You)` : p.name;
-      return `<div class="chat-player-chip${isMe ? " is-self" : ""}" ${isMe ? "" : `onclick="openPlayerPopup('${p.uid}','${(p.name||"").replace(/'/g,"\\'")}',this)"`} title="${label} · ${loc}">
-        <div class="chat-player-avatar">${av}</div>
-        <span class="chat-player-name">${label}</span>
-      </div>`;
-    }).join("") || `<span style="color:var(--ash);font-size:0.72rem;font-style:italic">No players found</span>`;
-  } catch(e) {
-    console.error("_loadAllPlayers:", e);
-  }
+  };
+  _presenceUnsub = onSnapshot(q, snap => { latestSnap = snap; render(); }, () => {});
+  _presenceExpiryInterval = setInterval(render, 60_000);
 }
 
 // ── Listen to players currently in General chat (presence-based) ───────────
@@ -3640,15 +3656,17 @@ function _listenGeneralPresence() {
   if (!listEl) return;
 
   // Stop any existing location presence listener
-  if (_presenceUnsub) { _presenceUnsub(); _presenceUnsub = null; }
+  _stopPresenceListener();
 
   const presCol = collection(db, "presence", "general", "players");
   const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
-  const q = query(presCol, where("lastSeen", ">=", fiveMinAgo));
+  const q = query(presCol, where("lastSeen", ">=", fiveMinAgo), orderBy("lastSeen", "desc"), limit(100));
 
-  _presenceUnsub = onSnapshot(q, snap => {
+  let latestSnap = null;
+  const render = () => {
     const onlineEl = document.getElementById("chat-online");
-    const players  = snap.docs.map(d => d.data()).filter(p => p.uid !== _uid && !p.isDeity);
+    if (!latestSnap) return;
+    const players  = latestSnap.docs.map(d => d.data()).filter(p => p.uid !== _uid && !p.isDeity && _presenceIsFresh(p));
     const total    = players.length + 1; // include self
     if (onlineEl) onlineEl.textContent = `● ${total} online`;
 
@@ -3674,15 +3692,21 @@ function _listenGeneralPresence() {
     }).join("");
 
     listEl.innerHTML = selfChip + (otherChips || `<span style="color:var(--ash);font-size:0.72rem;font-style:italic">No other players in General Chat</span>`);
-  }, () => {});
+  };
+  _presenceUnsub = onSnapshot(q, snap => { latestSnap = snap; render(); }, () => {});
+  _presenceExpiryInterval = setInterval(render, 60_000);
 }
 
+let _generalNpcLoadVersion = 0;
 async function _loadGeneralNpcsForSidebar() {
+  const version = ++_generalNpcLoadVersion;
   _generalNpcs = [];
   try {
     const snap = await getDocs(collection(db, "npcs", "global", "list"));
+    if (version !== _generalNpcLoadVersion || _chatTab !== "general") return;
     _generalNpcs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   } catch(e) { console.warn("[_loadGeneralNpcsForSidebar]", e); }
+  if (version !== _generalNpcLoadVersion || _chatTab !== "general") return;
 
   // Rebuild NPC sidebar with general NPCs — do NOT overwrite _locationNpcs
   renderNpcSidebarToggle();
@@ -3690,6 +3714,8 @@ async function _loadGeneralNpcsForSidebar() {
 }
 
 function startChatListener(locationId, tab) {
+  window.unmountDuelCards?.();
+  window.unmountTradeCards?.();
   // Track context for chat duels and trades
   if (window.updateDuelContext)  window.updateDuelContext(tab, locationId);
   if (window.updateTradeContext) window.updateTradeContext(tab, locationId);
@@ -3769,9 +3795,10 @@ function startChatListener(locationId, tab) {
       const el = document.createElement('div');
       el.className = 'chat-msg duel-event-msg';
       el.dataset.msgId = docId;
-      // Prefer richText (HTML) for display; fall back to plain text field
-      const displayText = msg.richText || msg.text || '';
-      const eventIcon   = msg.duelEventIcon || '⚔️';
+      // Render the plain-text event field through the escaping formatter.
+      // `richText` is client-writable and must never be treated as trusted HTML.
+      const displayText = formatChatText(msg.text || '');
+      const eventIcon   = escapeHtml(msg.duelEventIcon || '⚔️');
       el.innerHTML = `
         <div class="duel-event-bubble">
           <span class="duel-event-icon">${eventIcon}</span>
@@ -3785,13 +3812,14 @@ function startChatListener(locationId, tab) {
     if (msg.isWorldEvent && msg.uid === 'system') {
       const el = document.createElement('div');
       const isUnexpected = msg.eventType === 'unexpected';
-      el.className = `chat-msg world-event-msg world-event-${msg.eventType || 'unexpected'}`;
+      const eventTypeClass = isUnexpected ? 'unexpected' : 'logical';
+      el.className = `chat-msg world-event-msg world-event-${eventTypeClass}`;
       el.dataset.msgId = docId;
       el.innerHTML = `
         <div class="world-event-bubble">
           <div class="world-event-header">
             <span class="world-event-icon">${isUnexpected ? '⚡' : '📖'}</span>
-            <span class="world-event-label">[${msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT')}]</span>
+            <span class="world-event-label">[${escapeHtml(msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT'))}]</span>
             <span class="world-event-time">${time}</span>
           </div>
           <div class="world-event-text">${formatChatText(msg.text || '')}</div>
@@ -3804,15 +3832,18 @@ function startChatListener(locationId, tab) {
       const el = document.createElement('div');
       el.className = 'chat-msg system-duel-msg';
       el.dataset.msgId = docId;
-      el.innerHTML = `<div class="chat-msg-body"><div class="system-duel-text">${msg.text || ''}</div></div>`;
+      el.innerHTML = `<div class="chat-msg-body"><div class="system-duel-text">${formatChatText(msg.text || '')}</div></div>`;
       return el;
     }
 
     // ── Regular chat message ─────────────────────────────────────
     const avatarUrl = isMe ? (_charData?.avatarUrl || msg.avatarUrl || "") : (msg.avatarUrl || "");
-    const avatarContent = avatarUrl?.startsWith("http")
-      ? `<img src="${avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-      : `<span style="font-size:1rem">${avatarUrl || "⚔️"}</span>`;
+    const avatarContent = safeChatAvatar(avatarUrl);
+    const rawName = String(msg.charName || (isMe ? _charData?.name : "Unknown") || "Unknown");
+    const safeName = escapeHtml(rawName);
+    const safeTitle = escapeHtml(String(msg.title || ""));
+    const safeRank = escapeHtml(String(msg.rank || _charData?.rank || "Wanderer"));
+    const safeLocation = escapeHtml(String(msg.location || ""));
 
     const el = document.createElement("div");
     el.className = `chat-msg${isMe ? " own" : ""}`;
@@ -3821,7 +3852,7 @@ function startChatListener(locationId, tab) {
 
     if (isMe) {
       const replyQuoteHTML = msg.replyTo ? `
-        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.('${msg.replyTo.id}')">
+        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.(${chatJsArg(msg.replyTo.id)})">
           <div class="chat-msg-reply-quote-bar"></div>
           <div class="chat-msg-reply-quote-body">
             <div class="chat-msg-reply-quote-name">${escapeHtml(msg.replyTo.charName||'')}</div>
@@ -3832,15 +3863,15 @@ function startChatListener(locationId, tab) {
         <div class="chat-msg-avatar own-avatar">${avatarContent}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header own-header">
-            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title">${msg.title}</span>` : ""}
-            <span class="chat-msg-rank">${msg.rank||_charData?.rank||"Wanderer"} · Lv.${_displayLevel(msg.level||_charData?.level||1)}</span>
-            <span class="chat-msg-name own-name">${msg.charName||_charData?.name||"You"}</span>
+            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title">${safeTitle}</span>` : ""}
+            <span class="chat-msg-rank">${safeRank} · Lv.${_displayLevel(Number(msg.level)||_charData?.level||1)}</span>
+            <span class="chat-msg-name own-name">${safeName}</span>
           </div>
           ${replyQuoteHTML}
-          <div class="chat-msg-text own-text" data-docid="${docId}">${formatChatText(msg.text||"")}</div>
+          <div class="chat-msg-text own-text" data-docid="${escapeHtml(docId)}">${formatChatText(msg.text||"")}</div>
           <div class="chat-msg-actions">
-            <button class="chat-action-btn" title="Edit" onclick="startEditMsg('${docId}','${colPath}',this)">✏️</button>
-            <button class="chat-action-btn" title="Delete" onclick="deleteMsg('${docId}','${colPath}')">🗑️</button>
+            <button class="chat-action-btn" title="Edit" onclick="startEditMsg(${chatJsArg(docId)},${chatJsArg(colPath)},this)">✏️</button>
+            <button class="chat-action-btn" title="Delete" onclick="deleteMsg(${chatJsArg(docId)},${chatJsArg(colPath)})">🗑️</button>
           </div>
           <div class="chat-msg-time own-time">${time}</div>
         </div>`;
@@ -3860,7 +3891,7 @@ function startChatListener(locationId, tab) {
     } else if (msg.isNpc) {
       el.classList.add("npc-msg");
       const npcReplyQuoteHTML = msg.replyTo ? `
-        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.('${msg.replyTo.id}')">
+        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.(${chatJsArg(msg.replyTo.id)})">
           <div class="chat-msg-reply-quote-bar"></div>
           <div class="chat-msg-reply-quote-body">
             <div class="chat-msg-reply-quote-name">${escapeHtml(msg.replyTo.charName||'')}</div>
@@ -3868,23 +3899,23 @@ function startChatListener(locationId, tab) {
           </div>
         </div>` : '';
       el.innerHTML = `
-        <div class="chat-msg-avatar npc-avatar" onclick="openPlayerPopup('npc_${msg.npcId||'npc'}','${(msg.charName||"NPC").replace(/'/g,"\\'")}',this)" style="cursor:pointer" title="${msg.charName}">${avatarContent}</div>
+        <div class="chat-msg-avatar npc-avatar" onclick="openPlayerPopup(${chatJsArg(`npc_${msg.npcId||'npc'}`)},${chatJsArg(rawName)},this)" style="cursor:pointer" title="${safeName}">${avatarContent}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
-            <span class="chat-msg-name npc-name" onclick="openPlayerPopup('npc_${msg.npcId||'npc'}','${(msg.charName||"NPC").replace(/'/g,"\\'")}',this)" style="cursor:pointer">🧙 ${msg.charName||"NPC"}</span>
-            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title npc-role">${msg.title}</span>` : ""}
-            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${msg.rank||"NPC"} · Lv.${_displayLevel(msg.level||1)}</span>
+            <span class="chat-msg-name npc-name" onclick="openPlayerPopup(${chatJsArg(`npc_${msg.npcId||'npc'}`)},${chatJsArg(rawName)},this)" style="cursor:pointer">🧙 ${safeName}</span>
+            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title npc-role">${safeTitle}</span>` : ""}
+            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${safeRank} · Lv.${_displayLevel(Number(msg.level)||1)}</span>
             ${msg.isAutoReply ? `<span style="font-size:0.65rem;color:var(--ash);font-style:italic">auto</span>` : ""}
             <span class="chat-msg-time">${time}</span>
           </div>
-          ${tab === "general" ? `<div class="chat-msg-location">📍 ${msg.location||""}</div>` : ""}
+          ${tab === "general" ? `<div class="chat-msg-location">📍 ${safeLocation}</div>` : ""}
           ${npcReplyQuoteHTML}
           <div class="chat-msg-text npc-bubble">${formatChatText(msg.text||"")}</div>
-          <button class="reply-btn" onclick="window._startReply('${docId}','${escapeHtml(msg.charName||'')}','${escapeHtml(msg.text||'').replace(/'/g,"\\'")}')">↩ Reply</button>
+          <button class="reply-btn" onclick="window._startReply(${chatJsArg(docId)},${chatJsArg(rawName)},${chatJsArg(msg.text||'')})">↩ Reply</button>
         </div>`;
     } else {
       const replyQuoteHTML = msg.replyTo ? `
-        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.('${msg.replyTo.id}')">
+        <div class="chat-msg-reply-quote" onclick="window._jumpToMsg?.(${chatJsArg(msg.replyTo.id)})">
           <div class="chat-msg-reply-quote-bar"></div>
           <div class="chat-msg-reply-quote-body">
             <div class="chat-msg-reply-quote-name">${escapeHtml(msg.replyTo.charName||'')}</div>
@@ -3892,18 +3923,18 @@ function startChatListener(locationId, tab) {
           </div>
         </div>` : '';
       el.innerHTML = `
-        <div class="chat-msg-avatar" onclick="openPlayerPopup('${msg.uid}','${(msg.charName||"").replace(/'/g,"\\'")}',this)" style="cursor:pointer" title="${msg.charName}">${avatarContent}</div>
+        <div class="chat-msg-avatar" onclick="openPlayerPopup(${chatJsArg(msg.uid)},${chatJsArg(rawName)},this)" style="cursor:pointer" title="${safeName}">${avatarContent}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
-            <span class="chat-msg-name" onclick="openPlayerPopup('${msg.uid}','${(msg.charName||"").replace(/'/g,"\\'")}',this)" style="cursor:pointer">${msg.charName||"Unknown"}</span>
-            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title">${msg.title}</span>` : ""}
-            <span class="chat-msg-rank">${msg.rank||"Wanderer"} · Lv.${_displayLevel(msg.level||1)}</span>
+            <span class="chat-msg-name" onclick="openPlayerPopup(${chatJsArg(msg.uid)},${chatJsArg(rawName)},this)" style="cursor:pointer">${safeName}</span>
+            ${msg.title && !["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"].includes(msg.title) ? `<span class="chat-msg-title">${safeTitle}</span>` : ""}
+            <span class="chat-msg-rank">${safeRank} · Lv.${_displayLevel(Number(msg.level)||1)}</span>
             <span class="chat-msg-time">${time}</span>
           </div>
-          ${tab === "general" ? `<div class="chat-msg-location">📍 ${msg.location||""}</div>` : ""}
+          ${tab === "general" ? `<div class="chat-msg-location">📍 ${safeLocation}</div>` : ""}
           ${replyQuoteHTML}
           <div class="chat-msg-text">${formatChatText(msg.text||"")}</div>
-          <button class="reply-btn" onclick="window._startReply('${docId}','${escapeHtml(msg.charName||'')}','${escapeHtml(msg.text||'').replace(/'/g,"\\'")}')">↩ Reply</button>
+          <button class="reply-btn" onclick="window._startReply(${chatJsArg(docId)},${chatJsArg(rawName)},${chatJsArg(msg.text||'')})">↩ Reply</button>
         </div>`;
     }
     return el;
@@ -3947,6 +3978,7 @@ function startChatListener(locationId, tab) {
     // This is the critical fix for duel cards: new messages are APPENDED
     // to the live DOM, not re-created — so mountDuelCard's el reference
     // stays valid and the Firestore listener inside it writes to the right node.
+    const followChat = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
     let didAppend = false;
     snap.docChanges().forEach(change => {
       if (change.type === 'added') {
@@ -3984,7 +4016,7 @@ function startChatListener(locationId, tab) {
         if (existing) existing.remove();
       }
     });
-    if (didAppend) container.scrollTop = container.scrollHeight;
+    if (didAppend && followChat) container.scrollTop = container.scrollHeight;
   }, (err) => {
     console.error("[Chat] onSnapshot error — tab:", tab, "err:", err);
     window.showToast?.("Chat failed to load. Please refresh.", "error");
@@ -4035,8 +4067,9 @@ async function sendChat() {
   const savedText = text;
   if (input) input.value = "";
   window._cancelReply?.();
+  let sentMessageRef;
   try {
-    await addDoc(msgsRef, payload);
+    sentMessageRef = await addDoc(msgsRef, payload);
   } catch(e) {
     console.error("[sendChat] Failed to send message:", e);
     window.showToast?.("Failed to send message. Please try again.", "error");
@@ -4058,7 +4091,7 @@ async function sendChat() {
     // Look up only the named players instead of reading every character.
     try {
       const matches = await Promise.all([...mentionedNames].map(name =>
-        getDocs(query(collection(db, "characters"), where("name", "==", name)))
+        getDocs(query(collection(db, "characterProfiles"), where("name", "==", name)))
       ));
       const recipients = new Set();
       for (const snap of matches) {
@@ -4074,7 +4107,7 @@ async function sendChat() {
       console.warn("[Mentions] Failed to process mentions:", e);
     }
     // Trigger NPC auto-response if message @tags an NPC (RP tab only)
-    if (tab === "rp") checkNpcAutoResponse(text, locationId);
+    if (tab === "rp") checkNpcAutoResponse(sentMessageRef.id, locationId);
   }
 }
 
@@ -4282,69 +4315,12 @@ window.sendNpcMessage = async function(npcId, npcName) {
 };
 
 // ── Auto-response: check if message @tags an NPC ───
-async function checkNpcAutoResponse(text, locationId) {
-  if (!_locationNpcs.length) return;
-
-  // Helper to check if a UID is present in the location (seen in last 5 min)
-  async function isUidPresent(uid) {
-    const presCol = collection(db, "presence", locationId, "players");
-    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
-    const q = query(presCol, where("lastSeen", ">=", fiveMinAgo), where("uid", "==", uid));
-    const snap = await getDocs(q);
-    return !snap.empty;
-  }
-
-  for (const npc of _locationNpcs) {
-    // Check if message tags this NPC
-    const tagged = new RegExp(`@${npc.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(text);
-    if (!tagged) continue;
-
-    // Check if a deity or NPC is present (skip auto-response if so)
-    // 1. Check for NPC presence (if implemented)
-    const npcUid = `npc_${npc.id}`;
-    if (await isUidPresent(npcUid)) continue;
-
-    // 2. Check for deity presence (if NPC has a controlling deity)
-    if (npc.deityUid && await isUidPresent(npc.deityUid)) continue;
-
-    // 3. Optionally: check for any isDeity user with matching name (legacy support)
-    // (Skip for now unless needed)
-
-    const responses = npc.autoResponses || [];
-    if (!responses.length) continue;
-
-    // Find matching trigger (keyword/phrase)
-    let matched = responses.find(r =>
-      r.trigger && text.toLowerCase().includes(r.trigger.toLowerCase())
-    );
-    // If no keyword match, pick a random default (trigger blank)
-    if (!matched) {
-      const defaults = responses.filter(r => !r.trigger);
-      if (defaults.length) {
-        matched = defaults[Math.floor(Math.random() * defaults.length)];
-      }
-    }
-    if (!matched) continue;
-
-    // Small delay so player message appears first
-    await new Promise(r => setTimeout(r, 900));
-
-    const msgsRef = collection(db, "chats", locationId, "messages");
-    await addDoc(msgsRef, {
-      uid:        `npc_${npc.id}`,
-      charName:   npc.name,
-      avatarUrl:  npc.avatar || "🧙",
-      rank:       "NPC",
-      level:      0,
-      title:      npc.description || "",
-      location:   locationId,
-      text:       matched.reply,
-      isNpc:      true,
-      npcId:      npc.id,
-      isAutoReply: true,
-      timestamp:  serverTimestamp(),
-    });
-    break; // only one NPC responds per message
+async function checkNpcAutoResponse(messageId, locationId) {
+  if (!messageId || !locationId) return;
+  try {
+    await httpsCallable(functions, "npcAutoReply")({ messageId, locationId });
+  } catch (e) {
+    console.warn("[NPC] Auto-response failed:", e);
   }
 }
 
@@ -4709,7 +4685,7 @@ function startEditMsg(docId, colPath, btn) {
 window.startEditMsg = startEditMsg;
 
 const { buyItem, sellItem, loadPlayerListings, getItemRarity: _getItemRarity } = createMarketSystem({
-  db, collection, query, orderBy, where, limit, getDocs, httpsCallable,
+  db, collection, query, orderBy, where, limit, startAfter, getDocs, httpsCallable,
   getFunctionsInstance: () => functions, getUid: () => _uid, getCharData: () => _charData,
   isAutoBattleRunning: () => _autoBattleRunning,
   getItemType, getItemIcon, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS,
@@ -5013,6 +4989,17 @@ window.saveBioChange = async function() {
 function set(id, val)    { const e = document.getElementById(id); if (e) { e.textContent = val; } else { console.warn('[SET] Element not found:', id); } }
 function css(id, p, v)   { const e = document.getElementById(id); if (e) { e.style[p] = v; } else { console.warn('[CSS] Element not found:', id); } }
 function escapeHtml(str) { const d = document.createElement("div"); d.textContent = str; return d.innerHTML; }
+function chatJsArg(value) { return escapeHtml(JSON.stringify(String(value ?? ""))); }
+function safeChatAvatar(value, size = "100%") {
+  const raw = String(value || "");
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "https:" || url.protocol === "http:") {
+      return `<img src="${escapeHtml(url.href)}" style="width:${size};height:${size};object-fit:cover;border-radius:50%"/>`;
+    }
+  } catch (_) {}
+  return `<span style="font-size:1rem">${escapeHtml(raw || "⚔️")}</span>`;
+}
 function formatChatText(str) {
   return escapeHtml(str)
     .replace(/\n/g, '<br>')
@@ -5043,19 +5030,39 @@ window.stepInput = function(id, delta) {
 
 window._notifications = [];
 window._unreadCount = 0;
+const INBOX_PAGE_SIZE = 100;
+let _notificationFirstPage = [];
+let _notificationOlder = new Map();
+let _notificationCursor = null;
+let _notificationHasMore = false;
+let _notificationLoadingOlder = false;
+let _notificationGeneration = 0;
 
 // Real-time notifications for current user
 let notificationsUnsub = null;
 window.loadNotifications = function() {
   if (notificationsUnsub) notificationsUnsub(); // Unsubscribe previous listener
   if (!_uid) return;
+  const generation = ++_notificationGeneration;
+  _notificationFirstPage = [];
+  _notificationOlder = new Map();
+  _notificationCursor = null;
+  _notificationHasMore = true;
+  _notificationLoadingOlder = false;
   const q = query(
     collection(db, "notifications"),
     where("uid", "==", _uid),
-    orderBy("timestamp", "desc")
+    orderBy("timestamp", "desc"),
+    limit(INBOX_PAGE_SIZE)
   );
   notificationsUnsub = onSnapshot(q, (snap) => {
-    window._notifications = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (generation !== _notificationGeneration) return;
+    _notificationFirstPage = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (!_notificationOlder.size) {
+      _notificationCursor = snap.docs.length ? snap.docs[snap.docs.length - 1] : null;
+      _notificationHasMore = snap.docs.length === INBOX_PAGE_SIZE;
+    }
+    _refreshNotificationView();
     window._unreadCount = window._notifications.filter(n => !n.read).length;
     window.updateNotificationBadge();
     // Always update notifications panel if open
@@ -5063,6 +5070,43 @@ window.loadNotifications = function() {
       window.renderNotificationsList();
     }
   });
+};
+
+function _refreshNotificationView() {
+  const merged = new Map(_notificationOlder);
+  _notificationFirstPage.forEach(n => merged.set(n.id, n));
+  window._notifications = Array.from(merged.values()).sort((a, b) => {
+    const at = a.timestamp?.toMillis?.() || 0;
+    const bt = b.timestamp?.toMillis?.() || 0;
+    return bt - at;
+  });
+}
+
+window._loadOlderNotifications = async function() {
+  if (_notificationLoadingOlder || !_notificationHasMore || !_notificationCursor || !_uid) return;
+  _notificationLoadingOlder = true;
+  const generation = _notificationGeneration;
+  window.renderNotificationsList();
+  try {
+    const q = query(collection(db, "notifications"), where("uid", "==", _uid),
+      orderBy("timestamp", "desc"), startAfter(_notificationCursor), limit(INBOX_PAGE_SIZE));
+    const snap = await getDocs(q);
+    if (generation !== _notificationGeneration) return;
+    snap.docs.forEach(d => _notificationOlder.set(d.id, { id: d.id, ...d.data() }));
+    if (snap.docs.length) _notificationCursor = snap.docs[snap.docs.length - 1];
+    _notificationHasMore = snap.docs.length === INBOX_PAGE_SIZE;
+    _refreshNotificationView();
+    window._unreadCount = window._notifications.filter(n => !n.read).length;
+    window.updateNotificationBadge();
+  } catch (e) {
+    console.error("[Notifications] Could not load older notifications:", e);
+    window.showToast("Could not load older notifications. Try again.", "error");
+  } finally {
+    if (generation === _notificationGeneration) {
+      _notificationLoadingOlder = false;
+      window.renderNotificationsList();
+    }
+  }
 };
 
 // Update the notification badge in the header
@@ -5092,7 +5136,7 @@ window.showNotifications = function() {
             </button>
           </div>
           <div style="display:flex;align-items:center;gap:6px">
-            <button onclick="window.markAllNotificationsRead()" class="notif-close-btn" style="font-size:0.65rem;padding:3px 8px;letter-spacing:0.04em" title="Mark all as read">✓ All read</button>
+            <button onclick="window.markAllNotificationsRead()" class="notif-close-btn" style="font-size:0.65rem;padding:3px 8px;letter-spacing:0.04em" title="Mark loaded notifications and visions as read">✓ Mark loaded read</button>
             <button onclick="window.dismissNotificationsModal()" class="notif-close-btn">✕</button>
           </div>
         </div>
@@ -5134,6 +5178,7 @@ window.renderNotificationsList = function() {
     const visions = window._divineVisions || [];
     if (!visions.length) {
       list.innerHTML = `<div class="notif-empty">No divine visions yet.<br><span style="font-size:0.8rem;opacity:0.6">Your deity will speak when the time comes.</span></div>`;
+      _appendInboxLoadMore(list, "visions");
       return;
     }
     list.innerHTML = visions.map(v => {
@@ -5157,6 +5202,7 @@ window.renderNotificationsList = function() {
         </div>
       </div>`;
     }).join('');
+    _appendInboxLoadMore(list, "visions");
     return;
   }
 
@@ -5164,6 +5210,7 @@ window.renderNotificationsList = function() {
   const notifs = window._notifications || [];
   if (!notifs.length) {
     list.innerHTML = `<div class="notif-empty">No notifications yet.</div>`;
+    _appendInboxLoadMore(list, "notifications");
     return;
   }
   list.innerHTML = notifs.map(n => {
@@ -5177,11 +5224,36 @@ window.renderNotificationsList = function() {
       </div>
     </div>`;
   }).join('');
+  _appendInboxLoadMore(list, "notifications");
 };
+
+function _appendInboxLoadMore(list, kind) {
+  const hasMore = kind === "notifications" ? _notificationHasMore : _visionHasMore;
+  if (!hasMore) return;
+  const button = document.createElement("button");
+  button.className = "notif-btn notif-btn-read";
+  button.style.cssText = "display:block;margin:14px auto;padding:8px 18px";
+  const loading = kind === "notifications" ? _notificationLoadingOlder : _visionLoadingOlder;
+  button.textContent = loading ? "Loading…" : "Load older";
+  button.disabled = loading;
+  button.onclick = () => kind === "notifications"
+    ? window._loadOlderNotifications()
+    : window._loadOlderVisions();
+  list.appendChild(button);
+}
+
+function _setNotificationReadLocally(id, read) {
+  _notificationFirstPage = _notificationFirstPage.map(n => n.id === id ? { ...n, read } : n);
+  if (_notificationOlder.has(id)) _notificationOlder.set(id, { ..._notificationOlder.get(id), read });
+  _refreshNotificationView();
+  window._unreadCount = window._notifications.filter(n => !n.read).length;
+  window.updateNotificationBadge();
+}
 
 window.markNotificationRead = async function(id) {
   try {
     await updateDoc(doc(db, "notifications", id), { read: true });
+    _setNotificationReadLocally(id, true);
     // BUG FIX: do NOT call loadNotifications() here — the onSnapshot listener
     // already fires automatically when the doc updates, recomputing _unreadCount
     // and calling updateNotificationBadge(). Re-calling loadNotifications() was
@@ -5201,6 +5273,16 @@ window.markAllNotificationsRead = async function() {
     ];
     if (allOps.length === 0) { window.showToast('No unread notifications.', 'info'); return; }
     await Promise.all(allOps);
+    _notificationFirstPage = _notificationFirstPage.map(n => ({ ...n, read: true }));
+    for (const [id, n] of _notificationOlder) _notificationOlder.set(id, { ...n, read: true });
+    _refreshNotificationView();
+    _visionFirstPage = _visionFirstPage.map(v => ({ ...v, read: true }));
+    for (const [id, v] of _visionOlder) _visionOlder.set(id, { ...v, read: true });
+    _refreshVisionView();
+    window._unreadCount = window._notifications.filter(n => !n.read).length;
+    window._visionUnreadCount = window._divineVisions.filter(v => !v.read).length;
+    window._updateCombinedBadge();
+    window.renderNotificationsList();
     // Snapshots will fire and update the badge automatically
   } catch(e) { window.showToast("Failed to mark all as read.", "error"); }
 };
@@ -5208,6 +5290,11 @@ window.markAllNotificationsRead = async function() {
 window.deleteNotification = async function(id) {
   try {
     await deleteDoc(doc(db, "notifications", id));
+    _notificationOlder.delete(id);
+    _notificationFirstPage = _notificationFirstPage.filter(n => n.id !== id);
+    _refreshNotificationView();
+    window._unreadCount = window._notifications.filter(n => !n.read).length;
+    window.updateNotificationBadge();
     // onSnapshot handles the badge update automatically — no need to re-subscribe
   } catch(e) { window.showToast("Failed to delete notification.", "error"); }
 };
@@ -5220,22 +5307,44 @@ window.deleteNotification = async function(id) {
 window._divineVisions    = [];
 window._visionUnreadCount = 0;
 let _divineVisionsUnsub  = null;
+let _visionFirstPage = [];
+let _visionOlder = new Map();
+let _visionCursor = null;
+let _visionHasMore = false;
+let _visionLoadingOlder = false;
+let _visionGeneration = 0;
 
 window.loadDivineVisions = function() {
   if (_divineVisionsUnsub) _divineVisionsUnsub();
   if (!_uid) return;
+  const generation = ++_visionGeneration;
+  const listenStartMs = Date.now();
+  _visionFirstPage = [];
+  _visionOlder = new Map();
+  _visionCursor = null;
+  _visionHasMore = true;
+  _visionLoadingOlder = false;
   const q = query(
     collection(db, 'divineVisions', _uid, 'messages'),
-    orderBy('sentAt', 'desc')
+    orderBy('sentAt', 'desc'),
+    limit(INBOX_PAGE_SIZE)
   );
   _divineVisionsUnsub = onSnapshot(q, (snap) => {
-    window._divineVisions     = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (generation !== _visionGeneration) return;
+    _visionFirstPage = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (!_visionOlder.size) {
+      _visionCursor = snap.docs.length ? snap.docs[snap.docs.length - 1] : null;
+      _visionHasMore = snap.docs.length === INBOX_PAGE_SIZE;
+    }
+    _refreshVisionView();
     window._visionUnreadCount = window._divineVisions.filter(v => !v.read).length;
     window._updateCombinedBadge();
     // Show toast for brand-new visions
     snap.docChanges().forEach(change => {
       if (change.type === 'added' && !change.doc.data().read) {
         const v = change.doc.data();
+        const createdMs = v.sentAt?.toMillis?.() ?? null;
+        if (createdMs !== null && createdMs < listenStartMs - 5000) return;
         window.showToast(`✨ Divine Vision from ${v.deityName || 'your deity'}`, 'success');
       }
     });
@@ -5244,6 +5353,43 @@ window.loadDivineVisions = function() {
       window.renderNotificationsList();
     }
   });
+};
+
+function _refreshVisionView() {
+  const merged = new Map(_visionOlder);
+  _visionFirstPage.forEach(v => merged.set(v.id, v));
+  window._divineVisions = Array.from(merged.values()).sort((a, b) => {
+    const at = a.sentAt?.toMillis?.() || 0;
+    const bt = b.sentAt?.toMillis?.() || 0;
+    return bt - at;
+  });
+}
+
+window._loadOlderVisions = async function() {
+  if (_visionLoadingOlder || !_visionHasMore || !_visionCursor || !_uid) return;
+  _visionLoadingOlder = true;
+  const generation = _visionGeneration;
+  window.renderNotificationsList();
+  try {
+    const q = query(collection(db, 'divineVisions', _uid, 'messages'),
+      orderBy('sentAt', 'desc'), startAfter(_visionCursor), limit(INBOX_PAGE_SIZE));
+    const snap = await getDocs(q);
+    if (generation !== _visionGeneration) return;
+    snap.docs.forEach(d => _visionOlder.set(d.id, { id: d.id, ...d.data() }));
+    if (snap.docs.length) _visionCursor = snap.docs[snap.docs.length - 1];
+    _visionHasMore = snap.docs.length === INBOX_PAGE_SIZE;
+    _refreshVisionView();
+    window._visionUnreadCount = window._divineVisions.filter(v => !v.read).length;
+    window._updateCombinedBadge();
+  } catch (e) {
+    console.error('[Visions] Could not load older visions:', e);
+    window.showToast('Could not load older visions. Try again.', 'error');
+  } finally {
+    if (generation === _visionGeneration) {
+      _visionLoadingOlder = false;
+      window.renderNotificationsList();
+    }
+  }
 };
 
 // Combined badge = regular notifications + unread visions
@@ -5262,6 +5408,12 @@ window._updateCombinedBadge = function() {
 window.markVisionRead = async function(id) {
   try {
     await updateDoc(doc(db, 'divineVisions', _uid, 'messages', id), { read: true });
+    _visionFirstPage = _visionFirstPage.map(v => v.id === id ? { ...v, read: true } : v);
+    if (_visionOlder.has(id)) _visionOlder.set(id, { ..._visionOlder.get(id), read: true });
+    _refreshVisionView();
+    window._visionUnreadCount = window._divineVisions.filter(v => !v.read).length;
+    window._updateCombinedBadge();
+    window.renderNotificationsList();
   } catch(e) {
     console.error('markVisionRead error:', e.code, e.message);
     if (e.code === 'permission-denied') {
@@ -5275,6 +5427,12 @@ window.markVisionRead = async function(id) {
 window.deleteVision = async function(id) {
   try {
     await deleteDoc(doc(db, 'divineVisions', _uid, 'messages', id));
+    _visionOlder.delete(id);
+    _visionFirstPage = _visionFirstPage.filter(v => v.id !== id);
+    _refreshVisionView();
+    window._visionUnreadCount = window._divineVisions.filter(v => !v.read).length;
+    window._updateCombinedBadge();
+    window.renderNotificationsList();
   } catch(e) {
     console.error('deleteVision error:', e.code, e.message);
     if (e.code === 'permission-denied') {
@@ -5381,6 +5539,7 @@ window.startFaithWatcher = function() {
 async function renderFactionsPanel() {
   const container = document.getElementById("faction-list-section");
   if (!container) return;
+  if (_factionChatUnsub) { _factionChatUnsub(); _factionChatUnsub = null; }
   if (!FACTIONS || FACTIONS.length === 0) {
     container.innerHTML = `<div class="faction-empty">No factions found.</div>`;
     return;
@@ -5400,6 +5559,19 @@ async function renderFactionsPanel() {
 
   if (playerFaction) {
     const f = FACTIONS.find(fac => fac.name === playerFaction);
+    if (!f) {
+      container.innerHTML = `
+        <div class="faction-empty">
+          <p class="faction-invalid-message"></p>
+          <button type="button" class="faction-invalid-leave">Leave saved faction</button>
+        </div>`;
+      container.querySelector('.faction-invalid-message').textContent =
+        `Your saved faction "${playerFaction}" is not in the current faction catalog.`;
+      container.querySelector('.faction-invalid-leave').addEventListener('click', () => {
+        window._confirmLeaveFaction(playerFaction);
+      });
+      return;
+    }
     renderFactionImmersiveView(f, leaderMap[playerFaction] || null);
     return;
   }
@@ -5622,19 +5794,45 @@ window.joinFaction = async function(factionName, idx) {
   }, 700);
 }
 
-// Load and display faction members with profile actions
-async function loadFactionMembers(factionName, leaderName) {
+// Load and display faction members in cursor pages so large factions don't block the panel.
+const FACTION_MEMBER_PAGE_SIZE = 25;
+let _playerFactionMembers = { faction: null, cursor: null, members: [], total: 0, hasMore: true, pending: null };
+
+function escapeFactionHtml(value) {
+  return String(value ?? "").replace(/[&<>\"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
+}
+
+async function loadFactionMembers(factionName, leaderName, { append = false } = {}) {
   const section = document.getElementById('faction-members-section');
   if (!section) return;
+  if (!append || _playerFactionMembers.faction !== factionName) {
+    _playerFactionMembers = { faction: factionName, cursor: null, members: [], total: 0, hasMore: true, pending: null };
+  }
   section.innerHTML = '<div style="color:var(--text-dim);font-style:italic">Loading members...</div>';
   try {
-    const q = query(collection(db, "characters"), where("faction", "==", factionName));
-    const snap = await getDocs(q);
-    const members = [];
-    snap.forEach(doc => {
-      const d = doc.data();
-      members.push({ name: d.name, rank: d.rank, level: d.level, avatarUrl: d.avatarUrl, uid: doc.id });
-    });
+    const state = _playerFactionMembers;
+    if (state.pending) await state.pending;
+    else if (state.hasMore) {
+      const constraints = [where("faction", "==", factionName)];
+      if (state.cursor) constraints.push(startAfter(state.cursor));
+      constraints.push(limit(FACTION_MEMBER_PAGE_SIZE));
+      const task = Promise.all([
+        getDocs(query(collection(db, "characterProfiles"), ...constraints)),
+        append ? Promise.resolve(null) : getCountFromServer(query(collection(db, "characterProfiles"), where("faction", "==", factionName)))
+      ]);
+      state.pending = task;
+      const [snap, countSnap] = await task;
+      if (snap.docs.length) state.cursor = snap.docs[snap.docs.length - 1];
+      const known = new Set(state.members.map(member => member.uid));
+      state.members.push(...snap.docs.filter(d => !known.has(d.id)).map(d => ({
+        name: d.data().name, rank: d.data().rank, level: d.data().level, avatarUrl: d.data().avatarUrl,
+        uid: d.id, factionLeaveInfo: d.data().factionLeaveInfo || null,
+      })));
+      if (countSnap) state.total = countSnap.data().count;
+      state.hasMore = snap.docs.length > 0 && state.members.length < state.total;
+      state.pending = null;
+    }
+    const members = state.members;
     if (members.length === 0) {
       section.innerHTML = '<div style="color:var(--text-dim);font-style:italic">No members yet.</div>';
       return;
@@ -5642,23 +5840,57 @@ async function loadFactionMembers(factionName, leaderName) {
     const collapsed = section.dataset.collapsed === 'true';
     section.innerHTML = `
       <div class="fac-members-header" style="display:flex;align-items:center;justify-content:space-between;cursor:pointer;user-select:none;padding:4px 0 10px;">
-        <div style="font-size:1.1rem;font-weight:600;color:var(--gold)">Members <span style="font-size:0.8rem;color:var(--text-dim);font-weight:400">(${members.length})</span></div>
+        <div style="font-size:1.1rem;font-weight:600;color:var(--gold)">Members <span style="font-size:0.8rem;color:var(--text-dim);font-weight:400">(${members.length} / ${state.total})</span></div>
         <span class="fac-members-chevron" style="font-size:0.75rem;color:var(--gold-dim);transition:transform 0.2s;transform:rotate(${collapsed?'-90deg':'0deg'})">${collapsed?'▶':'▼'}</span>
       </div>
       <div class="fac-members-body" style="display:${collapsed?'none':'flex'};flex-wrap:wrap;gap:18px;">
-        ${members.map(m => `
-          <div class="faction-member-card" data-uid="${m.uid}" style="display:flex;align-items:center;gap:10px;background:rgba(60,60,60,0.5);border-radius:8px;padding:8px 14px;min-width:160px;cursor:pointer;">
-            <div class="faction-member-avatar" style="width:36px;height:36px;border-radius:50%;overflow:hidden;background:#222;border:1.5px solid var(--gold-dim);display:flex;align-items:center;justify-content:center;">
-              ${m.avatarUrl ? `<img src="${m.avatarUrl}" style="width:100%;height:100%;object-fit:cover;"/>` : `<span style="font-size:1.2rem">👤</span>`}
-            </div>
-            <div>
-              <div style="font-weight:600;color:var(--gold)">${m.name}</div>
-              <div style="font-size:0.9rem;color:var(--text-dim)">${m.rank || ''} · Lv${m.level || 1}</div>
-            </div>
-          </div>
-        `).join('')}
+        ${members.map(m => {
+          const safeAvatar = /^https?:\/\//i.test(String(m.avatarUrl || "")) ? `<img src="${escapeFactionHtml(m.avatarUrl)}" style="width:100%;height:100%;object-fit:cover;"/>` : `<span style="font-size:1.2rem">👤</span>`;
+          return `<div class="faction-member-card" data-uid="${escapeFactionHtml(m.uid)}" style="display:flex;align-items:center;gap:10px;background:rgba(60,60,60,0.5);border-radius:8px;padding:8px 14px;min-width:160px;cursor:pointer;">
+            <div class="faction-member-avatar" style="width:36px;height:36px;border-radius:50%;overflow:hidden;background:#222;border:1.5px solid var(--gold-dim);display:flex;align-items:center;justify-content:center;">${safeAvatar}</div>
+            <div><div style="font-weight:600;color:var(--gold)">${escapeFactionHtml(m.name || "?")}</div>
+            <div style="font-size:0.9rem;color:var(--text-dim)">${escapeFactionHtml(m.rank || "")} · Lv${Number(m.level) || 1}</div></div>
+          </div>`;
+        }).join('')}
       </div>`;
-    // Toggle collapse
+    for (const member of members) {
+      const info = member.factionLeaveInfo;
+      if (!info?.task) continue;
+      const card = [...section.querySelectorAll('.faction-member-card')].find(el => el.dataset.uid === member.uid);
+      if (!card) continue;
+      card.style.flexWrap = 'wrap';
+      const taskBox = document.createElement('div');
+      taskBox.style.cssText = 'flex-basis:100%;font-size:0.78rem;color:var(--text-dim);line-height:1.35;margin-top:4px';
+      const taskText = document.createElement('div');
+      taskText.textContent = `Leader task: ${info.task}`;
+      taskBox.appendChild(taskText);
+      const taskStatus = document.createElement('span');
+      taskStatus.textContent = info.taskCompleted ? 'Completed' : 'Open';
+      taskStatus.style.color = info.taskCompleted ? 'var(--green-bright, #79c98a)' : 'var(--gold-dim)';
+      taskBox.appendChild(taskStatus);
+      if (member.uid === _uid && !info.taskCompleted) {
+        const completeButton = document.createElement('button');
+        completeButton.type = 'button';
+        completeButton.className = 'btn-secondary';
+        completeButton.textContent = 'Mark complete';
+        completeButton.style.cssText = 'margin-left:8px;padding:3px 8px;font-size:0.75rem';
+        completeButton.addEventListener('click', async event => {
+          event.stopPropagation();
+          completeButton.disabled = true;
+          try {
+            const result = await _itemAction('completeFactionLeaveTask', {});
+            _charData.factionLeaveInfo = result.factionLeaveInfo;
+            window.showToast('Faction task marked complete.', 'success');
+            renderFactionsPanel();
+          } catch (error) {
+            completeButton.disabled = false;
+            window.showToast(error?.userAbort ? error.message : 'Could not update the faction task.', 'error');
+          }
+        });
+        taskBox.appendChild(completeButton);
+      }
+      card.appendChild(taskBox);
+    }
     section.querySelector('.fac-members-header').addEventListener('click', () => {
       const body = section.querySelector('.fac-members-body');
       const chevron = section.querySelector('.fac-members-chevron');
@@ -5667,25 +5899,32 @@ async function loadFactionMembers(factionName, leaderName) {
       chevron.style.transform = isNowCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)';
       section.dataset.collapsed = isNowCollapsed ? 'true' : 'false';
     });
-    // Add click event for member actions
-    setTimeout(() => {
-      document.querySelectorAll('.faction-member-card').forEach(card => {
-        card.addEventListener('click', (e) => {
-          const uid = card.getAttribute('data-uid');
-          const member = members.find(m => m.uid === uid);
-          showMemberActionsModal(member, leaderName);
-        });
-      });
-    }, 100);
+    const membersByUid = new Map(members.map(member => [member.uid, member]));
+    section.querySelectorAll('.faction-member-card').forEach(card => card.addEventListener('click', () => {
+      const member = membersByUid.get(card.dataset.uid);
+      if (member) showMemberActionsModal(member, leaderName);
+    }));
+    if (state.hasMore) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'btn-secondary';
+      more.style.marginTop = '12px';
+      more.textContent = 'Load more faction members';
+      more.addEventListener('click', () => loadFactionMembers(factionName, leaderName, { append: true }));
+      section.appendChild(more);
+    }
   } catch(e) {
+    _playerFactionMembers.pending = null;
     section.innerHTML = '<div style="color:var(--red-bright);font-style:italic">Failed to load members.</div>';
   }
 }
 
 // Load and display faction chat (edit/delete, live avatar updates)
+let _factionChatUnsub = null;
 function loadFactionChat(factionName, leaderName) {
   const section = document.getElementById('faction-chat-section');
   if (!section) return;
+  if (_factionChatUnsub) { _factionChatUnsub(); _factionChatUnsub = null; }
   section.innerHTML = `
     <div style="font-size:1.1rem;font-weight:600;margin-bottom:8px;color:var(--gold)">Faction Chat</div>
     <div id="faction-chat-messages" style="height:220px;max-height:220px;overflow-y:auto;background:rgba(30,30,30,0.7);border-radius:8px;padding:10px 12px 8px 12px;margin-bottom:8px;font-size:0.98rem"></div>
@@ -5696,7 +5935,7 @@ function loadFactionChat(factionName, leaderName) {
   `;
   const chatRef = collection(db, "faction_chats");
   const q = query(chatRef, where("faction", "==", factionName), orderBy("timestamp", "asc"), limit(50));
-  onSnapshot(q, (snap) => {
+  _factionChatUnsub = onSnapshot(q, (snap) => {
     const msgDiv = document.getElementById('faction-chat-messages');
     if (!msgDiv) return;
     msgDiv.innerHTML = '';
@@ -5704,16 +5943,16 @@ function loadFactionChat(factionName, leaderName) {
       const d = docSnap.data();
       const isMine = d.uid === _uid;
       const avatar = d.avatarUrl
-        ? `<img src="${d.avatarUrl}" style="width:28px;height:28px;border-radius:50%;object-fit:cover;flex-shrink:0;"/>`
+        ? safeChatAvatar(d.avatarUrl, "28px")
         : `<span style="font-size:1.1rem;flex-shrink:0;">👤</span>`;
       // Outer row: just handles layout direction, NOT the click target
       msgDiv.innerHTML += `
-        <div class="faction-chat-msg" data-id="${docSnap.id}" data-mine="${isMine}"
+        <div class="faction-chat-msg" data-id="${escapeHtml(docSnap.id)}" data-mine="${isMine}"
           style="margin-bottom:4px;display:flex;flex-direction:column;align-items:${isMine ? 'flex-end' : 'flex-start'};">
           <div class="chat-bubble-row" style="display:flex;align-items:flex-end;gap:8px;flex-direction:${isMine ? 'row-reverse' : 'row'};">
             ${avatar}
             <div class="chat-bubble" style="max-width:70%;background:${isMine ? 'rgba(201,168,76,0.10)' : 'rgba(30,30,30,0.75)'};padding:8px 14px;border-radius:10px;box-shadow:0 1px 4px #0002;color:#fff;text-align:left;cursor:${isMine ? 'pointer' : 'default'};">
-              <b style="color:var(--gold)">${d.sender}</b>: <span style="color:#fff">${d.text}</span>
+              <b style="color:var(--gold)">${escapeHtml(String(d.sender||"Unknown"))}</b>: <span style="color:#fff">${escapeHtml(String(d.text||""))}</span>
             </div>
           </div>
           <div class="chat-actions" style="display:none;margin-top:4px;gap:6px;"></div>
@@ -6038,6 +6277,16 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 const functions = getFunctions(getApp(), "europe-west1");
+window.backfillPublicCharacterProfiles = async function() {
+  let cursor = null, processed = 0;
+  do {
+    const { data } = await httpsCallable(functions, "backfillPublicCharacterProfiles")({ cursor });
+    processed += data.processed || 0;
+    cursor = data.nextCursor || null;
+    console.info(`[Profile migration] Processed ${processed} characters.`);
+  } while (cursor);
+  return { processed };
+};
 
 // startBattle, battleTurn and battle potions use Cloud Functions.
 const fnResurrect        = httpsCallable(functions, "resurrect");
@@ -6851,31 +7100,6 @@ function _displayLevel(level) {
   return ((level - 1) % 100) + 1;
 }
 
-function _processExp(xp, xpMax, level, rank, gain, charClass) {
-  const RANK_ORDER_L = ["Wanderer","Follower","Disciple","Master","Exalted","Crown","Supreme","Legend","Myth","Eternal"];
-  const rankIdx = Math.max(0, RANK_ORDER_L.indexOf(rank));
-  let newXp = xp + gain, newLevel = level, newRank = rank, newXpMax = xpMax, leveledUp = false;
-
-  // Each rank spans exactly 100 levels. The level cap for the current rank is rankIdx*100 + 100.
-  // Players must ascend manually (via doRankAscension) — XP gain NEVER auto-promotes rank.
-  const rankLevelCap = (rankIdx + 1) * 100;
-
-  let xpOverflow = 0;
-  while (newXp >= newXpMax) {
-    // Hard stop at the rank's level cap — don't level up past it until the player ascends.
-    // Clamp to xpMax (full bar shown) and store the overflow for after ascension.
-    if (newLevel >= rankLevelCap) {
-      xpOverflow = newXp - newXpMax; // carry remainder; ascension will consume it
-      newXp = newXpMax;              // show bar as full (xp === xpMax = ascension ready)
-      break;
-    }
-    newXp -= newXpMax; newLevel++; leveledUp = true;
-    // Recalculate xpMax for the new level within the same rank (rank never changes here)
-    newXpMax = _calcXpMax(rankIdx, newLevel);
-  }
-  return { newXp, newLevel, newRank, newXpMax, leveledUp, xpOverflow };
-}
- 
 async function _clientStartBattle(grade, zoneName=null, existingMonster=null) {
   const result = await httpsCallable(functions, 'startBattle')({ grade, zoneName:zoneName || null, mode:'manual' });
   return result.data;
@@ -6889,8 +7113,9 @@ function _resolveCombatStats(c) {
   return { str: r.str, int: r.int, def: r.def, dex: r.dex };
 }
 
-async function _clientBattleTurn(action, skillName) {
-  const result = (await httpsCallable(functions, 'battleTurn')({ action, skillName:skillName || null, stanceIndex:window._activeStanceIdx ?? null })).data;
+async function _clientBattleTurn(action, skillName, expectedTurn = _currentBattle?.turn) {
+  const result = (await httpsCallable(functions, 'battleTurn')({ action, skillName:skillName || null, stanceIndex:window._activeStanceIdx ?? null, expectedTurn })).data;
+  if (result.battle && _currentBattle) _currentBattle = result.battle;
   if (result.status === 'ongoing') {
     Object.assign(_charData, { hp:result.hp, mana:result.mana });
   } else if (result.status === 'victory' && result.rewards) {
@@ -7242,7 +7467,7 @@ function _launchAutoBattleLoop(grade, zoneName) {
       const picked = chooseAction(currentBattle);
       const skillEl = document.getElementById('auto-current-skill');
       if (skillEl) skillEl.textContent = picked.skill ? picked.skill.name + ((picked.skill.mana || 0) ? ' (-' + picked.skill.mana + ' MP)' : '') : '⚔ Melee Strike';
-      const result = await _clientBattleTurn(picked.action, picked.skillName || null);
+      const result = await _clientBattleTurn(picked.action, picked.skillName || null, currentBattle.turn);
       currentBattle = result.battle || currentBattle;
       for (const line of (result.log || [])) addBattleLog(line);
       updateHud({ ...currentBattle, playerHp:result.hp, playerMana:result.mana, monster:result.monster || currentBattle.monster });
@@ -8441,21 +8666,13 @@ window.updateBattleModeUI = function(mode) {
           }
           _refreshRaidUI();
         } else {
-          // Raid just started, no state yet: trigger full join flow (stance → startBossRaid).
-          // Guard against double-fire from panel switch + Firestore snapshot both running.
+          // A server-started party raid always includes state in the same write.
+          // Do not reconstruct shared combat from data read by the client.
           if (!_raidLaunchInProgress) {
             _raidLaunchInProgress = true;
-            const boss = BOSS_LIST.find(b => b.id === _partyState.party.raid.bossId);
-            if (boss && Array.isArray(_partyState.party.members) && _partyState.party.members.length > 0) {
-              Promise.all(_partyState.party.members.map(m => getDoc(doc(db, 'characters', m.uid)).then(s => s.exists() ? { uid: m.uid, ...s.data() } : null)))
-                .then(members => window.startBossRaid(members.filter(Boolean), boss))
-                .catch(err => {
-                  console.error('[RAID DEBUG] updateBattleModeUI member fetch failed:', err);
-                  _raidLaunchInProgress = false;
-                });
-            } else {
-              _raidLaunchInProgress = false;
-            }
+            console.error('[RAID] Active party raid has no server state; the party leader must clear and restart it.');
+            window.showToast('This raid has incomplete setup data. Ask the party leader to end it, then start it again.', 'error');
+            _raidLaunchInProgress = false;
           }
         }
       }
@@ -9153,16 +9370,12 @@ window._doEnchant = async function() {
   btn.disabled = true; btn.textContent = 'ENCHANTING...';
 
   try {
-    const result = await fnEnchantItem({
-      iid:                btn.dataset.iid,
-      itemName:           btn.dataset.itemName,
-      itemGrade:          btn.dataset.itemGrade,
-      currentEnchantLevel: parseInt(btn.dataset.enchantLvl),
-    });
+    const result = await fnEnchantItem({ iid: btn.dataset.iid });
     const d = result.data;
     window.showToast(d.message, d.success ? 'success' : 'error');
-    if (d.success) logActivity('✨', `<b>Enchantment Succeeded!</b> ${btn.dataset.itemName} upgraded to +${parseInt(btn.dataset.enchantLvl)+1}.`, '#b88fe0');
-    else logActivity('💥', `<b>Enchantment Failed.</b> ${btn.dataset.itemName} resisted the attempt.`, '#e05555');
+    const enchantedName = escapeHtml(d.item?.name || 'Item');
+    if (d.success) logActivity('✨', `<b>Enchantment Succeeded!</b> ${enchantedName}.`, '#b88fe0');
+    else logActivity('💥', `<b>Enchantment Failed.</b> ${enchantedName} resisted the attempt.`, '#e05555');
     await refreshCharData();
     window._loadEnchanter();
   } catch(err) {
@@ -9364,29 +9577,30 @@ async function refreshCharData() {
 }
 
 // ═══════════════════════════════════════════════════
-//  PASSIVE HP / MANA REGEN  (timestamp-based + client interval)
-//  Rules:
-//   • +10 HP per minute, +5 Mana per minute, capped at hpMax / manaMax
-//   • No regen while dead, or while an auto-battle is running
-//   • On login: calculate minutes elapsed since lastActive, apply bulk catch-up
-//   • While online: client interval ticks every 60 s for the same rates
-//   • lastActive is written when vitals change and when recovery is applied
+//  PASSIVE HP / MANA REGEN (server-timed)
 // ═══════════════════════════════════════════════════
-const _REGEN_HP_PER_MIN   = 10;
-const _REGEN_MANA_PER_MIN =  5;
 let   _regenInterval      = null; // single interval handle — never stack
-
-/** Apply regen for `minutes` elapsed, return updated { hp, mana } (clamped to max). */
-function _calcPassiveRegen(hp, mana, hpMax, manaMax, minutes) {
-  if (minutes <= 0) return { hp, mana };
-  const newHp   = Math.min(hpMax,   hp   + Math.floor(_REGEN_HP_PER_MIN   * minutes));
-  const newMana = Math.min(manaMax, mana + Math.floor(_REGEN_MANA_PER_MIN * minutes));
-  return { hp: newHp, mana: newMana };
-}
 
 /** Returns true when regen should be blocked. */
 function _regenBlocked() {
   return !!(_charData?.isDead) || !!_autoBattleRunning || !!_currentBattle;
+}
+
+async function _applyServerRegen(showToast = false) {
+  if (!_uid || !_charData || _regenBlocked()) return;
+  try {
+    const result = await _gameAction('regenerate');
+    if (!result?.applied) return;
+    _charData.hp = result.hp;
+    _charData.mana = result.mana;
+    window._charData = _charData;
+    _syncAllDisplays(_charData);
+    if (showToast && (result.hpGain > 0 || result.manaGain > 0)) {
+      window.showToast(`💤 Rested — +${result.hpGain} HP, +${result.manaGain} Mana`, 'success');
+    }
+  } catch (e) {
+    console.warn('[Regen] Server recovery failed:', e);
+  }
 }
 
 /**
@@ -9400,42 +9614,7 @@ async function _initPassiveRegen() {
   // Cleanup any stale interval from a previous session (hot-reload guard)
   if (_regenInterval) { clearInterval(_regenInterval); _regenInterval = null; }
 
-  if (!_regenBlocked()) {
-    const now          = Date.now();
-    const lastActive   = _charData.lastActive ?? now; // ms epoch stored in Firestore
-    const elapsedMs    = Math.max(0, now - lastActive);
-    const elapsedMins  = elapsedMs / 60000;
-
-    if (elapsedMins >= 1) {
-      const hpMax   = effectiveMaxHp(_charData);
-      const manaMax = effectiveMaxMana(_charData);
-      const { hp: newHp, mana: newMana } = _calcPassiveRegen(
-        _charData.hp   ?? hpMax,
-        _charData.mana ?? manaMax,
-        hpMax, manaMax,
-        elapsedMins
-      );
-      const regenHp   = newHp   - (_charData.hp   ?? hpMax);
-      const regenMana = newMana - (_charData.mana ?? manaMax);
-
-      if (regenHp > 0 || regenMana > 0) {
-        _charData.hp   = newHp;
-        _charData.mana = newMana;
-        window._charData = _charData;
-        _syncAllDisplays(_charData);
-        try {
-          await updateDoc(doc(db, 'characters', _uid), {
-            hp: newHp, mana: newMana, lastActive: now
-          });
-        } catch(e) { console.warn('[Regen] Catch-up write failed:', e); }
-        const mins = Math.floor(elapsedMins);
-        window.showToast(
-          `💤 Rested for ${mins} min — +${regenHp} HP, +${regenMana} Mana`,
-          'success'
-        );
-      }
-    }
-  }
+  await _applyServerRegen(true);
 
   // Start live tick — fires every 60 s while online
   _regenInterval = setInterval(_regenTick, 60000);
@@ -9443,27 +9622,7 @@ async function _initPassiveRegen() {
 
 /** One live regen tick (+10 HP, +5 Mana). Writes to Firestore and updates UI. */
 async function _regenTick() {
-  if (!_uid || !_charData) return;
-  if (_regenBlocked()) return; // skip ticks during battle or while dead
-  const hpMax   = effectiveMaxHp(_charData);
-  const manaMax = effectiveMaxMana(_charData);
-  const curHp   = _charData.hp      ?? hpMax;
-  const curMana = _charData.mana    ?? manaMax;
-
-  // Nothing to do if already full
-  if (curHp >= hpMax && curMana >= manaMax) return;
-
-  const newHp   = Math.min(hpMax,   curHp   + _REGEN_HP_PER_MIN);
-  const newMana = Math.min(manaMax, curMana + _REGEN_MANA_PER_MIN);
-  _charData.hp   = newHp;
-  _charData.mana = newMana;
-  window._charData = _charData;
-  _syncAllDisplays(_charData);
-  try {
-    await updateDoc(doc(db, 'characters', _uid), {
-      hp: newHp, mana: newMana, lastActive: Date.now()
-    });
-  } catch(e) { console.warn('[Regen] Tick write failed:', e); }
+  await _applyServerRegen(false);
 }
 
 /** Inject passive regen rates into the character panel vitals card. */
@@ -10120,7 +10279,7 @@ window.viewPlayerProfile = async function(uid) {
   modal.style.display = 'flex';
 
   try {
-    const snap = await getDoc(doc(db, 'characters', uid));
+    const snap = await getDoc(doc(db, 'characterProfiles', uid));
     if (!snap.exists()) {
       document.getElementById('pprofile-name').textContent = 'Character not found.';
       if (loading) loading.style.display = 'none';
@@ -10128,19 +10287,28 @@ window.viewPlayerProfile = async function(uid) {
     }
     const c = snap.data();
     const classIcon = _PROFILE_CLASS_ICONS[c.charClass] || '⚔️';
+    let avatarUrl = '';
+    try {
+      const parsedAvatarUrl = new URL(c.avatarUrl || '');
+      if (parsedAvatarUrl.protocol === 'https:' || parsedAvatarUrl.protocol === 'http:') avatarUrl = parsedAvatarUrl.href;
+    } catch (_) {}
 
     // Avatar
     const avatarEl = document.getElementById('pprofile-avatar');
-    if (c.avatarUrl && c.avatarUrl.startsWith('http')) {
-      avatarEl.innerHTML = `<img src="${c.avatarUrl}" alt="${c.name}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">`;
+    if (avatarUrl) {
+      const avatarImage = document.createElement('img');
+      avatarImage.src = avatarUrl;
+      avatarImage.alt = c.name || 'Player avatar';
+      avatarImage.style.cssText = 'width:100%;height:100%;object-fit:cover;border-radius:50%;';
+      avatarEl.replaceChildren(avatarImage);
     } else {
       avatarEl.textContent = classIcon;
     }
 
     // Banner — reuse avatar as blurred bg if available
     const bannerEl = document.getElementById('pprofile-banner');
-    if (c.avatarUrl && c.avatarUrl.startsWith('http')) {
-      bannerEl.style.backgroundImage = `url('${c.avatarUrl}')`;
+    if (avatarUrl) {
+      bannerEl.style.backgroundImage = `url(${JSON.stringify(avatarUrl)})`;
     } else {
       bannerEl.style.backgroundImage = '';
     }

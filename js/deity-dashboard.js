@@ -318,14 +318,14 @@ window._initFactionLeaderChat = function(faction, leaderName, leaderImage) {
       const d = docSnap.data();
       const isLeader = d.uid === `leader_${_uid}`;
       const avatar = d.avatarUrl
-        ? `<img src="${d.avatarUrl}" style="width:26px;height:26px;border-radius:50%;object-fit:cover;flex-shrink:0;border:1px solid var(--gold-dim)"/>`
+        ? avatarHTML(d.avatarUrl, "26px")
         : `<span style="font-size:1rem;flex-shrink:0">👤</span>`;
       msgDiv.innerHTML += `
         <div style="margin-bottom:4px;display:flex;flex-direction:column;align-items:${isLeader ? 'flex-end' : 'flex-start'}">
           <div style="display:flex;align-items:flex-end;gap:8px;flex-direction:${isLeader ? 'row-reverse' : 'row'}">
             ${avatar}
             <div style="max-width:70%;background:${isLeader ? 'rgba(201,168,76,0.12)' : 'rgba(30,30,30,0.75)'};padding:7px 12px;border-radius:10px;color:#fff;font-size:0.88rem">
-              <b style="color:var(--gold)">${d.sender}</b>: ${d.text}
+              <b style="color:var(--gold)">${escapeHtml(String(d.sender||"Unknown"))}</b>: ${escapeHtml(String(d.text||""))}
             </div>
           </div>
         </div>`;
@@ -1252,10 +1252,11 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 import { auth, db, storage } from "../firebase/firebase.js";
+import { notifyFactionMembers } from "./factionMissionNotifications.js";
 import { onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  doc, getDoc, getDocs, setDoc, collection, query, where,
-  orderBy, limit, limitToLast, addDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp, arrayUnion
+  doc, getDoc, getDocs, getCountFromServer, setDoc, collection, query, where, runTransaction,
+  orderBy, limit, limitToLast, startAfter, addDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp, arrayUnion, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {
   ref as storageRef, uploadBytes, getDownloadURL
@@ -1289,6 +1290,20 @@ const DEITY_DATA = {
 };
 
 let _uid = null, _deityChar = null, _worshippers = [], _visionsSent = 0;
+const WORSHIPPER_PAGE_SIZE = 25;
+const MEMBER_ACTIVITY_BATCH_SIZE = 20;
+let _worshipperCursor = null;
+let _worshipperHasMore = true;
+let _worshipperTotal = 0;
+let _worshipperPageLoading = false;
+let _worshipperPagePending = null;
+let _worshipperActivityOffset = 0;
+let _worshipperActivityLogs = [];
+let _worshipperActivityLoading = false;
+let _factionMemberState = { faction: null, cursor: null, hasMore: true, total: 0, members: [], loading: false, pending: null };
+let _factionActivityOffset = 0;
+let _factionActivityLogs = [];
+let _factionActivityLoading = false;
 
 // Map of playerUid → { docId, mantle, choir, subtype, faithLevel }[]
 // Populated by startFaithNotifListener; drives the faith-advancement badge on worshipper cards.
@@ -1300,15 +1315,15 @@ window._renderDuelOrTradeCard = function(msg) {
   if (msg.isDuelEvent) {
     // Plain event bubble — use duel.css class
     return `<div class="duel-event-bubble">
-      <span class="duel-event-icon">${msg.duelEventIcon || '⚔️'}</span>
-      <span class="duel-event-text">${msg.richText || (msg.text || '').replace(/</g,'&lt;')}</span>
+      <span class="duel-event-icon">${escapeHtml(String(msg.duelEventIcon || '⚔️'))}</span>
+      <span class="duel-event-text">${formatChatText(String(msg.text || ''))}</span>
     </div>`;
   }
   if (msg.isDuelCard) {
     // Wrap with a data-duel-id container; mountDuelCard (from duel.js) will
     // attach a live Firestore listener and render with the correct CSS classes.
     const duelId = msg.duelId || msg.duelSnapshot?.duelId || '';
-    if (!duelId) return `<div class="duel-event-bubble">⚔️ ${(msg.text||'').replace(/</g,'&lt;')}</div>`;
+    if (!duelId) return `<div class="duel-event-bubble">⚔️ ${formatChatText(String(msg.text||''))}</div>`;
     const snap = msg.duelSnapshot || null;
     // Render immediately with snapshot, then upgrade to live if mountDuelCard available
     const wrapperId = `duel-wrap-${duelId}-${Date.now()}`;
@@ -1323,7 +1338,7 @@ window._renderDuelOrTradeCard = function(msg) {
       }
     }, 0);
     // Return placeholder that duel.js will populate
-    return `<div id="${wrapperId}" data-duel-id="${duelId}"></div>`;
+    return `<div id="${escapeHtml(wrapperId)}" data-duel-id="${escapeHtml(duelId)}"></div>`;
   }
   if (msg.isTradeCard) {
     const tradeId = msg.tradeId || '';
@@ -1333,8 +1348,8 @@ window._renderDuelOrTradeCard = function(msg) {
           <span class="trade-card-title">⚖️ TRADE</span>
           <span class="trade-card-status">${(msg.status||'').toUpperCase()}</span>
         </div>
-        <div class="trade-card-body" style="padding:8px 14px;font-size:0.82rem;color:#c8bea8">${(msg.text||'').replace(/</g,'&lt;')}</div>
-        ${tradeId ? `<div class="trade-card-footer"><button class="trade-card-open-btn" onclick="window._openTradeModal?.('${tradeId}')">Open Trade</button></div>` : ''}
+        <div class="trade-card-body" style="padding:8px 14px;font-size:0.82rem;color:#c8bea8">${formatChatText(String(msg.text||''))}</div>
+        ${tradeId ? `<div class="trade-card-footer"><button class="trade-card-open-btn" onclick="window._openTradeModal?.(${escapeHtml(JSON.stringify(tradeId))})">Open Trade</button></div>` : ''}
       </div>
     </div>`;
   }
@@ -1539,43 +1554,82 @@ function populateDeityInfo(char) {
 function renderDeityAvatar(val) {
   const sigil = document.getElementById("deity-sigil-icon");
   if (!sigil) return;
-  const isUrl = val?.startsWith("http") || val?.startsWith("data:");
+  const avatar = String(val || "⚔️");
+  const isUrl = /^https?:\/\//i.test(avatar) || /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(avatar);
   sigil.innerHTML = isUrl
-    ? `<img src="${val}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-    : `<span style="font-size:1.4rem">${val}</span>`;
+    ? `<img src="${escapeHtml(avatar)}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
+    : `<span style="font-size:1.4rem">${escapeHtml(avatar)}</span>`;
 }
 
 // ── Avatar helper used for any avatar value (URL or emoji) ──
 function avatarHTML(val, size = "100%") {
-  const isUrl = val?.startsWith("http") || val?.startsWith("data:");
+  const avatar = String(val || "⚔️");
+  const isUrl = /^https?:\/\//i.test(avatar) || /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(avatar);
   return isUrl
-    ? `<img src="${val}" style="width:${size};height:${size};object-fit:cover;border-radius:50%"/>`
-    : `<span>${val || "⚔️"}</span>`;
+    ? `<img src="${escapeHtml(avatar)}" style="width:${size};height:${size};object-fit:cover;border-radius:50%"/>`
+    : `<span>${escapeHtml(avatar)}</span>`;
 }
 
 // ═══════════════════════════════════════════════════
 //  WORSHIPPERS
 // ═══════════════════════════════════════════════════
-async function loadWorshippers() {
+async function loadWorshippers({ append = false } = {}) {
+  if (_worshipperPageLoading) {
+    await _worshipperPagePending;
+    return;
+  }
+  let releasePageLock;
   try {
     const deityName = _deityChar?.charClass || _deityChar?.deity;
     if (!deityName) return;
+    if (!append) {
+      _worshippers = [];
+      _worshipperCursor = null;
+      _worshipperHasMore = true;
+      _worshipperActivityOffset = 0;
+      _worshipperActivityLogs = [];
+    }
+    if (!_worshipperHasMore) return;
+    _worshipperPageLoading = true;
+    _worshipperPagePending = new Promise(resolve => { releasePageLock = resolve; });
+    const constraints = [where("deity", "==", deityName)];
+    if (_worshipperCursor) constraints.push(startAfter(_worshipperCursor));
+    constraints.push(limit(WORSHIPPER_PAGE_SIZE));
+    const [snap, countSnap] = await Promise.all([
+      getDocs(query(collection(db, "characters"), ...constraints)),
+      append ? Promise.resolve(null) : getCountFromServer(query(collection(db, "characters"), where("deity", "==", deityName)))
+    ]);
+    if (snap.docs.length) _worshipperCursor = snap.docs[snap.docs.length - 1];
+    const nextMembers = snap.docs
+      .filter(d => d.id !== _uid)
+      .map(d => ({ uid: d.id, ...d.data() }));
+    const known = new Set(_worshippers.map(w => w.uid));
+    _worshippers.push(...nextMembers.filter(w => !known.has(w.uid)));
+    if (countSnap) {
+      const countIncludesDeity = _deityChar?.deity === deityName;
+      _worshipperTotal = Math.max(0, countSnap.data().count - Number(countIncludesDeity));
+    }
+    _worshipperHasMore = snap.docs.length > 0 && _worshippers.length < _worshipperTotal;
 
-    const snap = await getDocs(
-      query(collection(db, "characters"), where("deity", "==", deityName))
-    );
-
-    _worshippers = [];
-    snap.forEach(d => {
-      if (d.id !== _uid) _worshippers.push({ uid: d.id, ...d.data() });
-    });
-
-    set("worshipper-count",    _worshippers.length);
-    set("ov-worshipper-count", _worshippers.length);
-    renderWorshippers(_worshippers);
+    set("worshipper-count", _worshipperTotal);
+    set("ov-worshipper-count", _worshipperTotal);
+    const search = document.getElementById("worshipper-search")?.value || "";
+    renderWorshippers(search
+      ? _worshippers.filter(w => String(w.name || "").toLowerCase().includes(search.toLowerCase()))
+      : _worshippers);
+    populateWorshipperSelects();
+    _populateBestowPanelSelect();
     // Start faith notification listener once per session
     startFaithNotifListener();
-  } catch(err) { console.error("Worshipper load error:", err); }
+  } catch(err) {
+    console.error("Worshipper load error:", err);
+    window.showToast?.("Could not load worshippers.", "error");
+  } finally {
+    _worshipperPageLoading = false;
+    _worshipperPagePending = null;
+    // Resolve waiters after the updated cursor and member list are visible.
+    releasePageLock?.();
+  }
 }
 
 
@@ -1730,6 +1784,7 @@ function _refreshWorshipperFaithBadges() {
     const badgeSlot = card.querySelector('.faith-adv-badge-slot');
     if (!badgeSlot) return;
     badgeSlot.innerHTML = _buildFaithAdvBadgeHtml(uid);
+    badgeSlot.querySelector('[data-dismiss-faith]')?.addEventListener('click', () => window._dismissFaithBadge(uid));
   });
 }
 
@@ -1752,9 +1807,9 @@ function _buildFaithAdvBadgeHtml(playerUid) {
     : '';
   return `
     <div style="display:flex;align-items:center;gap:5px;margin-top:4px">
-      <span style="background:${bg};color:${color};border:1px solid ${border};border-radius:6px;font-size:0.62rem;font-family:var(--font-mono);letter-spacing:0.05em;padding:2px 7px;font-weight:700">${label}</span>
+      <span style="background:${bg};color:${color};border:1px solid ${border};border-radius:6px;font-size:0.62rem;font-family:var(--font-mono);letter-spacing:0.05em;padding:2px 7px;font-weight:700">${escapeHtml(String(label))}</span>
       ${countBubble}
-      <button onclick="window._dismissFaithBadge('${playerUid}')" title="Mark as seen"
+      <button data-dismiss-faith="${escapeHtml(String(playerUid))}" title="Mark as seen"
         style="background:none;border:1px solid ${border};color:${color};border-radius:50%;width:18px;height:18px;font-size:0.6rem;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;padding:0">✓</button>
     </div>`;
 }
@@ -1777,37 +1832,72 @@ function renderWorshippers(list) {
   if (!container) return;
 
   if (!list.length) {
-    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No worshippers yet.</p>`;
+    const message = _worshippers.length
+      ? "No loaded worshippers match this search. Load another page to keep searching."
+      : "No worshippers yet.";
+    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">${message}</p>`;
+    appendWorshipperPager(container);
     return;
   }
 
   container.innerHTML = list.map(w => `
-    <div class="worshipper-card" data-uid="${w.uid}">
+    <div class="worshipper-card" data-uid="${escapeHtml(String(w.uid||""))}">
       <div class="worshipper-avatar">${avatarHTML(w.avatarUrl)}</div>
       <div class="worshipper-info">
-        <div class="worshipper-name">${w.name}</div>
-        <div class="worshipper-meta">${w.rank||"Wanderer"} · Lv.${w.level||1} · ${w.charClass||"—"}</div>
-        <div class="worshipper-location">📍 ${(w.kingdom||w.location||"Unknown").split("—")[0].trim()}</div>
+      <div class="worshipper-name">${escapeHtml(String(w.name || "?"))}</div>
+        <div class="worshipper-meta">${escapeHtml(String(w.rank||"Wanderer"))} · Lv.${Number(w.level)||1} · ${escapeHtml(String(w.charClass||"—"))}</div>
+        <div class="worshipper-location">📍 ${escapeHtml(String(w.kingdom||w.location||"Unknown").split("—")[0].trim())}</div>
       </div>
       <div class="worshipper-stats">
         <div class="worshipper-stat" style="flex-direction:column;align-items:flex-start;gap:2px">
           <span class="worshipper-stat-label">Faith</span>
-          ${(() => { const t = _ddGetFaithTier(w.faithLevel||0); return `<span class="worshipper-stat-value faith" style="font-size:0.72rem">${t.label} · C${t.choir} <span style="color:var(--ash);font-size:0.65rem">(${w.faithLevel||0})</span></span><div style="height:3px;border-radius:2px;background:rgba(255,255,255,0.08);margin-top:3px;width:100%;max-width:80px"><div style="height:100%;border-radius:2px;background:var(--gold);width:${t.progress}%"></div></div>`; })()}
-          <div class="faith-adv-badge-slot">${_buildFaithAdvBadgeHtml(w.uid)}</div>
+          ${(() => { const t = _ddGetFaithTier(Number(w.faithLevel)||0); return `<span class="worshipper-stat-value faith" style="font-size:0.72rem">${escapeHtml(t.label)} · C${t.choir} <span style="color:var(--ash);font-size:0.65rem">(${Number(w.faithLevel)||0})</span></span><div style="height:3px;border-radius:2px;background:rgba(255,255,255,0.08);margin-top:3px;width:100%;max-width:80px"><div style="height:100%;border-radius:2px;background:var(--gold);width:${Math.max(0, Math.min(100, Number(t.progress)||0))}%"></div></div>`; })()}
+          <div class="faith-adv-badge-slot">${_buildFaithAdvBadgeHtml(String(w.uid||""))}</div>
         </div>
-        <div class="worshipper-stat"><span class="worshipper-stat-label">Gold</span><span class="worshipper-stat-value">${w.gold||0}</span></div>
-        <div class="worshipper-stat"><span class="worshipper-stat-label">HP</span><span class="worshipper-stat-value">${w.hp||100}/${w.hpMax||100}</span></div>
+        <div class="worshipper-stat"><span class="worshipper-stat-label">Gold</span><span class="worshipper-stat-value">${Number(w.gold)||0}</span></div>
+        <div class="worshipper-stat"><span class="worshipper-stat-label">HP</span><span class="worshipper-stat-value">${Number(w.hp)||100}/${Number(w.hpMax)||100}</span></div>
       </div>
       <div class="worshipper-actions">
-        <button class="deity-mini-btn" onclick="window._quickBestow('${w.uid}','${(w.name||"").replace(/'/g,"\\'")}')">✦ Bestow</button>
-        <button class="deity-mini-btn" onclick="window._quickFaith('${w.uid}','${(w.name||"").replace(/'/g,"\\'")}')">✨ Faith</button>
-        <button class="deity-mini-btn profile" onclick="window._openPlayerProfile('${w.uid}','${(w.name||"").replace(/'/g,"\\'")}')">👤 View Profile</button>
+        <button class="deity-mini-btn" data-worshipper-action="bestow" data-uid="${escapeHtml(String(w.uid||""))}" data-name="${escapeHtml(String(w.name||"?"))}">✦ Bestow</button>
+        <button class="deity-mini-btn" data-worshipper-action="faith" data-uid="${escapeHtml(String(w.uid||""))}" data-name="${escapeHtml(String(w.name||"?"))}">✨ Faith</button>
+        <button class="deity-mini-btn profile" data-worshipper-action="profile" data-uid="${escapeHtml(String(w.uid||""))}" data-name="${escapeHtml(String(w.name||"?"))}">👤 View Profile</button>
       </div>
     </div>`).join("");
+
+  container.querySelectorAll("[data-worshipper-action]").forEach(button => button.addEventListener("click", () => {
+    const { worshipperAction: action, uid, name } = button.dataset;
+    if (action === "profile") window._openPlayerProfile(uid, name);
+    else if (action === "bestow" || action === "faith") _openModalForWorshipper(action, uid, name);
+  }));
+  container.querySelectorAll("[data-dismiss-faith]").forEach(button => button.addEventListener("click", () => {
+    window._dismissFaithBadge(button.dataset.dismissFaith);
+  }));
+  appendWorshipperPager(container);
 
   window._quickVision = (uid, name) => _openModalForWorshipper("vision", uid, name);
   window._quickBestow = (uid, name) => _openModalForWorshipper("bestow", uid, name);
   window._quickFaith  = (uid, name) => _openModalForWorshipper("faith",  uid, name);
+}
+
+function appendWorshipperPager(container) {
+  const footer = document.createElement("div");
+  footer.className = "member-list-pagination";
+  footer.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px;padding-top:10px;border-top:1px solid var(--border)";
+  const status = document.createElement("span");
+  status.style.cssText = "font-size:0.75rem;color:var(--text-dim)";
+  status.textContent = `Loaded ${_worshippers.length} of ${_worshipperTotal} worshippers`;
+  footer.appendChild(status);
+  if (_worshipperHasMore) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "deity-mini-btn";
+    button.textContent = document.getElementById("worshipper-search")?.value
+      ? "Load more to continue search"
+      : "Load more worshippers";
+    button.addEventListener("click", () => loadWorshippers({ append: true }));
+    footer.appendChild(button);
+  }
+  container.appendChild(footer);
 }
 
 function _populateBestowPanelSelect() {
@@ -1815,8 +1905,17 @@ function _populateBestowPanelSelect() {
   if (!sel) return;
   const prev = sel.value;
   sel.innerHTML = `<option value="">Choose a worshipper...</option>` +
-    _worshippers.map(w => `<option value="${w.uid}">${w.name}</option>`).join("");
-  if (prev) sel.value = prev;
+    _worshippers.map(w => `<option value="${escapeHtml(String(w.uid||""))}">${escapeHtml(String(w.name||"?"))}</option>`).join("") +
+    (_worshipperHasMore ? `<option value="__load_more_worshippers__">Load more recipients…</option>` : "");
+  if (prev && _worshippers.some(w => w.uid === prev)) sel.value = prev;
+  if (!sel.dataset.paginationBound) {
+    sel.dataset.paginationBound = "true";
+    sel.addEventListener("change", () => {
+      if (sel.value !== "__load_more_worshippers__") return;
+      sel.value = "";
+      loadWorshippers({ append: true });
+    });
+  }
 }
 
 // Show modal pre-filled for a specific worshipper (from card buttons)
@@ -1863,52 +1962,169 @@ function _resetModalRecipient(type) {
 }
 
 function filterWorshippers(q) {
-  renderWorshippers(_worshippers.filter(w => w.name?.toLowerCase().includes(q.toLowerCase())));
+  const needle = String(q || "").toLowerCase();
+  renderWorshippers(_worshippers.filter(w => String(w.name || "").toLowerCase().includes(needle)));
+}
+
+async function refreshLoadedWorshipper(uid) {
+  const index = _worshippers.findIndex(w => w.uid === uid);
+  if (index < 0) return;
+  const snap = await getDoc(doc(db, "characters", uid));
+  if (!snap.exists()) return;
+  _worshippers[index] = { uid, ...snap.data() };
+  const needle = document.getElementById("worshipper-search")?.value?.toLowerCase() || "";
+  renderWorshippers(_worshippers.filter(w => String(w.name || "").toLowerCase().includes(needle)));
 }
 
 // ═══════════════════════════════════════════════════
 //  WORSHIPPER ACTIVITY LOG
 // ═══════════════════════════════════════════════════
-async function loadWorshipperActivityLog() {
+async function loadRecentMemberActivity(members, maxEntries = 60) {
+  if (!members.length) return [];
+  // Preserve the existing per-member history depth, while limiting how many
+  // Firestore requests this dashboard starts at the same time.
+  const perMemberLimit = 15;
+  const logs = [];
+  // Avoid opening one Firestore request per member at once for large groups.
+  for (let offset = 0; offset < members.length; offset += 20) {
+    const group = members.slice(offset, offset + 20);
+    const results = await Promise.all(group.map(member =>
+      getDocs(query(
+        collection(db, 'activity', member.uid, 'events'),
+        orderBy('timestamp', 'desc'),
+        limit(perMemberLimit)
+      )).then(snap => snap.docs.map(d => ({ uid: member.uid, eventId: d.id, playerName: member.name, ...d.data() })))
+        .catch(() => [])
+    ));
+    logs.push(...results.flat());
+  }
+  return logs
+    .sort((a, b) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0))
+    .slice(0, maxEntries);
+}
+
+function safeActivityMarkup(value) {
+  const parsed = new DOMParser().parseFromString(String(value || ""), "text/html");
+  const allowed = new Set(["B", "STRONG", "EM", "I", "BR", "SPAN"]);
+  const copySafe = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.nodeValue || "");
+    if (node.nodeType !== Node.ELEMENT_NODE) return document.createTextNode("");
+    if (!allowed.has(node.tagName)) return document.createTextNode(node.textContent || "");
+    const clean = document.createElement(node.tagName.toLowerCase());
+    if (node.tagName === "SPAN") {
+      const color = node.style?.color || "";
+      if (/^(#[0-9a-f]{3,8}|rgba?\([0-9.,%\s]+\)|[a-z]{1,20})$/i.test(color)) clean.style.color = color;
+    }
+    for (const child of node.childNodes) clean.appendChild(copySafe(child));
+    return clean;
+  };
+  const wrapper = document.createElement("div");
+  for (const child of parsed.body.childNodes) wrapper.appendChild(copySafe(child));
+  return wrapper.innerHTML;
+}
+
+function activityLogMarkup(log) {
+  const ts = log.timestamp?.toDate?.()?.toLocaleString() || "—";
+  const icon = escapeHtml(String(log.icon || "📋"));
+  const playerName = escapeHtml(String(log.playerName || "Unknown"));
+  const content = safeActivityMarkup(log.html || log.message || "—");
+  return `<div class="activity-log-entry" style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--border)">
+    <span style="font-size:1.1rem;flex-shrink:0">${icon}</span>
+    <div style="flex:1;min-width:0">
+      <div style="font-size:0.82rem;color:var(--text)">${content}</div>
+      <div style="font-size:0.72rem;color:var(--ash);margin-top:2px"><span style="color:var(--gold-dim)">${playerName}</span> · ${ts}</div>
+    </div>
+  </div>`;
+}
+
+function renderWorshipperActivityLog(container) {
+  const logs = [..._worshipperActivityLogs]
+    .sort((a, b) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0))
+    .slice(0, 60);
+  const status = `<div style="font-size:0.72rem;color:var(--text-dim);margin-bottom:8px">Showing activity from ${_worshipperActivityOffset} of ${_worshipperTotal} worshippers</div>`;
+  container.innerHTML = status + (logs.length
+    ? logs.map(activityLogMarkup).join("")
+    : `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No activity found in this group.</p>`);
+  if (_worshipperActivityOffset < _worshipperTotal) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "deity-mini-btn";
+    button.style.marginTop = "10px";
+    button.textContent = "Load activity from the next group";
+    button.addEventListener("click", () => loadWorshipperActivityLog({ append: true }));
+    container.appendChild(button);
+  }
+}
+
+async function loadWorshipperActivityLog({ append = false } = {}) {
   const container = document.getElementById("worshipper-activity-log");
-  if (!container) return;
-  if (!_worshippers.length) {
+  if (!container || _worshipperActivityLoading) return;
+  _worshipperActivityLoading = true;
+  if (!append) {
+    _worshipperActivityOffset = 0;
+    _worshipperActivityLogs = [];
+  }
+  if (!_worshippers.length && !_worshipperHasMore) {
     container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No worshippers to show activity for.</p>`;
     return;
   }
   container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Loading activity...</p>`;
   try {
-    // Activity is stored at activity/{uid}/events — fetch each player's subcollection in parallel
-    const results = await Promise.all(
-      _worshippers.map(w =>
-        getDocs(query(collection(db, 'activity', w.uid, 'events'), orderBy('timestamp', 'desc'), limit(15)))
-          .then(snap => snap.docs.map(d => ({ uid: w.uid, playerName: w.name, ...d.data() })))
-          .catch(() => [])
-      )
-    );
-    let allLogs = results.flat();
-    allLogs.sort((a, b) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0));
-    allLogs = allLogs.slice(0, 60);
-    if (!allLogs.length) { container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No activity recorded yet.</p>`; return; }
-    container.innerHTML = allLogs.map(log => {
-      const ts = log.timestamp?.toDate?.()?.toLocaleString() || "—";
-      return `<div class="activity-log-entry" style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--border)">
-        <span style="font-size:1.1rem;flex-shrink:0">${log.icon || "📋"}</span>
-        <div style="flex:1;min-width:0">
-          <div style="font-size:0.82rem;color:var(--text)">${log.html || log.message || "—"}</div>
-          <div style="font-size:0.72rem;color:var(--ash);margin-top:2px"><span style="color:var(--gold-dim)">${log.playerName || "Unknown"}</span> · ${ts}</div>
-        </div>
-      </div>`;
-    }).join("");
+    while (_worshipperActivityOffset + MEMBER_ACTIVITY_BATCH_SIZE > _worshippers.length && _worshipperHasMore) {
+      await loadWorshippers({ append: true });
+    }
+    const members = _worshippers.slice(_worshipperActivityOffset, _worshipperActivityOffset + MEMBER_ACTIVITY_BATCH_SIZE);
+    if (!members.length) {
+      renderWorshipperActivityLog(container);
+      return;
+    }
+    _worshipperActivityOffset += members.length;
+    _worshipperActivityLogs.push(...await loadRecentMemberActivity(members));
+    renderWorshipperActivityLog(container);
   } catch(e) {
     console.error("[WorshipperActivityLog]", e);
-    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load activity: ${e.message}</p>`;
+    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load activity: ${escapeHtml(String(e.message || e))}</p>`;
+  } finally {
+    _worshipperActivityLoading = false;
   }
 }
 
 // ═══════════════════════════════════════════════════
 //  FACTION MEMBERS LIST
 // ═══════════════════════════════════════════════════
+async function loadFactionMembersPage(faction, append = false) {
+  if (_factionMemberState.faction !== faction) {
+    _factionMemberState = { faction, cursor: null, hasMore: true, total: 0, members: [], loading: false, pending: null };
+    _factionActivityOffset = 0;
+    _factionActivityLogs = [];
+  }
+  const state = _factionMemberState;
+  if (state.pending) return state.pending;
+  if ((!append && state.members.length) || (append && !state.hasMore)) return state;
+
+  const task = (async () => {
+    state.loading = true;
+    const constraints = [where("faction", "==", faction)];
+    if (state.cursor) constraints.push(startAfter(state.cursor));
+    constraints.push(limit(WORSHIPPER_PAGE_SIZE));
+    const [snap, countSnap] = await Promise.all([
+      getDocs(query(collection(db, "characters"), ...constraints)),
+      append ? Promise.resolve(null) : getCountFromServer(query(collection(db, "characters"), where("faction", "==", faction)))
+    ]);
+    if (snap.docs.length) state.cursor = snap.docs[snap.docs.length - 1];
+    const known = new Set(state.members.map(member => member.uid));
+    state.members.push(...snap.docs
+      .filter(d => !known.has(d.id))
+      .map(d => ({ uid: d.id, ...d.data() })));
+    if (countSnap) state.total = countSnap.data().count;
+    state.hasMore = snap.docs.length > 0 && state.members.length < state.total;
+    return state;
+  })();
+  state.pending = task;
+  try { return await task; }
+  finally { state.loading = false; state.pending = null; }
+}
+
 async function loadFactionMembersList() {
   const container = document.getElementById("faction-members-list");
   if (!container) return;
@@ -1921,47 +2137,91 @@ async function loadFactionMembersList() {
   const faction = myLeader.faction;
   container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Loading members…</p>`;
   try {
-    const snap = await getDocs(query(collection(db, "characters"), where("faction", "==", faction)));
-    const members = snap.docs.map(d => ({ uid: d.id, ...d.data() }));
+    const state = await loadFactionMembersPage(faction);
+    const members = state.members;
     if (!members.length) {
-      container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No members in ${faction} yet.</p>`;
+      container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No members in ${escapeHtml(String(faction))} yet.</p>`;
       return;
     }
     container.innerHTML = `
-      <div style="font-size:0.72rem;color:var(--text-dim);margin-bottom:10px;font-family:var(--font-mono);letter-spacing:0.06em">${faction.toUpperCase()} — ${members.length} MEMBER${members.length !== 1 ? 'S' : ''}</div>
+      <div style="font-size:0.72rem;color:var(--text-dim);margin-bottom:10px;font-family:var(--font-mono);letter-spacing:0.06em">${escapeHtml(String(faction).toUpperCase())} — ${members.length} MEMBER${members.length !== 1 ? 'S' : ''}</div>
       ${members.map(m => {
-        const av = m.avatarUrl?.startsWith('http')
-          ? `<img src="${m.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-          : `<span style="font-size:1rem">${m.avatarUrl || '⚔️'}</span>`;
-        const safeName = (m.name || '?').replace(/'/g, "\\'");
+        const uid = String(m.uid || "");
+        const name = String(m.name || "?");
         return `<div class="worshipper-card">
-          <div class="worshipper-avatar">${av}</div>
+          <div class="worshipper-avatar">${avatarHTML(m.avatarUrl)}</div>
           <div class="worshipper-info">
-            <div class="worshipper-name">${m.name || '?'}</div>
-            <div class="worshipper-meta">${m.rank || 'Wanderer'} · Lv.${m.level || 1} · ${m.charClass || '—'}</div>
-            <div class="worshipper-location">📍 ${(m.kingdom || m.location || 'Unknown').split('—')[0].trim()}</div>
+            <div class="worshipper-name">${escapeHtml(name)}</div>
+            <div class="worshipper-meta">${escapeHtml(String(m.rank || 'Wanderer'))} · Lv.${Number(m.level) || 1} · ${escapeHtml(String(m.charClass || '—'))}</div>
+            <div class="worshipper-location">📍 ${escapeHtml(String(m.kingdom || m.location || 'Unknown').split('—')[0].trim())}</div>
           </div>
           <div class="worshipper-stats">
-            <div class="worshipper-stat"><span class="worshipper-stat-label">Gold</span><span class="worshipper-stat-value">${m.gold || 0}</span></div>
-            <div class="worshipper-stat"><span class="worshipper-stat-label">HP</span><span class="worshipper-stat-value">${m.hp || 100}/${m.hpMax || 100}</span></div>
+            <div class="worshipper-stat"><span class="worshipper-stat-label">Gold</span><span class="worshipper-stat-value">${Number(m.gold) || 0}</span></div>
+            <div class="worshipper-stat"><span class="worshipper-stat-label">HP</span><span class="worshipper-stat-value">${Number(m.hp) || 100}/${Number(m.hpMax) || 100}</span></div>
           </div>
           <div class="worshipper-actions">
-            <button class="deity-mini-btn profile" onclick="window._openPlayerProfile('${m.uid}','${safeName}')">👤 View Profile</button>
+            <button class="deity-mini-btn profile" data-faction-profile="true" data-uid="${escapeHtml(uid)}" data-name="${escapeHtml(name)}">👤 View Profile</button>
           </div>
         </div>`;
       }).join('')}`;
+    const footer = document.createElement("div");
+    footer.className = "member-list-pagination";
+    footer.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px;padding-top:10px;border-top:1px solid var(--border)";
+    const status = document.createElement("span");
+    status.style.cssText = "font-size:0.75rem;color:var(--text-dim)";
+    status.textContent = `Loaded ${members.length} of ${state.total} faction members`;
+    footer.appendChild(status);
+    if (state.hasMore) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "deity-mini-btn";
+      more.textContent = "Load more faction members";
+      more.addEventListener("click", async () => {
+        more.disabled = true;
+        try {
+          await loadFactionMembersPage(faction, true);
+          await loadFactionMembersList();
+        } catch(e) {
+          console.error("[FactionMembersList] Could not load next page:", e);
+          window.showToast?.("Could not load more faction members.", "error");
+          more.disabled = false;
+        }
+      });
+      footer.appendChild(more);
+    }
+    container.appendChild(footer);
+    container.querySelectorAll('[data-faction-profile="true"]').forEach(button => {
+      button.addEventListener("click", () => window._openPlayerProfile(button.dataset.uid, button.dataset.name));
+    });
   } catch(e) {
     console.error("[FactionMembersList]", e);
-    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load members: ${e.message}</p>`;
+    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load members: ${escapeHtml(String(e.message || e))}</p>`;
   }
 }
 
 // ═══════════════════════════════════════════════════
 //  FACTION MEMBER ACTIVITY LOG
 // ═══════════════════════════════════════════════════
-async function loadFactionActivityLog() {
+function renderFactionActivityLog(container, faction) {
+  const logs = [..._factionActivityLogs]
+    .sort((a, b) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0))
+    .slice(0, 60);
+  container.innerHTML = `<div style="font-size:0.72rem;color:var(--text-dim);margin-bottom:8px">FACTION: ${escapeHtml(String(faction))} · Activity from ${_factionActivityOffset} of ${_factionMemberState.total} members</div>` +
+    (logs.length ? logs.map(activityLogMarkup).join("") : `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No activity found in this group.</p>`);
+  if (_factionActivityOffset < _factionMemberState.total) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "deity-mini-btn";
+    more.style.marginTop = "10px";
+    more.textContent = "Load activity from the next member group";
+    more.addEventListener("click", () => loadFactionActivityLog({ append: true }));
+    container.appendChild(more);
+  }
+}
+
+async function loadFactionActivityLog({ append = false } = {}) {
   const container = document.getElementById("faction-activity-log");
-  if (!container) return;
+  if (!container || _factionActivityLoading) return;
   const leaders = window._lastLoadedFactionLeaders || [];
   const myLeader = leaders.find(l => l.deityUid === _uid);
   if (!myLeader) {
@@ -1969,66 +2229,58 @@ async function loadFactionActivityLog() {
     return;
   }
   const faction = myLeader.faction;
+  _factionActivityLoading = true;
+  if (!append) {
+    _factionActivityOffset = 0;
+    _factionActivityLogs = [];
+  }
   container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Loading faction activity...</p>`;
   try {
-    const charSnap = await getDocs(query(collection(db, "characters"), where("faction", "==", faction)));
-    const members = charSnap.docs.map(d => ({ uid: d.id, name: d.data().name || "Unknown" }));
+    const state = await loadFactionMembersPage(faction);
+    if (!state.members.length && !state.hasMore) {
+      container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No members in ${escapeHtml(String(faction))} yet.</p>`;
+      return;
+    }
+    const loadedBefore = state.members.length;
+    while (_factionActivityOffset + MEMBER_ACTIVITY_BATCH_SIZE > state.members.length && state.hasMore) {
+      await loadFactionMembersPage(faction, true);
+    }
+    if (state.members.length > loadedBefore) await loadFactionMembersList();
+    const members = state.members.slice(_factionActivityOffset, _factionActivityOffset + MEMBER_ACTIVITY_BATCH_SIZE);
     if (!members.length) {
-      container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No members in ${faction} yet.</p>`;
+      renderFactionActivityLog(container, faction);
       return;
     }
-    // Fetch each member's activity subcollection in parallel
-    const results = await Promise.all(
-      members.map(m =>
-        getDocs(query(collection(db, 'activity', m.uid, 'events'), orderBy('timestamp', 'desc'), limit(15)))
-          .then(snap => snap.docs.map(d => ({ uid: m.uid, playerName: m.name, ...d.data() })))
-          .catch(() => [])
-      )
-    );
-    let allLogs = results.flat();
-    allLogs.sort((a, b) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0));
-    allLogs = allLogs.slice(0, 60);
-    if (!allLogs.length) {
-      container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">No activity recorded for ${faction} yet.</p>`;
-      return;
-    }
-    container.innerHTML = `<div style="font-size:0.72rem;color:var(--text-dim);margin-bottom:8px;font-family:var(--font-mono);letter-spacing:0.06em">FACTION: ${faction}</div>` +
-      allLogs.map(log => {
-        const ts = log.timestamp?.toDate?.()?.toLocaleString() || "—";
-        return `<div class="activity-log-entry" style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--border)">
-          <span style="font-size:1.1rem;flex-shrink:0">${log.icon || "📋"}</span>
-          <div style="flex:1;min-width:0">
-            <div style="font-size:0.82rem;color:var(--text)">${log.html || log.message || "—"}</div>
-            <div style="font-size:0.72rem;color:var(--ash);margin-top:2px"><span style="color:var(--gold-dim)">${log.playerName || "Unknown"}</span> · ${ts}</div>
-          </div>
-        </div>`;
-      }).join("");
+    _factionActivityOffset += members.length;
+    _factionActivityLogs.push(...await loadRecentMemberActivity(members));
+    renderFactionActivityLog(container, faction);
   } catch(e) {
     console.error("[FactionActivityLog]", e);
-    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load: ${e.message}</p>`;
+    container.innerHTML = `<p style="color:var(--text-dim);font-style:italic;font-size:0.85rem">Failed to load: ${escapeHtml(String(e.message || e))}</p>`;
+  } finally {
+    _factionActivityLoading = false;
   }
 }
 
 function populateWorshipperSelects() {
-  // Only populate vision and faith targets — bestow-target is now a hidden input set per player
+  // Recipient lists grow page by page. The final option fetches the next page.
   ["vision-target","faith-target"].forEach(id => {
     const sel = document.getElementById(id);
     if (!sel) return;
     const preselect = sel.dataset.preselect || sel.value;
-    sel.innerHTML = `<option value="">Select a worshipper...</option>` + _worshippers.map(w => `<option value="${w.uid}">${w.name}</option>`).join("");
-
-    ["ov-events-list","events-list"].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.innerHTML = html;
-    });
+    sel.innerHTML = `<option value="">Select a worshipper...</option>` +
+      _worshippers.map(w => `<option value="${escapeHtml(String(w.uid||""))}">${escapeHtml(String(w.name||"?"))}</option>`).join("") +
+      (_worshipperHasMore ? `<option value="__load_more_worshippers__">Load more recipients…</option>` : "");
+    if (preselect && _worshippers.some(w => w.uid === preselect)) sel.value = preselect;
+    if (!sel.dataset.paginationBound) {
+      sel.dataset.paginationBound = "true";
+      sel.addEventListener("change", () => {
+        if (sel.value !== "__load_more_worshippers__") return;
+        sel.value = "";
+        loadWorshippers({ append: true });
+      });
+    }
   });
-
-  window._endEvent = async id => {
-    try {
-      await updateDoc(doc(db, "worldEvents", id), { status: "ended" });
-      window.showToast("Event ended.", "success");
-    } catch(e) { window.showToast("Failed to end event.", "error"); }
-  };
 }
 
 // ═══════════════════════════════════════════════════
@@ -2078,7 +2330,12 @@ function loadActiveEvents() {
 //  PANEL SWITCH
 // ═══════════════════════════════════════════════════
 function onDeityPanelSwitch(name) {
-  if (name === "worshippers") { loadWorshippers(); loadWorshipperActivityLog(); }
+  if (name === "worshippers") {
+    void (async () => {
+      await loadWorshippers();
+      await loadWorshipperActivityLog();
+    })();
+  }
   if (name === "visions")     loadVisionHistory();
   if (name === "factions")    { loadFactionMissions(); loadFactionActivityLog(); loadFactionMembersList(); }
   if (name === "quests")      loadDeityQuests();
@@ -2204,7 +2461,7 @@ async function doBestow() {
     }
 
     window.showToast(`Ingredients bestowed to ${w?.name || "player"}!`, "success");
-    loadWorshippers();
+    await refreshLoadedWorshipper(targetUid);
   } catch(err) {
     errEl.textContent = err.message || "Failed.";
   } finally {
@@ -2234,7 +2491,7 @@ async function doUpdateFaith() {
     const result = await fnUpdateFaith({ targetUid, amount });
     document.getElementById("faith-modal").style.display = "none";
     window.showToast(`Faith updated to ${result.data.newFaith}.`, "success");
-    loadWorshippers();
+    await refreshLoadedWorshipper(targetUid);
   } catch(err) {
     errEl.textContent = err.message || "Failed.";
   } finally {
@@ -2254,15 +2511,6 @@ async function _getFactionLeaderName(faction) {
     if (!snap.empty) return snap.docs[0].data().leaderName || faction;
   } catch(e) { console.warn('_getFactionLeaderName:', e); }
   return faction; // fallback to faction name
-}
-
-// Helper: get all member UIDs of a faction
-async function _getFactionMemberUids(faction) {
-  try {
-    const q = query(collection(db, 'characters'), where('faction', '==', faction));
-    const snap = await getDocs(q);
-    return snap.docs.map(d => d.id);
-  } catch(e) { console.warn('_getFactionMemberUids:', e); return []; }
 }
 
 async function postFactionMission() {
@@ -2305,19 +2553,25 @@ async function postFactionMission() {
       expiresAt: expiresAt || null,
       createdAt: serverTimestamp(),
     });
-    // Notify all faction members — appears to come from leader
-    const memberUids = await _getFactionMemberUids(faction);
-    await Promise.all(memberUids.map(uid => addDoc(collection(db, 'notifications'), {
-      uid,
+    // Notify members in bounded pages; keep a notification outage from making
+    // the already-created mission look like a failed post.
+    let notificationWarning = false;
+    try {
+      await notifyFactionMembers({ db, collection, doc, query, where, limit, startAfter, getDocs, writeBatch, serverTimestamp }, faction, {
       from: leaderName,
       message: `📋 <b>New Faction Quest:</b> <b>${title}</b> has been posted by <b>${leaderName}</b>.${desc ? ` <em>${desc.slice(0,80)}${desc.length>80?"…":""}</em>` : ""}`,
       read: false,
-      timestamp: serverTimestamp(),
-    })));
+      });
+    } catch (notifyError) {
+      notificationWarning = true;
+      console.error("Faction mission posted, but member notifications failed:", notifyError);
+    }
     ["fq-title","fq-desc","fq-reward-gold","fq-reward-exp","fq-reward-items","fq-completion-type","fq-expires"].forEach(id => {
       const el = document.getElementById(id); if (el) el.value = "";
     });
-    window.showToast(`Quest posted to ${faction}!`, "success");
+    window.showToast(notificationWarning
+      ? `Quest posted to ${faction}, but member notifications may be incomplete.`
+      : `Quest posted to ${faction}!`, notificationWarning ? "error" : "success");
     loadFactionMissions();
   } catch(err) {
     errEl.textContent = err.message || "Failed.";
@@ -2602,11 +2856,10 @@ function renderFactionMissions() {
 async function loadFactionMissions() {
   try {
     const snap = await getDocs(
-      query(collection(db,"factionMissions"), orderBy("createdAt","desc"), limit(100))
+      query(collection(db,"factionMissions"), where("deityUid", "==", _uid), orderBy("createdAt","desc"), limit(100))
     );
     window._deityFactionQuests = snap.docs
-      .map(d => ({ id: d.id, ...d.data() }))
-      .filter(m => m.deityUid === _uid);
+      .map(d => ({ id: d.id, ...d.data() }));
     await window._loadFactionQuestSubmissions();
   } catch(e) { console.error(e); }
 }
@@ -2701,9 +2954,9 @@ window._setCompletionType = function(type) {
 async function loadDeityQuests() {
   try {
     const snap = await getDocs(
-      query(collection(db, "storyQuests"), orderBy("createdAt","desc"), limit(100))
+      query(collection(db, "storyQuests"), where("deityUid", "==", _uid), orderBy("createdAt","desc"), limit(100))
     );
-    _deityQuests = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(q => q.deityUid === _uid);
+    _deityQuests = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     await window._loadDeityQuestSubmissions();
   } catch(e) { console.error("loadDeityQuests:", e); }
 }
@@ -3330,23 +3583,24 @@ window._executePunish = async function(playerUid, playerName) {
 
   if (btn) { btn.disabled = true; btn.textContent = 'Punishing...'; }
   try {
-    const charRef  = doc(db, 'characters', playerUid);
-    const charSnap = await getDoc(charRef);
-    if (!charSnap.exists()) throw new Error('Player not found.');
-    const charData = charSnap.data();
+    const charRef = doc(db, 'characters', playerUid);
+    await runTransaction(db, async tx => {
+      const charSnap = await tx.get(charRef);
+      if (!charSnap.exists()) throw new Error('Player not found.');
+      const charData = charSnap.data();
 
-    // Build new inventory — reduce qty or remove item
-    let newInv = [...(charData.inventory || [])];
-    for (const strip of strippedItems) {
-      const existing = newInv.find(i => i.name === strip.name);
-      if (existing) {
-        existing.qty -= strip.qty;
-        if (existing.qty <= 0) newInv = newInv.filter(i => i.name !== strip.name);
+      // Rebuild from the latest inventory so concurrent rewards or purchases survive.
+      let nextInv = [...(charData.inventory || [])];
+      for (const strip of strippedItems) {
+        const existing = nextInv.find(i => i.name === strip.name);
+        if (existing) {
+          existing.qty -= strip.qty;
+          if (existing.qty <= 0) nextInv = nextInv.filter(i => i.name !== strip.name);
+        }
       }
-    }
-    const newGold = Math.max(0, (charData.gold || 0) - gold);
-
-    await updateDoc(charRef, { gold: newGold, inventory: newInv });
+      const nextGold = Math.max(0, (Number(charData.gold) || 0) - gold);
+      tx.update(charRef, { gold: nextGold, inventory: nextInv });
+    });
 
     // Notification to player
     const strippedDesc = [
@@ -4423,6 +4677,7 @@ function npcAutoRow(i, trigger, reply) {
 //  RP CHAT (Deity)
 // ═══════════════════════════════════════════════════
 let _deityChatUnsub = null;
+let _dchatLocationPresenceExpiryInterval = null;
 let _deityChatLocation = "";
 let _deityLocationNpcs = [];
 
@@ -4556,7 +4811,9 @@ function _applyDchatBg(locationId) {
   }
 }
 
+let _deityChatViewVersion = 0;
 async function switchDeityChat(locationId) {
+  const viewVersion = ++_deityChatViewVersion;
   // Keep duel/trade context in sync with current chat location
   const tab = _deityChatTab === "general" ? "general" : "rp";
   if (window.updateDuelContext)  window.updateDuelContext(tab, locationId);
@@ -4572,6 +4829,7 @@ async function switchDeityChat(locationId) {
 
   if (_deityChatUnsub) { _deityChatUnsub(); _deityChatUnsub = null; }
   if (window._dchatPresenceUnsub) { window._dchatPresenceUnsub(); window._dchatPresenceUnsub = null; }
+  if (_dchatLocationPresenceExpiryInterval) { clearInterval(_dchatLocationPresenceExpiryInterval); _dchatLocationPresenceExpiryInterval = null; }
 
   // Load NPCs for "speak as" dropdown
   const asSel = document.getElementById("deity-chat-as");
@@ -4579,6 +4837,7 @@ async function switchDeityChat(locationId) {
     asSel.innerHTML = `<option value="self">Myself (${_deityChar?.name||"Deity"})</option>`;
     try {
       const npcSnap = await getDocs(collection(db, "npcs", locationId, "list"));
+      if (viewVersion !== _deityChatViewVersion) return;
       _deityLocationNpcs = npcSnap.docs.map(d => ({ id: d.id, ...d.data() }));
       _deityLocationNpcs.forEach(npc => {
         const o = document.createElement("option");
@@ -4586,39 +4845,51 @@ async function switchDeityChat(locationId) {
         o.textContent = `🧙 ${npc.name}`;
         asSel.appendChild(o);
       });
-    } catch(e) { _deityLocationNpcs = []; }
+    } catch(e) {
+      if (viewVersion !== _deityChatViewVersion) return;
+      _deityLocationNpcs = [];
+    }
   }
 
   // Live presence — who's currently in this location
   const bar  = document.getElementById("dchat-players-bar");
   const list = document.getElementById("dchat-players-list");
   if (bar && list) {
-    window._dchatPresenceUnsub = onSnapshot(
+    const presenceQuery = query(
       collection(db, "presence", locationId, "players"),
-      snap => {
-        // Filter stale docs in JS - no Firestore composite index needed
-        const cutoff = Date.now() - 30 * 60 * 1000;
-        const fresh = snap.docs.filter(d => {
+      where("lastSeen", ">=", new Date(Date.now() - 5 * 60 * 1000)),
+      orderBy("lastSeen", "desc"),
+      limit(100)
+    );
+    let latestPresenceSnap = null;
+    const renderPresence = () => {
+        if (!latestPresenceSnap) return;
+        const now = Date.now();
+        const fresh = latestPresenceSnap.docs.filter(d => {
           const ls = d.data().lastSeen;
-          if (!ls) return true;
-          const ms = ls.toMillis ? ls.toMillis() : new Date(ls).getTime();
-          return ms >= cutoff;
+          const ms = ls?.toMillis ? ls.toMillis() : new Date(ls).getTime();
+          return Number.isFinite(ms) && now - ms <= 5 * 60 * 1000;
         });
         if (!fresh.length) { bar.style.display = "none"; return; }
         bar.style.display = "flex";
         list.innerHTML = fresh.map(d => {
           const p = d.data();
-          const av = p.avatarUrl?.startsWith("http")
-            ? `<img src="${p.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%">`
-            : `<span style="font-size:0.9rem">${p.avatarUrl||"⚔️"}</span>`;
-          const chipName = (p.name||'?').replace(/'/g,"\'");
-          return `<div class="dchat-player-chip" onclick="window._openDchatPlayerPopup('${chipName}','${p.uid||''}')" title="${p.name||"?"} · ${p.rank||"Wanderer"} Lv.${p.level||1}" style="cursor:pointer">
+          const av = avatarHTML(p.avatarUrl);
+          const name = String(p.name || "?");
+          const uid = String(p.uid || d.id);
+          const encodedName = encodeURIComponent(name).replace(/'/g, "%27");
+          const encodedUid = encodeURIComponent(uid).replace(/'/g, "%27");
+          return `<div class="dchat-player-chip" onclick="window._openDchatPlayerPopup(decodeURIComponent('${encodedName}'),decodeURIComponent('${encodedUid}'))" title="${escapeHtml(name)} · ${escapeHtml(String(p.rank||"Wanderer"))} Lv.${Number(p.level)||1}" style="cursor:pointer">
             <div class="dchat-player-av">${av}</div>
-            <span class="dchat-player-name">${p.name||"?"}</span>
+            <span class="dchat-player-name">${escapeHtml(name)}</span>
           </div>`;
         }).join("");
-      }
-    );
+    };
+    window._dchatPresenceUnsub = onSnapshot(presenceQuery, snap => {
+      latestPresenceSnap = snap;
+      renderPresence();
+    });
+    _dchatLocationPresenceExpiryInterval = setInterval(renderPresence, 60_000);
   }
 
   // Listen to chat messages — incremental pattern preserves duel card DOM nodes
@@ -4635,12 +4906,10 @@ async function switchDeityChat(locationId) {
     const isMyNpc    = isNpc && (msg.deityUid === _uid || _deityLocationNpcs.some(n => n.id === msg.npcId));
     const isMe       = msg.uid === _uid || isMyNpc;
     const locColPath = `chats/${locationId}/messages`;
-    const av = msg.avatarUrl?.startsWith("http")
-      ? `<img src="${msg.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-      : `<span style="font-size:1rem">${msg.avatarUrl||"⚔️"}</span>`;
+    const av = avatarHTML(msg.avatarUrl);
 
     const replyQuoteHTML = msg.replyTo ? `
-      <div class="chat-msg-reply-quote" onclick="window._deityJumpToMsg('${msg.replyTo.id}')">
+      <div class="chat-msg-reply-quote" onclick="window._deityJumpToMsg(${chatJsArg(msg.replyTo.id)})">
         <div class="chat-msg-reply-quote-bar"></div>
         <div class="chat-msg-reply-quote-body">
           <div class="chat-msg-reply-quote-name">${escapeHtml(msg.replyTo.charName||'')}</div>
@@ -4672,8 +4941,8 @@ async function switchDeityChat(locationId) {
       const el = document.createElement('div');
       el.className = 'chat-msg duel-event-msg';
       el.dataset.msgId = docId;
-      const displayText = msg.richText || msg.text || '';
-      const icon = msg.duelEventIcon || '⚔️';
+      const displayText = formatChatText(String(msg.text || ''));
+      const icon = escapeHtml(String(msg.duelEventIcon || '⚔️'));
       el.innerHTML = `<div class="duel-event-bubble"><span class="duel-event-icon">${icon}</span><span class="duel-event-text">${displayText}</span><span class="duel-event-time">${time}</span></div>`;
       return el;
     }
@@ -4694,13 +4963,13 @@ async function switchDeityChat(locationId) {
     if (msg.isWorldEvent && msg.uid === 'system') {
       const isUnexpected = msg.eventType === 'unexpected';
       const el = document.createElement('div');
-      el.className = `chat-msg world-event-msg world-event-${msg.eventType || 'unexpected'}`;
+      el.className = `chat-msg world-event-msg world-event-${isUnexpected ? 'unexpected' : 'logical'}`;
       el.dataset.msgId = docId;
       el.innerHTML = `
         <div class="world-event-bubble">
           <div class="world-event-header">
             <span class="world-event-icon">${isUnexpected ? '⚡' : '📖'}</span>
-            <span class="world-event-label">[${msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT')}]</span>
+            <span class="world-event-label">[${escapeHtml(String(msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT')))}]</span>
             <span class="world-event-time">${time}</span>
           </div>
           <div class="world-event-text">${formatChatText(msg.text || '')}</div>
@@ -4719,8 +4988,8 @@ async function switchDeityChat(locationId) {
           ${replyQuoteHTML}
           <div class="chat-msg-text ${isNpc?"npc-bubble own-npc":"own-text"}">${formatChatText(msg.text||"")}</div>
           <div class="chat-msg-actions">
-            <button class="chat-action-btn" title="Edit" onclick="window._dchatStartEdit('${docId}','${locColPath}',this)">✏️</button>
-            <button class="chat-action-btn" title="Delete" onclick="window._dchatDeleteMsg('${docId}','${locColPath}')">🗑️</button>
+            <button class="chat-action-btn" title="Edit" onclick="window._dchatStartEdit(${chatJsArg(docId)},${chatJsArg(locColPath)},this)">✏️</button>
+            <button class="chat-action-btn" title="Delete" onclick="window._dchatDeleteMsg(${chatJsArg(docId)},${chatJsArg(locColPath)})">🗑️</button>
           </div>
           <div class="chat-msg-time own-time">${time}</div>
         </div>
@@ -4736,38 +5005,40 @@ async function switchDeityChat(locationId) {
         if (!isOpen) msgBody.classList.add("msg-hovered");
       }, { passive: true });
     } else if (isNpc) {
-      const npcSafeName = escapeHtml(msg.charName||'NPC');
-      const npcSafeText = escapeHtml(msg.text||'').replace(/'/g,"\\'");
+      const npcSafeName = escapeHtml(String(msg.charName||'NPC'));
+      const npcReplyName = encodeURIComponent(String(msg.charName||'NPC')).replace(/'/g, "%27");
+      const npcReplyText = encodeURIComponent(String(msg.text||'')).replace(/'/g, "%27");
       el.innerHTML = `
         <div class="chat-msg-avatar npc-avatar">${av}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
             <span class="chat-msg-name npc-name">🧙 ${npcSafeName}</span>
             ${msg.title ? `<span class="chat-msg-title npc-role">${escapeHtml(msg.title)}</span>` : ""}
-            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${msg.rank||"NPC"} · Lv.${msg.level||1}</span>
+            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${escapeHtml(String(msg.rank||"NPC"))} · Lv.${Number(msg.level)||1}</span>
             <span class="chat-msg-time">${time}</span>
           </div>
           ${replyQuoteHTML}
           <div class="chat-msg-text npc-bubble">${formatChatText(msg.text||"")}</div>
-          <button class="reply-btn" onclick="window._deityStartReply('${docId}','${npcSafeName}','${npcSafeText}')">↩ Reply</button>
+          <button class="reply-btn" onclick="window._deityStartReply(${chatJsArg(docId)},decodeURIComponent('${npcReplyName}'),decodeURIComponent('${npcReplyText}'))">↩ Reply</button>
         </div>`;
     } else {
-      const safeName    = escapeHtml(msg.charName||'');
-      const safeText    = escapeHtml(msg.text||'').replace(/'/g,"\\'");
-      const locSafeName = (msg.charName||'').replace(/'/g,"\'");
+      const safeName    = escapeHtml(String(msg.charName||''));
+      const safeText    = encodeURIComponent(String(msg.text||'')).replace(/'/g, "%27");
+      const locSafeName = encodeURIComponent(String(msg.charName||'')).replace(/'/g, "%27");
+      const locSafeUid = encodeURIComponent(String(msg.uid||'')).replace(/'/g, "%27");
       el.innerHTML = `
-        <div class="chat-msg-avatar" onclick="window._openDchatPlayerPopup('${locSafeName}','${msg.uid||''}')" style="cursor:pointer">${av}</div>
+        <div class="chat-msg-avatar" onclick="window._openDchatPlayerPopup(decodeURIComponent('${locSafeName}'),decodeURIComponent('${locSafeUid}'))" style="cursor:pointer">${av}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
-            <span class="chat-msg-name" onclick="window._openDchatPlayerPopup('${locSafeName}','${msg.uid||''}')" style="cursor:pointer">${safeName}</span>
+            <span class="chat-msg-name" onclick="window._openDchatPlayerPopup(decodeURIComponent('${locSafeName}'),decodeURIComponent('${locSafeUid}'))" style="cursor:pointer">${safeName}</span>
             ${msg.title ? `<span class="chat-msg-title">${escapeHtml(msg.title)}</span>` : ""}
-            <span class="chat-msg-rank">${msg.rank||"Wanderer"} · Lv.${msg.level||1}</span>
+            <span class="chat-msg-rank">${escapeHtml(String(msg.rank||"Wanderer"))} · Lv.${Number(msg.level)||1}</span>
             <span class="chat-msg-time">${time}</span>
           </div>
           ${replyQuoteHTML}
           <div class="chat-msg-text">${formatChatText(msg.text||"")}</div>
-          <button class="reply-btn" onclick="window._deityStartReply('${docId}','${safeName}','${safeText}')">↩ Reply</button>
-          <button class="chat-action-btn" title="Delete" style="margin-left:4px" onclick="window._dchatDeleteMsg('${docId}','${locColPath}')">🗑️</button>
+          <button class="reply-btn" onclick="window._deityStartReply(${chatJsArg(docId)},decodeURIComponent('${locSafeName}'),decodeURIComponent('${safeText}'))">↩ Reply</button>
+          <button class="chat-action-btn" title="Delete" style="margin-left:4px" onclick="window._dchatDeleteMsg(${chatJsArg(docId)},${chatJsArg(locColPath)})">🗑️</button>
         </div>`;
     }
     _attachDchatMsgHover(el);
@@ -4798,6 +5069,7 @@ async function switchDeityChat(locationId) {
     }
 
     // ── INCREMENTAL: only process changes — duel card DOM nodes are never destroyed ──
+    const followChat = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
     let didAppend = false;
     snap.docChanges().forEach(change => {
       if (change.type === 'added') {
@@ -4812,7 +5084,11 @@ async function switchDeityChat(locationId) {
           // Duel card wrappers: patch snapshot in-place — do NOT replace the node
           if (existing.classList.contains('duel-card-wrapper')) {
             const msg = change.doc.data();
-            if (msg.duelSnapshot) window.renderDuelCard?.(msg.duelSnapshot, msg.duelId, existing);
+            // Live cards already update through their own listener. Avoid
+            // replacing live turn controls with an older chat snapshot.
+            if (!msg.isLiveDuelCard && msg.duelSnapshot) {
+              window.renderDuelCard?.(msg.duelSnapshot, msg.duelId, existing, true);
+            }
           } else {
             const updated = _buildLocMsgEl(change.doc);
             if (updated) container.replaceChild(updated, existing);
@@ -4822,7 +5098,7 @@ async function switchDeityChat(locationId) {
         container.querySelector(`[data-msg-id="${change.doc.id}"]`)?.remove();
       }
     });
-    if (didAppend) requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (didAppend && followChat) requestAnimationFrame(() => requestAnimationFrame(() => {
       container.scrollTop = container.scrollHeight;
     }));
   });
@@ -4932,8 +5208,10 @@ window._sendDeityChat = sendDeityChat;
 // ── Deity chat tab state ─────────────────────────────────────
 let _deityChatTab = "location"; // "location" | "general"
 let _deityChatGeneralUnsub = null;
+let _dchatGeneralPresenceExpiryInterval = null;
 
 window._switchDeityChatTab = function(tab) {
+  ++_deityChatViewVersion;
   _deityChatTab = tab;
   // Keep duel/trade context in sync with current tab
   const locId = _deityChatLocation || "";
@@ -4959,12 +5237,15 @@ window._switchDeityChatTab = function(tab) {
     // Stop location listener
     if (_deityChatUnsub) { _deityChatUnsub(); _deityChatUnsub = null; }
     if (window._dchatPresenceUnsub) { window._dchatPresenceUnsub(); window._dchatPresenceUnsub = null; }
+    if (_dchatLocationPresenceExpiryInterval) { clearInterval(_dchatLocationPresenceExpiryInterval); _dchatLocationPresenceExpiryInterval = null; }
     // Clear background
     if (container) container.style.backgroundImage = "";
     _startGeneralChatListener();
   } else {
     // Stop general listener
     if (_deityChatGeneralUnsub) { _deityChatGeneralUnsub(); _deityChatGeneralUnsub = null; }
+    if (_dchatGeneralPresenceUnsub) { _dchatGeneralPresenceUnsub(); _dchatGeneralPresenceUnsub = null; }
+    if (_dchatGeneralPresenceExpiryInterval) { clearInterval(_dchatGeneralPresenceExpiryInterval); _dchatGeneralPresenceExpiryInterval = null; }
     // Clear general chat background
     const win = document.querySelector(".dchat-window");
     if (win) win.style.backgroundImage = "";
@@ -4979,8 +5260,10 @@ window._switchDeityChatTab = function(tab) {
 
 // ── General chat NPC identity cache ──────────────────────────────────────────
 let _dchatGeneralNpcs = [];
+let _dchatGeneralPresenceUnsub = null;
 
 async function _loadGeneralNpcs() {
+  const viewVersion = _deityChatViewVersion;
   const sel = document.getElementById("deity-general-as");
   if (!sel) return;
   sel.innerHTML = `<option value="self">Myself (${_deityChar?.name || "Deity"})</option>`;
@@ -4988,6 +5271,7 @@ async function _loadGeneralNpcs() {
   try {
     // Read directly from npcs/global/list — no collectionGroup needed
     const snap = await getDocs(collection(db, "npcs", "global", "list"));
+    if (viewVersion !== _deityChatViewVersion) return;
     snap.forEach(d => {
       const npc = { id: d.id, ...d.data() };
       _dchatGeneralNpcs.push(npc);
@@ -5030,12 +5314,10 @@ function _startGeneralChatListener() {
     const isMyNpc   = isNpc && msg.deityUid === _uid;
     const isMe      = msg.uid === _uid || isMyNpc;
     const gcColPath = `general-chat/global/messages`;
-    const av = msg.avatarUrl?.startsWith("http")
-      ? `<img src="${msg.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-      : `<span style="font-size:1rem">${msg.avatarUrl || "⚔️"}</span>`;
+    const av = avatarHTML(msg.avatarUrl);
 
     const replyQuoteHTML = msg.replyTo ? `
-      <div class="chat-msg-reply-quote" onclick="window._deityJumpToMsg('${msg.replyTo.id}')">
+      <div class="chat-msg-reply-quote" onclick="window._deityJumpToMsg(${chatJsArg(msg.replyTo.id)})">
         <div class="chat-msg-reply-quote-bar"></div>
         <div class="chat-msg-reply-quote-body">
           <div class="chat-msg-reply-quote-name">${escapeHtml(msg.replyTo.charName||'')}</div>
@@ -5067,8 +5349,8 @@ function _startGeneralChatListener() {
       const el = document.createElement('div');
       el.className = 'chat-msg duel-event-msg';
       el.dataset.msgId = docId;
-      const displayText = msg.richText || msg.text || '';
-      const icon = msg.duelEventIcon || '⚔️';
+      const displayText = formatChatText(String(msg.text || ''));
+      const icon = escapeHtml(String(msg.duelEventIcon || '⚔️'));
       el.innerHTML = `<div class="duel-event-bubble"><span class="duel-event-icon">${icon}</span><span class="duel-event-text">${displayText}</span><span class="duel-event-time">${time}</span></div>`;
       return el;
     }
@@ -5089,13 +5371,13 @@ function _startGeneralChatListener() {
     if (msg.isWorldEvent && msg.uid === 'system') {
       const isUnexpected = msg.eventType === 'unexpected';
       const el = document.createElement('div');
-      el.className = `chat-msg world-event-msg world-event-${msg.eventType || 'unexpected'}`;
+      el.className = `chat-msg world-event-msg world-event-${isUnexpected ? 'unexpected' : 'logical'}`;
       el.dataset.msgId = docId;
       el.innerHTML = `
         <div class="world-event-bubble">
           <div class="world-event-header">
             <span class="world-event-icon">${isUnexpected ? '⚡' : '📖'}</span>
-            <span class="world-event-label">[${msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT')}]</span>
+            <span class="world-event-label">[${escapeHtml(String(msg.eventLabel || (isUnexpected ? 'UNEXPECTED DEVELOPMENT' : 'LOGICAL DEVELOPMENT')))}]</span>
             <span class="world-event-time">${time}</span>
           </div>
           <div class="world-event-text">${formatChatText(msg.text || '')}</div>
@@ -5114,8 +5396,8 @@ function _startGeneralChatListener() {
           ${replyQuoteHTML}
           <div class="chat-msg-text ${isNpc ? "npc-bubble own-npc" : "own-text"}">${formatChatText(msg.text || "")}</div>
           <div class="chat-msg-actions">
-            <button class="chat-action-btn" title="Edit" onclick="window._dchatStartEdit('${docId}','${gcColPath}',this)">✏️</button>
-            <button class="chat-action-btn" title="Delete" onclick="window._dchatDeleteMsg('${docId}','${gcColPath}')">🗑️</button>
+            <button class="chat-action-btn" title="Edit" onclick="window._dchatStartEdit(${chatJsArg(docId)},${chatJsArg(gcColPath)},this)">✏️</button>
+            <button class="chat-action-btn" title="Delete" onclick="window._dchatDeleteMsg(${chatJsArg(docId)},${chatJsArg(gcColPath)})">🗑️</button>
           </div>
           <div class="chat-msg-time own-time">${time}</div>
         </div>
@@ -5131,40 +5413,42 @@ function _startGeneralChatListener() {
         if (!isOpen) msgBody.classList.add("msg-hovered");
       }, { passive: true });
     } else if (isNpc) {
-      const npcSafeName = escapeHtml(msg.charName||'NPC');
-      const npcSafeText = escapeHtml(msg.text||'').replace(/'/g,"\\'");
+      const npcSafeName = escapeHtml(String(msg.charName||'NPC'));
+      const npcReplyName = encodeURIComponent(String(msg.charName||'NPC')).replace(/'/g, "%27");
+      const npcReplyText = encodeURIComponent(String(msg.text||'')).replace(/'/g, "%27");
       el.innerHTML = `
         <div class="chat-msg-avatar npc-avatar">${av}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
             <span class="chat-msg-name npc-name">🧙 ${npcSafeName}</span>
             ${msg.title ? `<span class="chat-msg-title npc-role">${escapeHtml(msg.title)}</span>` : ""}
-            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${msg.rank||"NPC"} · Lv.${msg.level||1}</span>
+            <span class="chat-msg-rank" style="color:var(--gold-dim);font-size:0.7rem">${escapeHtml(String(msg.rank||"NPC"))} · Lv.${Number(msg.level)||1}</span>
             <span class="chat-msg-time">${time}</span>
           </div>
           <div class="chat-msg-location">📍 ${escapeHtml(msg.location||"General")}</div>
           ${replyQuoteHTML}
           <div class="chat-msg-text npc-bubble">${formatChatText(msg.text||"")}</div>
-          <button class="reply-btn" onclick="window._deityStartReply('${docId}','${npcSafeName}','${npcSafeText}')">↩ Reply</button>
+          <button class="reply-btn" onclick="window._deityStartReply(${chatJsArg(docId)},decodeURIComponent('${npcReplyName}'),decodeURIComponent('${npcReplyText}'))">↩ Reply</button>
         </div>`;
     } else {
-      const safeName   = escapeHtml(msg.charName||'');
-      const safeText   = escapeHtml(msg.text||'').replace(/'/g,"\\'");
-      const gcSafeName = (msg.charName||'').replace(/'/g,"\'");
+      const safeName   = escapeHtml(String(msg.charName||''));
+      const safeText   = encodeURIComponent(String(msg.text||'')).replace(/'/g, "%27");
+      const gcSafeName = encodeURIComponent(String(msg.charName||'')).replace(/'/g, "%27");
+      const gcSafeUid = encodeURIComponent(String(msg.uid||'')).replace(/'/g, "%27");
       el.innerHTML = `
-        <div class="chat-msg-avatar" onclick="window._openDchatPlayerPopup('${gcSafeName}','${msg.uid||''}')" style="cursor:pointer">${av}</div>
+        <div class="chat-msg-avatar" onclick="window._openDchatPlayerPopup(decodeURIComponent('${gcSafeName}'),decodeURIComponent('${gcSafeUid}'))" style="cursor:pointer">${av}</div>
         <div class="chat-msg-body">
           <div class="chat-msg-header">
-            <span class="chat-msg-name" onclick="window._openDchatPlayerPopup('${gcSafeName}','${msg.uid||''}')" style="cursor:pointer">${safeName}</span>
+            <span class="chat-msg-name" onclick="window._openDchatPlayerPopup(decodeURIComponent('${gcSafeName}'),decodeURIComponent('${gcSafeUid}'))" style="cursor:pointer">${safeName}</span>
             ${msg.title ? `<span class="chat-msg-title">${escapeHtml(msg.title)}</span>` : ""}
-            <span class="chat-msg-rank">${msg.rank||"Wanderer"} · Lv.${msg.level||1}</span>
+            <span class="chat-msg-rank">${escapeHtml(String(msg.rank||"Wanderer"))} · Lv.${Number(msg.level)||1}</span>
             <span class="chat-msg-time">${time}</span>
           </div>
           <div class="chat-msg-location">📍 ${escapeHtml(msg.location||"")}</div>
           ${replyQuoteHTML}
           <div class="chat-msg-text">${formatChatText(msg.text || "")}</div>
-          <button class="reply-btn" onclick="window._deityStartReply('${docId}','${safeName}','${safeText}')">↩ Reply</button>
-          <button class="chat-action-btn" title="Delete" style="margin-left:4px" onclick="window._dchatDeleteMsg('${docId}','${gcColPath}')">🗑️</button>
+          <button class="reply-btn" onclick="window._deityStartReply(${chatJsArg(docId)},decodeURIComponent('${gcSafeName}'),decodeURIComponent('${safeText}'))">↩ Reply</button>
+          <button class="chat-action-btn" title="Delete" style="margin-left:4px" onclick="window._dchatDeleteMsg(${chatJsArg(docId)},${chatJsArg(gcColPath)})">🗑️</button>
         </div>`;
     }
     _attachDchatMsgHover(el);
@@ -5195,6 +5479,7 @@ function _startGeneralChatListener() {
     }
 
     // ── INCREMENTAL: only process changes ─────────────────────────────────
+    const followChat = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
     let didAppend = false;
     snap.docChanges().forEach(change => {
       if (change.type === 'added') {
@@ -5208,7 +5493,9 @@ function _startGeneralChatListener() {
         if (existing) {
           if (existing.classList.contains('duel-card-wrapper')) {
             const msg = change.doc.data();
-            if (msg.duelSnapshot) window.renderDuelCard?.(msg.duelSnapshot, msg.duelId, existing);
+            if (!msg.isLiveDuelCard && msg.duelSnapshot) {
+              window.renderDuelCard?.(msg.duelSnapshot, msg.duelId, existing, true);
+            }
           } else {
             const updated = _buildGenMsgEl(change.doc);
             if (updated) container.replaceChild(updated, existing);
@@ -5218,7 +5505,7 @@ function _startGeneralChatListener() {
         container.querySelector(`[data-msg-id="${change.doc.id}"]`)?.remove();
       }
     });
-    if (didAppend) requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (didAppend && followChat) requestAnimationFrame(() => requestAnimationFrame(() => {
       container.scrollTop = container.scrollHeight;
     }));
   });
@@ -5633,7 +5920,12 @@ function formatTime(date) {
 }
 
 function escapeHtml(str) {
-  return str.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  return String(str ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+// Encode untrusted values as a quoted JavaScript string inside inline handlers.
+function chatJsArg(value) {
+  return escapeHtml(JSON.stringify(String(value ?? "")));
 }
 
 // ── @mention highlighter (mirrors player dashboard) ──────────────────────────
@@ -5807,53 +6099,57 @@ window._toggleDchatPlayersBar = function() {
   document.getElementById('dchat-players-bar')?.classList.toggle('collapsed');
 };
 
-// ── Load all active players for the general tab bar ───────────────────────
-async function _dchatLoadAllPlayers() {
+// ── Listen to active general-chat players ─────────────────────────────────
+function _dchatLoadAllPlayers() {
   const bar  = document.getElementById('dchat-players-bar');
   const list = document.getElementById('dchat-players-list');
   if (!bar || !list) return;
+  if (_dchatGeneralPresenceUnsub) { _dchatGeneralPresenceUnsub(); _dchatGeneralPresenceUnsub = null; }
 
   list.innerHTML = '<span style="font-size:0.72rem;color:var(--text-dim);font-style:italic">Loading…</span>';
   bar.style.display = 'flex';
 
-  try {
-    const cutoff = Date.now() - 30 * 60 * 1000; // 30-min presence window
-    // Fetch all presence subcollections via characters collection instead
-    const charsSnap = await getDocs(
-      query(collection(db, 'characters'), limit(80))
-    );
-    const players = [];
-    charsSnap.forEach(d => {
-      const p = d.data();
-      // Skip deities
-      if (p.role === 'deity') return;
-      // Use lastSeen from character doc if available
-      const ls = p.lastSeen;
-      if (ls) {
-        const ms = ls.toMillis ? ls.toMillis() : new Date(ls).getTime();
-        if (ms < cutoff) return;
-      }
-      players.push({ uid: d.id, ...p });
-    });
-
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
+  const presenceQuery = query(
+    collection(db, 'presence', 'general', 'players'),
+    where('lastSeen', '>=', fiveMinAgo),
+    orderBy('lastSeen', 'desc'),
+    limit(100)
+  );
+  let latestPresenceSnap = null;
+  const renderPresence = () => {
+    if (!latestPresenceSnap) return;
+    const now = Date.now();
+    const players = latestPresenceSnap.docs
+      .map(d => ({ uid: d.id, ...d.data() }))
+      .filter(p => {
+        const ms = p.lastSeen?.toMillis ? p.lastSeen.toMillis() : new Date(p.lastSeen).getTime();
+        return Number.isFinite(ms) && now - ms <= 5 * 60 * 1000;
+      });
     if (!players.length) {
       list.innerHTML = '<span style="font-size:0.72rem;color:var(--text-dim);font-style:italic">No active players</span>';
       return;
     }
 
     list.innerHTML = players.map(p => {
-      const av = p.avatarUrl?.startsWith('http')
-        ? `<img src="${p.avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%">`
-        : `<span style="font-size:0.85rem">${p.avatarUrl || '⚔️'}</span>`;
-      const chipName = (p.name || '?').replace(/'/g, "\\'");
-      return `<div class="dchat-player-chip" onclick="window._openDchatPlayerPopup('${chipName}','${p.uid||''}')"
-        title="${p.name||'?'} · ${p.rank||'Wanderer'} Lv.${p.level||1}" style="cursor:pointer">
+      const av = avatarHTML(p.avatarUrl);
+      const name = String(p.name || "?");
+      const uid = String(p.uid || "");
+      const encodedName = encodeURIComponent(name).replace(/'/g, "%27");
+      const encodedUid = encodeURIComponent(uid).replace(/'/g, "%27");
+      return `<div class="dchat-player-chip" onclick="window._openDchatPlayerPopup(decodeURIComponent('${encodedName}'),decodeURIComponent('${encodedUid}'))"
+        title="${escapeHtml(name)} · ${escapeHtml(String(p.rank||'Wanderer'))} Lv.${Number(p.level)||1}" style="cursor:pointer">
         <div class="dchat-player-av">${av}</div>
-        <span class="dchat-player-name">${p.name||'?'}</span>
+        <span class="dchat-player-name">${escapeHtml(name)}</span>
       </div>`;
     }).join('');
-  } catch(e) {
+  };
+  _dchatGeneralPresenceUnsub = onSnapshot(presenceQuery, snap => {
+    latestPresenceSnap = snap;
+    renderPresence();
+  }, e => {
     console.warn('[_dchatLoadAllPlayers]', e);
     list.innerHTML = '<span style="font-size:0.72rem;color:var(--text-dim);font-style:italic">Could not load players</span>';
-  }
+  });
+  _dchatGeneralPresenceExpiryInterval = setInterval(renderPresence, 60_000);
 }

@@ -1,8 +1,8 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolveTurn, characterLocationId, duelContextError } = require("../chatDuels");
-const duelSkills = require("../duelSkills");
+const { resolveTurn, characterLocationId, duelContextError, unlockedDuelSkills, resolveDuelStance } = require("../chatDuels");
+const { BATTLE_SKILLS } = require("../battleSkills");
 
 function activeDuel() {
   const fighter = (uid, name, charClass) => ({ uid, name, charClass, rank:"Follower", level:5, maxHp:500, maxMana:100, str:30, int:15, def:20, dex:15, race:"", companionName:"", companionLevel:1 });
@@ -56,6 +56,22 @@ test("server duel resolver applies only the active player's allowed skill", () =
   assert.throws(() => resolveTurn(duel, "a", "skill", "Fortify"), { code:"permission-denied" });
 });
 
+test("server duel resolver rejects advanced skills forged into a low-rank stance", () => {
+  const duel = activeDuel();
+  duel.challengerData.rank = "Wanderer";
+  duel.challengerSkills = ["Titan Breaker"];
+  assert.equal(unlockedDuelSkills(duel.challengerData).has("Titan Breaker"), false);
+  assert.throws(() => resolveTurn(duel, "a", "skill", "Titan Breaker"), { code:"permission-denied" });
+});
+
+test("server duel stance keeps configured skills that the player's class and rank unlock", () => {
+  const stance = resolveDuelStance({ charClass:"Warrior", rank:"Wanderer", stances:[
+    { name:"Forged", skills:["Cleave", "Titan Breaker", "Arcane Bolt"] },
+  ] }, 0);
+  assert.equal(stance.name, "Forged");
+  assert.deepEqual(stance.skills, ["Cleave"]);
+});
+
 test("server duel resolver makes defense and turn advancement authoritative", () => {
   const duel = activeDuel();
   duel.challengerHp = 100;
@@ -66,8 +82,10 @@ test("server duel resolver makes defense and turn advancement authoritative", ()
 });
 
 test("every registered chat duel skill resolves on the server", () => {
-  for (const name of Object.keys(duelSkills)) {
+  for (const [charClass, names] of Object.entries(BATTLE_SKILLS)) for (const name of names) {
     const duel = activeDuel();
+    duel.challengerData.charClass = charClass;
+    duel.challengerData.rank = "Myth";
     duel.challengerSkills = [name];
     duel.challengerMana = 1000;
     const resolved = resolveTurn(duel, "a", "skill", name);
@@ -94,6 +112,7 @@ test("server resolver carries stun, poison, and skill-lock effects across turns"
   assert.equal(tick.targetHp, before - 75);
 
   const locked = activeDuel();
+  locked.challengerData.charClass = "Guardian";
   locked.challengerSkills = ["Taunting Roar"];
   const lock = resolveTurn(locked, "a", "skill", "Taunting Roar");
   assert.equal(lock.targetState.skillLocked, true);

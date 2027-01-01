@@ -2,11 +2,12 @@
 //  FORGE OF LEGENDS — server-side game actions
 //  functions/gameActions.js
 //
-//  ONE callable (gameAction in index.js) for gold / inventory / location writes that
+//  ONE callable (gameAction in index.js) for gold / inventory / location / party writes that
 //  used to be done straight from the browser. Identity is request.auth.uid, never the
 //  request body. Every action reads the FRESH server doc inside a transaction.
 //
-//  Actions: fee, changeName, partyCreate, die, travelStart, travelArrive, pvpSettle,
+//  Actions: fee, changeName, partyCreate, partyJoin, partyLeave, partyKick,
+//           die, travelStart, travelArrive,
 //           houseDice, pubLeave, pubCancel (pub games), dhStart, dhLeave, dhAct, dhAdvance (Devil's Hand)
 //
 //  PUB MONEY LEDGER: pubEscrow/{gameId} is written ONLY by the server (index.js
@@ -19,9 +20,12 @@
 // ═══════════════════════════════════════════════════════════════
 "use strict";
 
-const { createDhHandlers } = require("./devilsHand");
+const { createDhHandlers, debtAfterRefund } = require("./devilsHand");
 const { createDailyQuestProgress } = require("./dailyQuestProgress");
 const { resolveTravelRoute } = require("./travelRoutes");
+const { createPartyMembershipHandlers } = require("./partyMembership");
+const { createPassiveRegenAction } = require("./passiveRegen");
+const { isSafeGoldStake } = require("./pubGameGuards");
 
 const FEES = { soloRaid: 20000, flee: 10 };      // flee is clamped at 0, soloRaid must be affordable
 const PARTY_FEE = 5000;
@@ -29,7 +33,6 @@ const NAME_CHANGE_COST = 100;                    // first change is free
 const NAME_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const DEATH_RESPAWN_MS = 5 * 60 * 60 * 1000;
 const EXPLORE_EVENT_CHANCE = 0.30;
-const MAX_WAGER = 1000000000;
 const HOUSE_MULTIPLIER = 5;
 const PUB_OPEN_EXPIRY_MS = 170 * 1000;   // client cancels an unjoined table after 3 min
 const PUB_STALE_MS = 110 * 1000;         // client watchdog is 2 min of no activity
@@ -90,6 +93,7 @@ function pickIndex(weights, rng) {
 
 function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Math.random, now = () => Date.now() }) {
   const bumpDailyProgress = createDailyQuestProgress({ db });
+  const regenerate = createPassiveRegenAction({ db, HttpsError, now });
   const charRef = (uid) => db.collection("characters").doc(uid);
   const fail = (code, msg) => new HttpsError(code, msg);
   const gold = (c) => Math.max(0, Math.floor(Number(c?.gold) || 0));
@@ -237,58 +241,28 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
     });
   }
 
-  // ── pvpSettle: move the wager, exactly once per match ────────────────────
-  //  Either duelist may call it (so a crashed winner doesn't strand the gold).
-  //  Needs status 'complete', a winner who is a participant, and wager > 0.
-  //  The firestore rules make `wager` immutable and require the target to accept.
-  async function pvpSettle(uid, d) {
-    const matchId = String(d.matchId || "");
-    if (!matchId || matchId.includes("/")) throw fail("invalid-argument", "Bad match id.");
-    const matchRef = db.collection("pvpChallenges").doc(matchId);
-    const doneRef = db.collection("pvpSettlements").doc(matchId);
-    return db.runTransaction(async (tx) => {
-      const [mSnap, dSnap] = await Promise.all([tx.get(matchRef), tx.get(doneRef)]);
-      if (!mSnap.exists) throw fail("not-found", "Match not found.");
-      const m = mSnap.data();
-      const parts = Array.isArray(m.participants) ? m.participants : [];
-      if (!parts.includes(uid)) throw fail("permission-denied", "You are not in this match.");
-      if (dSnap.exists) return { already: true, amount: dSnap.data().amount, winnerId: dSnap.data().winnerId };
-      const wager = Math.floor(Number(m.wager) || 0);
-      if (m.status !== "complete" || wager <= 0 || wager > MAX_WAGER) return { amount: 0, noWager: true };
-      if (!m.winnerId || !parts.includes(m.winnerId)) throw fail("failed-precondition", "No valid winner recorded.");
-      const loserId = parts.find((p) => p !== m.winnerId);
-      if (!loserId) throw fail("failed-precondition", "No opponent recorded.");
-      const [wSnap, lSnap] = await Promise.all([tx.get(charRef(m.winnerId)), tx.get(charRef(loserId))]);
-      if (!wSnap.exists || !lSnap.exists) throw fail("not-found", "Character missing.");
-      const amount = Math.min(wager, gold(lSnap.data()));
-      if (amount > 0) {
-        tx.update(charRef(loserId), { gold: gold(lSnap.data()) - amount });
-        tx.update(charRef(m.winnerId), { gold: gold(wSnap.data()) + amount });
-      }
-      tx.set(doneRef, { matchId, winnerId: m.winnerId, loserId, amount, wager, at: now() });
-      return { amount, winnerId: m.winnerId, loserId };
-    });
-  }
-
   // ═══════════════════ PUB GAMES ═══════════════════
   const escrowRef = (id) => db.collection("pubEscrow").doc(id);
   const tsMs = (t) => (t?.toDate ? t.toDate().getTime() : (t ? new Date(t).getTime() : 0));
 
   // houseDice: Tavern "against Rowan" — server rolls both dice and settles in one write.
   async function houseDice(uid, d) {
-    const bet = Math.floor(Number(d.bet));
-    const pick = Math.floor(Number(d.pick));
-    if (!(bet >= 1) || !Number.isFinite(bet)) throw fail("invalid-argument", "Enter a valid bet.");
-    if (!(pick >= 1 && pick <= 6)) throw fail("invalid-argument", "Pick a face from 1 to 6.");
+    const bet = d.bet;
+    const pick = d.pick;
+    if (!isSafeGoldStake(bet, HOUSE_MULTIPLIER)) throw fail("invalid-argument", "Enter a whole-number bet within the supported gold range.");
+    if (!Number.isInteger(pick) || !(pick >= 1 && pick <= 6)) throw fail("invalid-argument", "Pick a face from 1 to 6.");
     return withChar(uid, (tx, c, ref) => {
       const g = gold(c);
+      if (!Number.isSafeInteger(g)) throw fail("failed-precondition", "Your gold balance is outside the supported range.");
       if (g < bet) throw fail("failed-precondition", `Not enough gold. You have ${g}.`);
       const playerRoll = Math.floor(rng() * 6) + 1;
       const houseRoll = Math.floor(rng() * 6) + 1;
       const won = playerRoll === pick;
       const net = won ? bet * HOUSE_MULTIPLIER - bet : -bet;
-      tx.update(ref, { gold: g + net });
-      return { playerRoll, houseRoll, won, prize: bet * HOUSE_MULTIPLIER, gold: g + net };
+      const nextGold = g + net;
+      if (!Number.isSafeInteger(nextGold)) throw fail("failed-precondition", "This wager would exceed the supported gold range.");
+      tx.update(ref, { gold: nextGold });
+      return { playerRoll, houseRoll, won, prize: bet * HOUSE_MULTIPLIER, gold: nextGold };
     });
   }
 
@@ -345,10 +319,16 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
         throw fail("failed-precondition", "This table is still active.");
       }
       const refunds = e.kind === "dh" ? { ...(e.contributions || {}) } : { ...(e.stakes || {}) };
+      const loanRefunds = e.kind === "dh" ? (e.loans || {}) : {};
       const uids = Object.keys(refunds).filter((u) => Number(refunds[u]) > 0);
       const snaps = await Promise.all(uids.map((u) => tx.get(charRef(u))));
       snaps.forEach((s2, i) => {
-        if (s2.exists) tx.update(charRef(uids[i]), { gold: gold(s2.data()) + Math.floor(Number(refunds[uids[i]])) });
+        if (s2.exists) {
+          const refund = Math.floor(Number(refunds[uids[i]]));
+          const update = { gold: gold(s2.data()) + refund };
+          if (e.kind === "dh") Object.assign(update, debtAfterRefund(s2.data(), loanRefunds[uids[i]]));
+          tx.update(charRef(uids[i]), update);
+        }
       });
       tx.delete(gameRef); tx.delete(escrowRef(gameId));
       return { refunded: uids.length, mine: Math.floor(Number(refunds[uid]) || 0) };
@@ -357,8 +337,10 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
 
   // Devil's Hand is run entirely by the server (functions/devilsHand.js)
   const dh = createDhHandlers({ db, FieldValue, HttpsError, rng, now });
+  const partyMembership = createPartyMembershipHandlers({ db, HttpsError });
   const ACTIONS = {
-    fee, changeName, partyCreate, die, travelStart, travelArrive, pvpSettle, houseDice, pubLeave, pubCancel,
+    fee, changeName, partyCreate, die, regenerate, travelStart, travelArrive, houseDice, pubLeave, pubCancel,
+    partyJoin: partyMembership.join, partyLeave: partyMembership.leave, partyKick: partyMembership.kick,
     dhStart: dh.start, dhLeave: dh.leave, dhAct: dh.act, dhAdvance: dh.advance,
   };
   async function handle(uid, data) {

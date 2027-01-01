@@ -49,3 +49,28 @@ test("incomplete ascension leaves the character unchanged", async () => {
   assert.deepEqual(f.read(), initial);
   assert.equal(f.writes(), 0);
 });
+
+test("a faction member can mark an assigned leave task complete once", async () => {
+  const f = fixture({
+    faction: "The Iron Covenant",
+    factionLeaveInfo: { task: "Deliver 3 iron ingots", taskCompleted: false, assignedBy: "Faction Leader" },
+  });
+  const result = await f.handlers.handle("player", { action: "completeFactionLeaveTask" });
+  assert.equal(result.success, true);
+  assert.equal(f.read().factionLeaveInfo.taskCompleted, true);
+  assert.equal(typeof f.read().factionLeaveInfo.taskCompletedAt, "number");
+  assert.equal(f.writes(), 1);
+});
+
+test("a faction member cannot complete a missing or already completed leave task", async () => {
+  const missing = fixture({ faction: "The Iron Covenant" });
+  await assert.rejects(missing.handlers.handle("player", { action: "completeFactionLeaveTask" }), /no active faction task/);
+  assert.equal(missing.writes(), 0);
+
+  const completed = fixture({
+    faction: "The Iron Covenant",
+    factionLeaveInfo: { task: "Deliver 3 iron ingots", taskCompleted: true },
+  });
+  await assert.rejects(completed.handlers.handle("player", { action: "completeFactionLeaveTask" }), /already marked complete/);
+  assert.equal(completed.writes(), 0);
+});

@@ -122,10 +122,14 @@ async function main() {
     for (const tab of ["general", "rp"]) {
       await command("A", "startDuel", { tab, location: tab === "general" ? "global" : "test-town" });
       const duel = await findDuel(), id = duel.id;
+      assert.ok((await duel.ref.get()).data().messageId, "server-owned duel must retain its live chat card id");
       await checkCard("A", id); await checkCard("B", id);
       assert.equal(await command("A", "tamperDuel", { id }), true, "direct player writes to a server-owned duel must be rejected");
       await command("B", "acceptDuel", { id });
       let state = (await duel.ref.get()).data();
+      const messagesPath = tab === "general" ? "general-chat/global/messages" : "chats/test-town/messages";
+      const duelCards = await db.collection(messagesPath).where("duelId", "==", id).where("isDuelCard", "==", true).get();
+      assert.equal(duelCards.size, 1, "accept should reuse the initial live card instead of posting a duplicate");
       assert.equal(state.currentTurnUid, users.A.uid, JSON.stringify(state));
       assert.equal(state.targetState?.stunned, undefined, JSON.stringify(state));
       await command("A", "turn", { id, action: "skill", skill: "Battle Cry" });
@@ -139,6 +143,7 @@ async function main() {
       await command("B", "turn", { id, action: "defend" });
       await command("A", "forfeit", { id });
       assert.equal((await duel.ref.get()).data().status, "complete");
+      assert.equal((await duelCards.docs[0].ref.get()).data().isLiveDuelCard, false, "completed duel card must stop its live listener");
       console.log("PASS two-browser " + tab + " duel, skills, melee, defense, forfeit");
     }
     for (const tab of ["general", "rp"]) {
