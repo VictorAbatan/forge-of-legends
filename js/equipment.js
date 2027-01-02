@@ -17,6 +17,7 @@ window.unequipSlot = async function(type) {
       window._charData.equipment[type + 'Iid'] = _res.equipment[type + 'Iid'];
     }
     renderEquipPanel(window._charData || {});
+    window.FOLMotion?.play(document.querySelector(`.equip-slot-card[data-slot="${type}"]`) || document.getElementById('panel-character'), 'confirm', `unequip:${type}:${Date.now()}`);
     populateDashboard(window._charData);
     showToast(type === 'weapon' ? 'Weapon unequipped.' : 'Armor unequipped.', 'info');
   } catch(e) {
@@ -25,6 +26,8 @@ window.unequipSlot = async function(type) {
 };
 window.openEquipModal = function(type) {
   const modal = document.getElementById('equip-modal');
+  // Keep the fixed overlay outside animated/overflow-clipped dashboard panels.
+  if (modal && modal.parentElement !== document.body) document.body.appendChild(modal);
   const list = document.getElementById('equip-modal-list');
   const title = document.getElementById('equip-modal-title');
   const btn = document.getElementById('btn-equip-confirm');
@@ -89,7 +92,8 @@ window.openEquipModal = function(type) {
   if (filtered.length === 0) {
     list.innerHTML = `<div style="color:var(--text-dim);font-size:0.95rem;padding:18px 0;text-align:center">No ${type === 'weapon' ? 'weapons' : 'armor'} available in inventory.</div>`;
     btn.disabled = true;
-    return modal.style.display = 'block';
+    modal.style.display = 'flex';
+    return;
   }
   list.innerHTML = filtered.map((item, idx) => {
     const baseName     = (item.name || '').replace(/\s*\+\d+$/, '');
@@ -138,6 +142,7 @@ window.openEquipModal = function(type) {
       }
       renderEquipPanel(window._charData || {});
       populateDashboard(window._charData);
+      window.FOLMotion?.play(document.querySelector(`.equip-slot-card[data-slot="${type}"]`) || document.getElementById('panel-character'), 'confirm', `equip:${type}:${selected.iid || selected.name}:${Date.now()}`);
       window.closeEquipModal();
       const enchantLevel = selected.enchantLevel || 0;
       const displayName = enchantLevel ? `${storeName} +${enchantLevel}` : storeName;
@@ -148,7 +153,7 @@ window.openEquipModal = function(type) {
     }
   };
 
-  modal.style.display = 'block';
+  modal.style.display = 'flex';
   // Trap focus for accessibility
   setTimeout(() => { list.children[0]?.focus(); }, 100);
 };

@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<link rel="icon" type="image/svg+xml" href="../assets/forge-favicon.svg"/>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>Enter the World — Forge of Legends</title>
@@ -133,14 +134,6 @@
           <button type="button" class="forgot-link" onclick="showForgotPassword()">Forgot password?</button>
         </div>
         <div class="form-error" id="login-error"></div>
-        <div class="verify-notice" id="verify-notice" style="display:none">
-          <div class="verify-notice-icon">✉️</div>
-          <div class="verify-notice-text">
-            <strong>Check your inbox first.</strong><br/>
-            Click the verification link in your email, then reload and log in.
-          </div>
-          <button type="button" class="verify-notice-resend" onclick="resendVerification()">Resend email</button>
-        </div>
         <div class="auth-divider"><span>or</span></div>
         <button class="auth-google-btn" type="button" onclick="handleGoogleAuth('login')"><span aria-hidden="true">G</span>Sign in with Google</button>
         <button class="btn-primary" type="submit" id="login-btn">ENTER THE WORLD</button>
@@ -296,9 +289,7 @@
     signInWithRedirect,
     getRedirectResult,
     signOut,
-    sendEmailVerification,
-    sendPasswordResetEmail,
-    reload
+    sendPasswordResetEmail
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
   import {
     doc, getDoc, setDoc, updateDoc, serverTimestamp
@@ -340,26 +331,11 @@
       return;
     }
 
-    // Force fresh status from Firebase
-    try { await reload(user); } catch(e) {}
-
     // Hide loading
     document.getElementById('loading')?.classList.add('hidden');
     setTimeout(() => document.getElementById('loading')?.remove(), 400);
 
-    const currentUser = auth.currentUser;
-
-    if (!currentUser?.emailVerified) {
-      // Reset login button, show notice, stay on page
-      const loginBtn = document.getElementById('login-btn');
-      if (loginBtn) { loginBtn.disabled = false; loginBtn.textContent = 'ENTER THE WORLD'; }
-      document.getElementById('verify-notice').style.display = 'flex';
-      switchTab('login');
-      return;
-    }
-
-    // Verified — redirect
-    await redirectUser(currentUser.uid);
+    await redirectUser(user.uid);
   });
 
   // ── Friendly errors ───────────────────────────────────────
@@ -440,13 +416,6 @@
 
     clearGoogleRedirect();
     window._signupInProgress = false;
-    if (!user.emailVerified) {
-      try { await sendEmailVerification(user); } catch {}
-      document.getElementById('verify-notice').style.display = 'flex';
-      switchTab('login');
-      toast('Check your email to verify this account before continuing.', 'success');
-      return;
-    }
     await redirectUser(user.uid);
   }
 
@@ -535,11 +504,9 @@
 
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
-      await sendEmailVerification(cred.user);
-
       await setDoc(doc(db, 'users', cred.user.uid), {
         uid: cred.user.uid, email, role,
-        emailVerified: false,
+        emailVerified: !!cred.user.emailVerified,
         createdAt: serverTimestamp(),
       });
 
@@ -549,12 +516,8 @@
         });
       }
 
-      // Signup done — switch to login tab and show verification notice
       window._signupInProgress = false;
-      btn.disabled = false; btn.textContent = 'BEGIN YOUR STORY';
-      switchTab('login');
-      document.getElementById('verify-notice').style.display = 'flex';
-      toast('Account created! Verify your email then log in.', 'success');
+      await redirectUser(cred.user.uid);
 
     } catch (err) {
       window._signupInProgress = false;
@@ -586,20 +549,6 @@
     }
   };
 
-  // ── Resend verification email ─────────────────────────────
-  window.resendVerification = async () => {
-    const user = auth.currentUser;
-    if (!user) return;
-    const btn = document.querySelector('.verify-notice-resend');
-    try {
-      await sendEmailVerification(user);
-      if (btn) { btn.textContent = 'Sent!'; btn.disabled = true;
-        setTimeout(() => { btn.textContent = 'Resend email'; btn.disabled = false; }, 30000); }
-      toast('Verification email resent!', 'success');
-    } catch(err) {
-      toast('Could not resend email. Try again shortly.', 'error');
-    }
-  };
 </script>
 
 <!-- Stars & particles -->

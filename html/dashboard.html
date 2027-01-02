@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<link rel="icon" type="image/svg+xml" href="../assets/forge-favicon.svg"/>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>Dashboard — Forge of Legends</title>
@@ -11,6 +12,7 @@
 <link rel="stylesheet" href="../css/pub.css"/>
 <link rel="stylesheet" href="../css/enchanted-dashboard.css?v=2"/>
 <link rel="stylesheet" href="../css/ewa.css?v=2"/>
+<link rel="stylesheet" href="../css/audio.css?v=1"/>
 <style>
 /* ── Mobile touch: eliminate 300ms double-tap delay on all buttons ─────────── */
 button,
@@ -94,7 +96,7 @@ button,
 }
 
 /* ── Modal z-index stack ─────────────────────────────────────────────────────
-   Must sit above panel content but below encounter popup (9999) / stance (10000). */
+   Equipment selection is hoisted to body and must clear every dashboard overlay. */
 .confirm-modal, .sell-modal, .avatar-modal,
 .travel-modal, .crafting-modal {
   position: fixed !important;
@@ -105,7 +107,7 @@ button,
 .equip-modal {
   position: fixed !important;
   inset: 0 !important;
-  z-index: 800 !important;
+  z-index: 12000 !important;
   pointer-events: auto !important;
 }
 .confirm-modal-box, .sell-modal-box, .avatar-modal-box,
@@ -136,6 +138,7 @@ button,
   }
 }
 </style>
+<link rel="stylesheet" href="../css/parchment-scroll.css?v=1"/>
 </head>
 <body>
 <div class="loading-overlay" id="loading">
@@ -268,8 +271,8 @@ button,
           classHint.style.display='none';
         } else {
           const rangeText = b.maxP === Infinity
-            ? b.minP.toLocaleString() + ' 🪙 minimum (no upper limit)'
-            : b.minP.toLocaleString() + ' – ' + b.maxP.toLocaleString() + ' 🪙';
+            ? window.formatGold(b.minP) + ' 🪙 minimum (no upper limit)'
+            : window.formatGold(b.minP) + ' – ' + window.formatGold(b.maxP) + ' 🪙';
           hint.style.display='block';
           hint.style.color='var(--gold,#c9a84c)';
           hint.textContent='Allowed range: ' + rangeText;
@@ -394,13 +397,14 @@ button,
       <div class="nav-item" data-panel="pub" onclick="switchPanel('pub')"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h12v15H5zM16 9h2a2 2 0 0 1 0 4h-2M7 3v2m4-2v2m-4 6h5"/></svg></span> The Pub</div>
       <!-- COMPANION PANEL moved to main-content below -->
       <div class="nav-section-label" style="margin-top:8px">ACCOUNT</div>
+      <div class="nav-item" data-panel="settings" role="button" tabindex="0" onclick="switchPanel('settings')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();switchPanel('settings')}"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19 13.5a1.6 1.6 0 0 0 .3 1.8l.1.1-1.5 1.5-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5v.2h-2.1V18a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1-1.5-1.5.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H7v-2.1h.3a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1 1.5-1.5.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5V4h2.1v.3a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 1.5 1.5-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1h.2v2.1h-.2a1.6 1.6 0 0 0-1.5 1Z"/></svg></span> Sound &amp; Music</div>
       <a href="deity-dashboard.html" class="nav-item" id="btn-deity-view" style="display:none;text-decoration:none;color:inherit"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 9 10h6l-3 12 7-14h-6l3-6z"/></svg></span> Deity View</a>
       <div class="nav-item" onclick="window._leaveWorld()" style="color:var(--text-dim)"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M14 8l4 4-4 4m4-4H8"/></svg></span> Leave World</div>
     </nav>
   </aside>
 
 
-  <main class="main-content">
+  <main class="main-content" id="main-content">
 
     <!-- WORLD DEVELOPMENT PANEL (moved from sidebar) -->
     <div class="panel" id="panel-worlddev">
@@ -409,6 +413,18 @@ button,
         <p style="color:var(--text-dim);font-style:italic;font-size:0.95rem">No world developments yet.</p>
       </div>
     </div>
+
+    <section class="panel" id="panel-settings" aria-labelledby="audio-settings-title">
+      <div class="panel-header"><h2 id="audio-settings-title">SOUND &amp; MUSIC</h2><p>Set the volume of the world around you.</p></div>
+      <div class="audio-settings-card" id="audio-settings-form">
+        <p class="audio-settings-note">Sound begins after your first tap or key press. Music and ambience follow your location and encounters.</p>
+        <label class="audio-setting-mute"><span><strong>Mute all audio</strong><small>Silence music, ambience, and effects together.</small></span><input type="checkbox" data-audio-setting="muted" aria-label="Mute all audio"></label>
+        <label class="audio-setting-row"><span><strong>Master volume</strong><output data-audio-value="master">82%</output></span><input type="range" min="0" max="100" value="82" data-audio-setting="master" aria-label="Master volume"></label>
+        <label class="audio-setting-row"><span><strong>Music</strong><output data-audio-value="music">38%</output></span><input type="range" min="0" max="100" value="38" data-audio-setting="music" aria-label="Music volume"></label>
+        <label class="audio-setting-row"><span><strong>Environmental ambience</strong><output data-audio-value="ambience">20%</output></span><input type="range" min="0" max="100" value="20" data-audio-setting="ambience" aria-label="Environmental ambience volume"></label>
+        <label class="audio-setting-row"><span><strong>Sound effects</strong><output data-audio-value="effects">42%</output></span><input type="range" min="0" max="100" value="42" data-audio-setting="effects" aria-label="Sound effects volume"></label>
+      </div>
+    </section>
 
     <!-- COMPANION PANEL (moved here from sidebar) -->
     <div class="panel" id="panel-companion">
@@ -1819,9 +1835,12 @@ button,
          SHRINE / DEITY TEMPLE PANEL
     ════════════════════════════════════════════════════ -->
     <div class="panel" id="panel-shrine">
-      <div class="panel-header">
-        <h2 id="shrine-panel-title">DEITY SHRINE</h2>
-        <p id="shrine-panel-subtitle">You must travel to a deity shrine on the World Map.</p>
+      <div class="panel-header shrine-panel-header">
+        <img id="shrine-deity-image" class="shrine-deity-image" alt="" hidden />
+        <div class="shrine-panel-heading">
+          <h2 id="shrine-panel-title">DEITY SHRINE</h2>
+          <p id="shrine-panel-subtitle">You must travel to a deity shrine on the World Map.</p>
+        </div>
       </div>
 
       <!-- NOT AT A SHRINE STATE -->
@@ -1835,7 +1854,7 @@ button,
       <!-- WRONG SHRINE STATE -->
       <div id="shrine-wrong-shrine" style="display:none;padding:20px 0">
         <div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:16px;text-align:center">
-          <div style="font-size:2rem;margin-bottom:8px" id="shrine-wrong-icon">⛩️</div>
+          <div class="shrine-wrong-deity-image-wrap"><img id="shrine-wrong-image" class="shrine-wrong-deity-image" alt="" hidden /></div>
           <div style="font-size:0.85rem;color:var(--text-dim);font-style:italic" id="shrine-wrong-msg">This is another deity's shrine.</div>
           <div style="font-size:0.75rem;color:var(--ash);margin-top:6px">You can still explore for worship materials here.</div>
         </div>
@@ -2018,6 +2037,8 @@ button,
 
   function switchPanel(name) {
     console.log('[PANEL] switchPanel called with name:', name);
+    const previousPanel = document.querySelector('.panel.active');
+    if (previousPanel && previousPanel.id !== 'panel-' + name) window.FOLMotion?.cancelAll();
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
     document.querySelectorAll('.nav-item[data-panel]').forEach(n => n.classList.remove('active'));
     document.getElementById('panel-' + name)?.classList.add('active');
@@ -2382,7 +2403,7 @@ button,
             ? getDistCost(playerKingdom, destName)
             : { cost: 100, time: 300 };
           const timeLabel = time < 60 ? `${time}s` : `${time/60}m`;
-          costEl.textContent = `🪙 ${cost} coins · ~${timeLabel} travel`;
+          costEl.textContent = `🪙 ${window.formatGold(cost)} coins · ~${timeLabel} travel`;
 
           el.querySelector('.mpt-travel-btn-dynamic')?.remove();
           const btn = document.createElement('button');
@@ -2578,7 +2599,7 @@ button,
     _travelTarget = { dest, continent, cost, seconds };
     const mins = seconds >= 60 ? Math.floor(seconds/60) + 'm ' + (seconds%60>0?seconds%60+'s':'') : seconds + 's';
     document.getElementById('travel-modal-dest').textContent  = `Traveling to ${dest}`;
-    document.getElementById('travel-modal-cost').textContent  = cost > 0 ? `${cost} coins` : 'Free';
+    document.getElementById('travel-modal-cost').textContent  = cost > 0 ? `${window.formatGold(cost)} coins` : 'Free';
     document.getElementById('travel-modal-time').textContent  = mins;
     document.getElementById('travel-error').textContent = '';
     document.getElementById('travel-modal').style.display = 'flex';
@@ -2650,11 +2671,11 @@ button,
   function _updateBuyTotal() {
     if (!_buyTarget) return;
     document.getElementById('buy-qty-display').textContent = _buyQty;
-    document.getElementById('buy-total-cost').textContent = (_buyTarget.price * _buyQty).toLocaleString();
+    document.getElementById('buy-total-cost').textContent = window.formatGold(_buyTarget.price * _buyQty);
     document.getElementById('buy-modal-desc').textContent =
       _buyTarget.maxQty > 1
-        ? `Price: ${_buyTarget.price.toLocaleString()} 🪙 each`
-        : `Purchase for ${_buyTarget.price.toLocaleString()} gold coins?`;
+        ? `Price: ${window.formatGold(_buyTarget.price)} 🪙 each`
+        : `Purchase for ${window.formatGold(_buyTarget.price)} gold coins?`;
     const availDisplay = document.getElementById('buy-available-display');
     if (availDisplay) {
       if (_buyTarget.maxQty > 1) {
@@ -2819,19 +2840,14 @@ button,
         window.showToast?.('Open the chat panel first before trading.', 'error');
         return;
       }
-      if (window.inkConfirm) {
-        window.inkConfirm(`Trade with ${name}?\n\nBoth players must confirm before any items move. Spectators can watch.`).then(confirmed => {
-          if (confirmed) {
-            window.initiateTrade?.(uid, name)
-              .catch(e => window.showToast?.(e.message || 'Failed to start trade.', 'error'));
-          }
-        });
-      } else {
-        if (confirm(`Trade with ${name}?`)) {
+      const message = `Trade with ${name}?\n\nBoth players must confirm before any items move. Spectators can watch.`;
+      const confirmAction = window.inkConfirm || (text => window.FOLScroll?.confirm({ title: 'PLAYER TRADE', message: text }) ?? Promise.resolve(window.confirm(text)));
+      confirmAction(message).then(confirmed => {
+        if (confirmed) {
           window.initiateTrade?.(uid, name)
             .catch(e => window.showToast?.(e.message || 'Failed to start trade.', 'error'));
         }
-      }
+      });
     } else if (action === 'duel') {
       // Use the EXACT tab + locationId that startChatListener registered.
       // Re-deriving from _charData.kingdom can produce a different string
@@ -2846,19 +2862,14 @@ button,
         return;
       }
       // Chat-based public duel — everyone in chat watches live
-      if (window.inkConfirm) {
-        window.inkConfirm(`Challenge ${name} to a PUBLIC duel?\n\nEveryone in chat will watch the fight live!`).then(confirmed => {
-          if (confirmed) {
-            window.initiateChatDuel?.(uid, name, _duelTab, _duelLocId)
-              .catch(() => window.showToast('Failed to send duel challenge.', 'error'));
-          }
-        });
-      } else {
-        if (confirm(`Challenge ${name} to a PUBLIC duel? Everyone in chat will watch!`)) {
+      const message = `Challenge ${name} to a PUBLIC duel?\n\nEveryone in chat will watch the fight live!`;
+      const confirmAction = window.inkConfirm || (text => window.FOLScroll?.confirm({ title: 'PUBLIC DUEL', message: text }) ?? Promise.resolve(window.confirm(text)));
+      confirmAction(message).then(confirmed => {
+        if (confirmed) {
           window.initiateChatDuel?.(uid, name, _duelTab, _duelLocId)
             .catch(() => window.showToast('Failed to send duel challenge.', 'error'));
         }
-      }
+      });
     } else if (action === 'profile') {
       window.viewPlayerProfile?.(uid);
     }
@@ -3019,11 +3030,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
 <script type="module">
   // Bump the ?v= number on EVERY deploy so browsers fetch the new files instead of cached copies
-  import { initDashboard } from '../js/dashboard.js?v=14';
+  import '../js/parchment-scroll.js?v=1';
+  import { initGameAudio } from '../js/audio-manager.js?v=1';
+  import { initDashboard } from '../js/dashboard.js?v=15';
   import '../js/map.js?v=4';
   import '../js/duel.js?v=3';
   import '../js/trade.js?v=5';
   import '../js/pub.js?v=2';
+  initGameAudio();
   // Small delay ensures the regular <script> block above has fully executed
   // and window.showToast / window.renderInventory are defined before dashboard.js runs
   setTimeout(() => initDashboard(), 0);

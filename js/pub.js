@@ -19,6 +19,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
 import { getApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { formatGold } from "./formatting.js?v=1";
 
 const _functions     = getFunctions(getApp(), "europe-west1");
 const _fnCreateGame       = httpsCallable(_functions, "createPubGame");
@@ -66,6 +67,26 @@ let _tdStaleTimer    = null;
 let _hrStaleTimer    = null;
 let _dhStaleTimer    = null;
 const STALE_MS       = 2 * 60 * 1000; // 2 minutes of no state change = stale
+const PLAYER_PORTRAIT_FALLBACK = '../assets/images/pub/odin-portrait.jpg';
+const ROWAN_PORTRAIT = '../assets/images/pub/rowan-portrait.jpg';
+
+function _escapeAttr(value) {
+  return String(value || '').replace(/[&<>"']/g, char => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[char]);
+}
+function _playerAvatar(player, size = 32) {
+  const isMe = !!player?.uid && player.uid === (_uid || window._uid);
+  const raw = String(player?.avatarUrl || (isMe ? _charData?.avatarUrl || window._charData?.avatarUrl : '') || '').trim();
+  const image = /^https?:\/\//i.test(raw) || /^data:image\//i.test(raw)
+    ? raw
+    : (isMe ? PLAYER_PORTRAIT_FALLBACK : '');
+  const style = `width:${size}px;height:${size}px;object-fit:cover;border-radius:50%;flex:none`;
+  if (image) return `<img class="pub-player-avatar" src="${_escapeAttr(image)}" alt="${_escapeAttr(player?.name || 'Player')}" style="${style}" loading="lazy">`;
+  const initials = String(player?.name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
+  return `<span class="pub-player-avatar pub-player-avatar-fallback" aria-label="${_escapeAttr(player?.name || 'Player')}" style="${style}">${_escapeAttr(initials || '?')}</span>`;
+}
+function _rowanAvatar(size = 56) {
+  return `<img class="pub-player-avatar pub-rowan-avatar" src="${ROWAN_PORTRAIT}" alt="Barkeep Rowan" style="width:${size}px;height:${size}px;object-fit:cover;border-radius:50%">`;
+}
 
 // ── Location constants ─────────────────────────────────────────
 // Starts a 1-second interval that rewrites only the countdown portion
@@ -858,7 +879,7 @@ function _renderPubMain(panel, pub) {
       </div>
 
       <div class="pub-barkeep-dialogue">
-        <div class="barkeep-face">🧔</div>
+        <div class="barkeep-face"><img src="../assets/images/pub/rowan-portrait.jpg" alt="Barkeep Rowan" width="52" height="52" loading="lazy" /></div>
         <div class="pub-barkeep-quote">
           <strong>Barkeep Rowan</strong><br>
           "${quote}"
@@ -919,13 +940,17 @@ function _listenForRecentResults() {
     if (snap.empty) { el.innerHTML = '<div class="pub-result-empty">No games played yet tonight.</div>'; return; }
     el.innerHTML = snap.docs.map(d => {
       const g = d.data();
-      const timeAgo = g.completedAt?.toDate ? _timeAgo(g.completedAt.toDate()) : '';
+      const resultDate = g.completedAt?.toDate ? g.completedAt.toDate() : null;
+      const timeAgo = resultDate ? _timeAgo(resultDate) : '';
+      const winnerAvatar = g.winnerUid === 'house' || g.winnerName === 'Barkeep Rowan'
+        ? `<img class="pub-player-avatar" src="${ROWAN_PORTRAIT}" alt="Barkeep Rowan" style="width:28px;height:28px;object-fit:cover;border-radius:50%">`
+        : _playerAvatar((g.players || []).find(player => player.uid === g.winnerUid) || { uid:g.winnerUid, name:g.winnerName, avatarUrl:g.winnerAvatarUrl }, 28);
       return `<div class="pub-result-row">
-        <span>${_gameIcon(g.gameType)}</span>
+        ${winnerAvatar}
         <span class="winner-name">${g.winnerName || '—'}</span>
         <span style="color:var(--text-dim);font-size:0.72rem">won</span>
-        <span class="prize-amt">+${g.prize || 0} 💰</span>
-        <span style="font-size:0.65rem;color:var(--ash);margin-left:4px">${timeAgo}</span>
+        <span class="prize-amt">+${formatGold(g.prize || 0)} 💰</span>
+        <span title="${resultDate ? _escapeAttr(resultDate.toLocaleString()) : ''}" style="font-size:0.65rem;color:var(--ash);margin-left:4px">${timeAgo}</span>
       </div>`;
     }).join('');
   }, () => {});
@@ -936,6 +961,7 @@ function _gameIcon(type) {
 }
 function _timeAgo(date) {
   const s = Math.floor((Date.now() - date) / 1000);
+  if (s >= 86400) return date.toLocaleDateString(undefined, { day:'numeric', month:'short', year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined });
   if (s < 60)   return `${s}s ago`;
   if (s < 3600) return `${Math.floor(s/60)}m ago`;
   return `${Math.floor(s/3600)}h ago`;
@@ -1083,7 +1109,7 @@ function _tdLockBetToHost(amount) {
   if (!input) return;
   input.value    = amount;
   input.disabled = true;
-  input.title    = `Stake is fixed at ${amount} 💰 (set by the host)`;
+  input.title    = `Stake is fixed at ${formatGold(amount)} 💰 (set by the host)`;
   document.querySelectorAll('.pub-bet-preset').forEach(b => {
     const isMatch = +b.textContent === amount;
     b.classList.toggle('active',   isMatch);
@@ -1091,14 +1117,14 @@ function _tdLockBetToHost(amount) {
     b.disabled      = true;
     b._savedOnclick = b.onclick;
     b.onclick       = null;
-    b.title         = isMatch ? `Table stake: ${amount} 💰` : `Stake is fixed at ${amount} 💰`;
+    b.title         = isMatch ? `Table stake: ${formatGold(amount)} 💰` : `Stake is fixed at ${formatGold(amount)} 💰`;
   });
   const betRow = input.closest('.pub-bet-row');
   if (betRow && !betRow.querySelector('.pub-bet-locked-note')) {
     const note = document.createElement('div');
     note.className   = 'pub-bet-locked-note';
     note.style.cssText = 'font-size:0.75rem;color:var(--gold-dim);margin-top:4px;font-style:italic';
-    note.textContent = `Stake fixed at ${amount} 💰 — set by the host`;
+    note.textContent = `Stake fixed at ${formatGold(amount)} 💰 — set by the host`;
     betRow.appendChild(note);
   }
 }
@@ -1184,8 +1210,8 @@ window._tdCreate = async function() {
     try {
       await window.refreshCharData?.();
       const g = window._charData?.gold ?? 0;
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
     } catch(_) {}
     window.showToast?.(`Table opened! You picked ${_tdPickedNumber}. Waiting for others...`, 'success');
     _hideTableLoadingOverlay();
@@ -1235,10 +1261,10 @@ window._tdJoin = async function() {
     try {
       await window.refreshCharData?.();
       const g = window._charData?.gold ?? 0;
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
     } catch(_) {}
-    window.showToast?.(`Joined! Stake: ${bet} 💰.`, 'success');
+    window.showToast?.(`Joined! Stake: ${formatGold(bet)} 💰.`, 'success');
     _hideTableLoadingOverlay();
     _tdSubscribeGame(_activeGameId);
   } catch(e) {
@@ -1276,15 +1302,16 @@ function _tdRenderGameState(game, gameId) {
   const isHost    = game.hostUid === _uid;
   const amPlaying = game.players.some(p => p.uid === _uid);
 
-  if (potEl) potEl.textContent = (game.pot || 0).toLocaleString();
+  if (potEl) potEl.textContent = formatGold(game.pot || 0);
   if (potSub) potSub.textContent = `${game.players.length} player${game.players.length !== 1 ? 's' : ''} at the table`;
 
   if (seatsEl) {
     seatsEl.innerHTML = game.players.map(p => `
       <div class="pub-seat${p.uid === _uid ? ' is-me' : ''}${game.winnerUid === p.uid ? ' winner' : ''}">
+        ${_playerAvatar(p, 30)}
         <span class="pub-seat-name">${p.uid === _uid ? '⭐ You' : p.name}</span>
         <span class="pub-seat-pick">picked ${p.pick}</span>
-        <span class="pub-seat-bet">${p.bet} 💰</span>
+        <span class="pub-seat-bet">${formatGold(p.bet)} 💰</span>
       </div>`).join('');
   }
 
@@ -1340,15 +1367,15 @@ function _tdRenderGameState(game, gameId) {
     const didWin = game.winnerUid === _uid;
     if (statusEl) {
       statusEl.textContent = didWin
-        ? `🎉 You won! The dice landed on ${game.rollResult}. +${game.prize} 💰`
-        : `Result: ${game.rollResult}. ${game.winnerName} wins ${game.prize} 💰`;
+        ? `🎉 You won! The dice landed on ${game.rollResult}. +${formatGold(game.prize)} 💰`
+        : `Result: ${game.rollResult}. ${game.winnerName} wins ${formatGold(game.prize)} 💰`;
       statusEl.className = `pub-status-bar ${didWin ? 'win' : 'loss'}`;
     }
 
     if (didWin && !_awardedGameIds.has(gameId)) {
       _awardedGameIds.add(gameId);
       _spawnCoinRain();
-      window.logActivity?.('🎲', `<b>Pub Win!</b> Tavern Dice — Won <b>${game.prize}</b> 💰.`, '#4ec878');
+      window.logActivity?.('🎲', `<b>Pub Win!</b> Tavern Dice — Won <b>${formatGold(game.prize)}</b> 💰.`, '#4ec878');
       // Sync gold display after the server trigger writes the prize.
       // The settlePubGame Cloud Function needs ~1-2s to fire and write;
       // we wait 2.5s then pull the authoritative value from Firestore.
@@ -1356,8 +1383,8 @@ function _tdRenderGameState(game, gameId) {
         try {
           await window.refreshCharData?.();
           const g = window._charData?.gold ?? 0;
-          document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-          document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+          document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+          document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
         } catch(e) { console.warn('[Pub] post-win gold sync failed:', e); }
       }, 2500);
     }
@@ -1442,12 +1469,12 @@ function _buildHouseModeView(container) {
       <div class="pub-house-setup">
         <div class="pub-house-vs">
           <div class="pub-house-player">
-            <div class="pub-house-avatar">🧝</div>
+        <div class="pub-house-avatar">${_playerAvatar({ uid:_uid, name:_charData?.name || 'You', avatarUrl:_charData?.avatarUrl }, 56)}</div>
             <span>${_charData?.name || 'You'}</span>
           </div>
           <div class="pub-house-vs-badge">VS</div>
           <div class="pub-house-barkeep">
-            <div class="pub-house-avatar">🧔</div>
+        <div class="pub-house-avatar">${_rowanAvatar(56)}</div>
             <span>Barkeep Rowan</span>
           </div>
         </div>
@@ -1472,7 +1499,7 @@ function _buildHouseModeView(container) {
 
         <div style="display:flex;gap:32px;align-items:center;justify-content:center">
           <div style="text-align:center">
-            <div style="font-family:var(--font-mono);font-size:0.55rem;letter-spacing:0.12em;color:var(--text-dim);text-transform:uppercase;margin-bottom:8px">Your Roll</div>
+            <div style="font-family:var(--font-mono);font-size:0.55rem;letter-spacing:0.12em;color:var(--text-dim);text-transform:uppercase;margin-bottom:8px">Your Pick</div>
             <div class="pub-dice-wrap" style="width:100px;height:100px">
               <div class="pub-dice-face" id="hm-your-dice" style="width:90px;height:90px;font-size:2rem">?</div>
             </div>
@@ -1514,7 +1541,7 @@ window._hmRoll = async function() {
 
   const bet = parseInt(document.getElementById('hm-bet-input').value) || 100;
   if (bet < 1) { window.showToast?.('Enter a valid bet.', ''); return; }
-  if ((_charData.gold || 0) < bet) { window.showToast?.(`Not enough gold. You have ${_charData.gold||0}.`, 'error'); return; }
+  if ((_charData.gold || 0) < bet) { window.showToast?.(`Not enough gold. You have ${formatGold(_charData.gold||0)}.`, 'error'); return; }
 
   const btn = document.getElementById('hm-roll-btn');
   btn.disabled = true;
@@ -1551,24 +1578,25 @@ window._hmRoll = async function() {
     _setGoldDisplay(_hr.gold);
 
     if (won) {
-      if (statusEl) { statusEl.textContent = `🎉 You matched! Rowan pays out ${prize} 💰!`; statusEl.className = 'pub-status-bar win'; }
+      if (statusEl) { statusEl.textContent = `🎉 You matched! Rowan pays out ${formatGold(prize)} 💰!`; statusEl.className = 'pub-status-bar win'; }
       _spawnCoinRain();
-      _showResultOverlay(true, playerRoll, 'You', prize, prize);
-      window.logActivity?.('🎲', `<b>Pub Win!</b> Against the House — Rolled <b>${playerRoll}</b>, won <b>${prize}</b> 💰.`, '#4ec878');
+      _showResultOverlay(true, houseRoll, 'You', prize, prize);
+      window.logActivity?.('🎲', `<b>Pub Win!</b> Against the House — Picked <b>${_hmPicked}</b>, Rowan rolled <b>${houseRoll}</b>, won <b>${formatGold(prize)}</b> 💰.`, '#4ec878');
     } else {
-      if (statusEl) { statusEl.textContent = `You picked ${_hmPicked}, rolled ${playerRoll}. Rowan keeps your ${bet} 💰.`; statusEl.className = 'pub-status-bar loss'; }
-      _showResultOverlay(false, playerRoll, 'Rowan', bet, bet);
-      window.logActivity?.('🎲', `<b>Pub Loss.</b> Against the House — Rolled <b>${playerRoll}</b>, lost <b>${bet}</b> 💰.`, '#e05555');
+      if (statusEl) { statusEl.textContent = `You picked ${_hmPicked}; Rowan rolled ${houseRoll}. Rowan keeps your ${formatGold(bet)} 💰.`; statusEl.className = 'pub-status-bar loss'; }
+      _showResultOverlay(false, houseRoll, 'Rowan', bet, bet);
+      window.logActivity?.('🎲', `<b>Pub Loss.</b> Against the House — Picked <b>${_hmPicked}</b>, Rowan rolled <b>${houseRoll}</b>, lost <b>${formatGold(bet)}</b> 💰.`, '#e05555');
     }
 
     try {
       await addDoc(collection(db,'pubGames'), {
         gameType: 'house-mode', status: 'complete', hostUid: _uid,
         pubLocation: _getCurrentPub()?.location || 'unknown',
-        players:  [{ uid: _uid, name: _charData.name || 'Unknown', pick: _hmPicked, bet }],
-        pot: bet, rollResult: playerRoll,
+        players:  [{ uid: _uid, name: _charData.name || 'Unknown', avatarUrl: _charData.avatarUrl || '', pick: _hmPicked, bet }],
+        pot: bet, rollResult: houseRoll,
         winnerUid:  won ? _uid : 'house',
         winnerName: won ? (_charData.name || 'Unknown') : 'Barkeep Rowan',
+        winnerAvatarUrl: won ? (_charData.avatarUrl || '') : ROWAN_PORTRAIT,
         prize:      won ? prize : 0,
         goldSettled: true,  // no trigger needed — already settled atomically above
         completedAt: serverTimestamp(), createdAt: serverTimestamp(),
@@ -1656,7 +1684,7 @@ function _hrLockBetToHost(amount) {
     const note = document.createElement('div');
     note.className   = 'pub-bet-locked-note';
     note.style.cssText = 'font-size:0.75rem;color:var(--gold-dim);margin-top:4px;font-style:italic';
-    note.textContent = `Stake fixed at ${amount} 💰 — set by the host`;
+    note.textContent = `Stake fixed at ${formatGold(amount)} 💰 — set by the host`;
     betRow.appendChild(note);
   }
 }
@@ -1733,8 +1761,8 @@ window._hrCreate = async function() {
     try {
       await window.refreshCharData?.();
       const g = window._charData?.gold ?? 0;
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
     } catch(_) {}
     window.showToast?.('Table opened! Invite others and roll when ready.', 'success');
     _hideTableLoadingOverlay();
@@ -1781,10 +1809,10 @@ window._hrJoin = async function() {
     try {
       await window.refreshCharData?.();
       const g = window._charData?.gold ?? 0;
-      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+      document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+      document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
     } catch(_) {}
-    window.showToast?.(`Joined! Stake: ${bet} 💰.`, 'success');
+    window.showToast?.(`Joined! Stake: ${formatGold(bet)} 💰.`, 'success');
     _hideTableLoadingOverlay();
     _hrSubscribeGame(_activeGameId);
   } catch(e) {
@@ -1821,15 +1849,16 @@ function _hrRenderGameState(game, gameId) {
   const isHost    = game.hostUid === _uid;
   const amPlaying = game.players.some(p => p.uid === _uid);
 
-  potEl.textContent = (game.pot || 0).toLocaleString();
+  potEl.textContent = formatGold(game.pot || 0);
   if (potSub) potSub.textContent = `${game.players.length} player${game.players.length !== 1 ? 's' : ''} at the table`;
 
   if (seatsEl) {
     seatsEl.innerHTML = game.players.map(p => `
       <div class="pub-seat${p.uid === _uid ? ' is-me' : ''}${game.winnerUid === p.uid ? ' winner' : ''}">
+        ${_playerAvatar(p, 30)}
         <span class="pub-seat-name">${p.uid === _uid ? '⭐ You' : p.name}</span>
         ${game.status === 'complete' ? `<span class="pub-seat-pick">rolled ${p.roll ?? '?'}</span>` : ''}
-        <span class="pub-seat-bet">${p.bet} 💰</span>
+        <span class="pub-seat-bet">${formatGold(p.bet)} 💰</span>
       </div>`).join('');
   }
 
@@ -1868,21 +1897,21 @@ function _hrRenderGameState(game, gameId) {
     const didWin = game.winnerUid === _uid;
     if (statusEl) {
       statusEl.textContent = didWin
-        ? `🎉 You win! Highest roll wins ${game.prize} 💰`
-        : `${game.winnerName} wins with ${game.rollResult}! Prize: ${game.prize} 💰`;
+        ? `🎉 You win! Highest roll wins ${formatGold(game.prize)} 💰`
+        : `${game.winnerName} wins with ${game.rollResult}! Prize: ${formatGold(game.prize)} 💰`;
       statusEl.className = `pub-status-bar ${didWin ? 'win' : 'loss'}`;
     }
     if (didWin && !_awardedGameIds.has(gameId)) {
       _awardedGameIds.add(gameId);
       _spawnCoinRain();
-      window.logActivity?.('⚔️', `<b>Pub Win!</b> Highest Roll — Won <b>${game.prize}</b> 💰.`, '#4ec878');
+      window.logActivity?.('⚔️', `<b>Pub Win!</b> Highest Roll — Won <b>${formatGold(game.prize)}</b> 💰.`, '#4ec878');
       // Sync gold display after the server trigger writes the prize.
       setTimeout(async () => {
         try {
           await window.refreshCharData?.();
           const g = window._charData?.gold ?? 0;
-          document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-          document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+          document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+          document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
         } catch(e) { console.warn('[Pub] post-win gold sync failed:', e); }
       }, 2500);
     }
@@ -2064,7 +2093,8 @@ function _dhWatchLobby() {
       const playerList = document.getElementById('dh-lobby-players');
       if (playerList) {
         playerList.innerHTML = game.players.map(p => `
-          <div class="dh-lobby-player-row${p.uid === (_uid||window._uid) ? ' dh-lobby-me' : ''}">
+        <div class="dh-lobby-player-row${p.uid === (_uid||window._uid) ? ' dh-lobby-me' : ''}">
+            ${_playerAvatar(p, 28)}
             <div class="dh-lobby-ready-dot"></div>
             ${p.uid === (_uid||window._uid) ? '⭐ You' : p.name}
             <span style="margin-left:auto;font-family:var(--font-mono);font-size:0.6rem;color:var(--text-dim)">
@@ -2449,8 +2479,8 @@ async function _dhRenderGameState(game, gameId) {
   // Pots
   const roundPotEl = document.getElementById('dh-round-pot');
   const totalPotEl = document.getElementById('dh-total-pot');
-  if (roundPotEl) roundPotEl.textContent = `${(game.roundPot || 0).toLocaleString()} 💰`;
-  if (totalPotEl) totalPotEl.textContent = `${(game.totalPot || 0).toLocaleString()} 💰`;
+  if (roundPotEl) roundPotEl.textContent = `${formatGold(game.roundPot || 0)} 💰`;
+  if (totalPotEl) totalPotEl.textContent = `${formatGold(game.totalPot || 0)} 💰`;
 
   // Table cards
   const tableEl = document.getElementById('dh-table-cards');
@@ -2521,9 +2551,9 @@ async function _dhRenderGameState(game, gameId) {
 
       return `
         <div class="${cls}">
-          <div class="dh-player-name">${isMe ? '⭐ You' : p.name}</div>
+          <div class="dh-player-heading">${_playerAvatar(p, 36)}<span class="dh-player-name">${isMe ? '⭐ You' : p.name}</span></div>
           ${statusLabel}
-          <div class="dh-player-bet-info">Total staked: ${(p.totalBet || 0).toLocaleString()} 💰 | Rounds won: ${p.roundsWon || 0}</div>
+          <div class="dh-player-bet-info">Total staked: ${formatGold(p.totalBet || 0)} 💰 | Rounds won: ${p.roundsWon || 0}</div>
           ${matchInfo}
         </div>`;
     }).join('');
@@ -2555,7 +2585,7 @@ async function _dhRenderGameState(game, gameId) {
   if (statusEl) {
     if (game.status === 'betting') {
       if (isMyTurn && !alreadyActed) {
-        statusEl.textContent = `⚡ Your turn — Fold (pay ${Math.floor((game.baseStake||100)/2).toLocaleString()} 💰, half stake) or Raise (pay ${(game.baseStake||100).toLocaleString()} 💰, full stake)`;
+        statusEl.textContent = `⚡ Your turn — Fold (pay ${formatGold(Math.floor((game.baseStake||100)/2))} 💰, half stake) or Raise (pay ${formatGold(game.baseStake||100)} 💰, full stake)`;
         statusEl.className = 'pub-status-bar roll';
       } else if (alreadyActed) {
         statusEl.textContent = `You've acted. Waiting for other players...`;
@@ -2577,7 +2607,7 @@ async function _dhRenderGameState(game, gameId) {
       const myPayout = game.splitPayouts?.[myUid] ?? 0;
       const won = myPayout > 0;
       statusEl.textContent = won
-        ? (game.isTie ? `🤝 TIE — YOU WIN A SHARE! +${myPayout.toLocaleString()} 💰` : `🎉 YOU WIN THE GAME! +${myPayout.toLocaleString()} 💰`)
+        ? (game.isTie ? `🤝 TIE — YOU WIN A SHARE! +${formatGold(myPayout)} 💰` : `🎉 YOU WIN THE GAME! +${formatGold(myPayout)} 💰`)
         : `${game.winnerName} wins the game!`;
       statusEl.className = `pub-status-bar ${won ? 'win' : 'loss'}`;
     }
@@ -2616,16 +2646,16 @@ async function _dhRenderGameState(game, gameId) {
         await _syncGoldDisplay();
         _spawnCoinRain();
         const logMsg = game.isTie
-          ? `<b>Pub Win!</b> Devil's Hand — Tied! Split pot: <b>${myPayout}</b> 💰.`
-          : `<b>Pub Win!</b> Devil's Hand — Won <b>${myPayout}</b> 💰.`;
+          ? `<b>Pub Win!</b> Devil's Hand — Tied! Split pot: <b>${formatGold(myPayout)}</b> 💰.`
+          : `<b>Pub Win!</b> Devil's Hand — Won <b>${formatGold(myPayout)}</b> 💰.`;
         window.logActivity?.('🃏', logMsg, '#4ec878');
         // Sync gold display from Firestore so the displayed balance is authoritative
         setTimeout(async () => {
           try {
             await window.refreshCharData?.();
             const g = window._charData?.gold ?? 0;
-            document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = g);
-            document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = g);
+            document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(g));
+            document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(g));
           } catch(e) { console.warn('[Pub] DH post-win gold sync failed:', e); }
         }, 2500);
         // The server clears a winner's debt together with the payout
@@ -2856,8 +2886,8 @@ function _spawnCoinRain() {
 function _setGoldDisplay(newGold) {
   if (_charData)        { _charData.gold = newGold; }
   if (window._charData) { window._charData.gold = newGold; }
-  document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = newGold);
-  document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = newGold);
+  document.getElementById('stat-gold') && (document.getElementById('stat-gold').textContent = formatGold(newGold));
+  document.getElementById('s-gold')    && (document.getElementById('s-gold').textContent    = formatGold(newGold));
 }
 
 // Re-read my gold from the server (used after refunds, which the server pays)

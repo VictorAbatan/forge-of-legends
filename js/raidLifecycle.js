@@ -35,6 +35,7 @@ window.resetBossRaid = function() {
   }
 
   window.showBossSelect();
+  window.FOLAudio?.setEncounter(null);
 };
 
 // ── Force-end a stuck raid (any member can call; leader clears Firestore for all) ──
@@ -77,6 +78,7 @@ window.forceEndRaid = async function() {
     window.showToast('Exited raid. Ask the leader to end it for everyone.', 'info');
   }
   window.showBossSelect();
+  window.FOLAudio?.setEncounter(null);
 };
 
 

@@ -2,7 +2,7 @@ import { createConsumableActions } from "./consumables.js?v=1";
 import { createEquipmentActions } from "./equipment.js?v=1";
 import { createInventorySystem, renderEquipPanel } from "./inventory.js?v=1";
 import { createMarketSystem } from "./market.js?v=2";
-import { renderItemArtwork } from "./item-art.js?v=2";
+import { renderItemArtwork } from "./item-art.js?v=3";
 import { createQuestSystem } from "./quests.js?v=1";
 import { createChatMentionSystem } from "./chatMentions.js?v=1";
 import { BOSS_LIST, loadFirestoreBosses } from "./bosses.js?v=1";
@@ -45,6 +45,8 @@ import {
   combatRegenAmount, lifestealChance,
 } from "./combat-stats.js?v=1";
 import { applySkill as applySharedBattleSkill } from "./battle-engine.js?v=1";
+import { formatGold } from "./formatting.js?v=1";
+import "./motion.js?v=1";
 
 // ═══════════════════════════════════════════════════
 //  INVENTORY WRITE QUEUE  (prevents race conditions)
@@ -731,7 +733,7 @@ window.renderFactionQuestsPanel = function(force) {
                   }
                   const r = res.result;
                   window.showToast(`Faction task fulfilled: ${quest.title}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
-                  logActivity('🛡️', `<b>Faction Quest Complete:</b> ${quest.title}. +${r.gold}💰 +${r.expGain} EXP`, '#c9a84c');
+                  logActivity('🛡️', `<b>Faction Quest Complete:</b> ${quest.title}. +${formatGold(r.gold)}💰 +${r.expGain} EXP`, '#c9a84c');
                 });
               }
             }
@@ -1591,14 +1593,22 @@ function _renderShrinePanel() {
   const isOwnShrine = shrineDeity === c.deity;
 
   // Resolve which deity this shrine belongs to for lore/icon
-  const activeDeity = isOwnShrine ? c.deity : shrineDeity;
-  const deityIcon   = DEITY_ICONS[activeDeity] || DEITY_ICONS[c.deity] || "⛩️";
+  const activeDeity = shrineDeity || c.deity;
   const lore        = DEITY_LORE[activeDeity]  || DEITY_LORE[c.deity] || {};
+  const deityArt    = DEITY_ART[activeDeity] || '';
 
   // Panel header
   const titleEl = document.getElementById('shrine-panel-title');
   const subEl   = document.getElementById('shrine-panel-subtitle');
-  if (titleEl) titleEl.textContent = isAtShrine ? `${deityIcon} Temple of ${activeDeity}` : '🛕 Deity Shrine';
+  const headerImage = document.getElementById('shrine-deity-image');
+  if (headerImage) {
+    headerImage.hidden = !isAtShrine || !isOwnShrine || !deityArt;
+    if (deityArt) {
+      headerImage.src = deityArt;
+      headerImage.alt = `${activeDeity} — ${lore.title || 'deity'}`;
+    }
+  }
+  if (titleEl) titleEl.textContent = isAtShrine ? `Temple of ${activeDeity}` : '🛕 Deity Shrine';
   if (subEl)   subEl.textContent   = isAtShrine ? (lore.title || '') : 'Travel to a deity shrine on the World Map.';
 
   // Show / hide state blocks
@@ -1611,10 +1621,16 @@ function _renderShrinePanel() {
 
   // ── Wrong shrine state ──
   if (isAtShrine && !isOwnShrine) {
-    const iconEl = document.getElementById('shrine-wrong-icon');
+    const imageEl = document.getElementById('shrine-wrong-image');
     const msgEl  = document.getElementById('shrine-wrong-msg');
-    if (iconEl) iconEl.textContent = deityIcon;
-    if (msgEl)  msgEl.textContent  = `You must be at ${c.deity}'s shrine to sacrifice. This is ${shrineDeity}'s shrine.`;
+    if (imageEl) {
+      imageEl.hidden = !deityArt;
+      if (deityArt) {
+        imageEl.src = deityArt;
+        imageEl.alt = `${activeDeity} — ${lore.title || 'deity'}`;
+      }
+    }
+    if (msgEl)  msgEl.textContent  = `You must be at ${c.deity || 'your deity'}'s shrine to sacrifice. This is ${shrineDeity}'s shrine.`;
     // Reset explore log
     const exploreLog = document.getElementById('shrine-explore-log');
     if (exploreLog) { exploreLog.style.display = 'none'; exploreLog.innerHTML = ''; }
@@ -1740,7 +1756,9 @@ window._doShrineExplore = async function() {
       logActivity('⚗️', `<b>Temple Explore:</b> Found <b>${mat}</b> at <b>${shrineDeity}'s shrine</b>.`, '#c9a84c');
       await _incrementQuest('gather', 1);
       logMsg = `<span style="color:#4fc870">✨ You found <b>${mat}</b>!</span>`;
-      window.showToast(`✨ Found: ${mat}`, 'success');
+      if (window.FOLScroll) window.FOLScroll.show({ title: `${shrineDeity.toUpperCase()}’S SHRINE`, icon: '✦', message: `The shrine grounds yielded ${mat}. It has been added to your inventory.`, size: 'compact', actions: [{ label: 'CONTINUE' }] });
+      else window.showToast(`✨ Found: ${mat}`, 'success');
+      window.FOLMotion?.play(logEl, 'reward', `shrine-find:${mat}:${Date.now()}`);
       // Re-render panel to update mat counts
       _renderShrinePanel();
     } else {
@@ -1790,6 +1808,7 @@ window._doShrineSacrifice = async function() {
     // The SERVER checks you are at YOUR deity's shrine, verifies every offering against the real
     // inventory, takes them and adds the Faith point in one write.
     await _itemAction('shrineSacrifice');
+    window.FOLMotion?.play(document.getElementById('panel-shrine'), 'glow', `shrine-sacrifice:${Date.now()}`);
     await refreshCharData();
     window._allInvItems = _charData.inventory;
     window._refreshInvDisplay?.();
@@ -1811,8 +1830,13 @@ window._doShrineSacrifice = async function() {
         ? ` — <b>${newTier.label} Choir ${newTier.choir}</b> reached!`
         : '';
     logActivity('🙏', `<b>Sacrifice Offered</b> at <b>${c.deity}'s shrine</b>. Faith: <b>${newFaith}</b>${eventLabel}.`, '#c9a84c');
-    if (tieredUp) window.showToast(`🎉 Mantle Ascension! You are now ${newTier.label}!`, 'success');
-    else if (choiredUp) window.showToast(`✨ ${newTier.label} — Choir ${newTier.choir}!`, 'success');
+    if (tieredUp) {
+      if (window.FOLScroll) window.FOLScroll.show({ title: 'MANTLE ASCENSION', icon: '✦', message: `Your faith has carried you into the ${newTier.label} mantle. Choir ${newTier.choir} is now yours.`, size: 'standard', actions: [{ label: 'CONTINUE' }] });
+      else window.showToast(`🎉 Mantle Ascension! You are now ${newTier.label}!`, 'success');
+    } else if (choiredUp) {
+      if (window.FOLScroll) window.FOLScroll.show({ title: 'A NEW CHOIR', icon: '✦', message: `${newTier.label} — Choir ${newTier.choir} has answered your devotion.`, size: 'standard', actions: [{ label: 'CONTINUE' }] });
+      else window.showToast(`✨ ${newTier.label} — Choir ${newTier.choir}!`, 'success');
+    }
 
     // ── Notify the deity if this was a Mantle ascension or Choir advancement ──
     if ((tieredUp || choiredUp) && c.deity) {
@@ -3160,6 +3184,7 @@ You will gain:
 
     logActivity('⬆️', `<b>Rank Ascension:</b> Advanced to <b>${newRank}</b>! Level reset to 1. +150 HP, +75 Mana, +25 Stat Points.`, '#c9a84c');
     window.showToast(`✦ You have ascended to ${newRank}!`, 'success');
+    window.FOLMotion?.play(document.getElementById('panel-character'), 'milestone', `rank-ascension:${newRank}:${Date.now()}`);
   } catch(e) {
     console.error('[doRankAscension]', e);
     window.showToast(e?.userAbort ? e.message : 'Ascension failed. Try again.', 'error');
@@ -3229,7 +3254,7 @@ async function startTravel({ dest, continent, cost, seconds }) {
 
   // Check gold
   const gold = _charData?.gold ?? 0;
-  if (gold < travelCost) { errEl.textContent = `Not enough gold. You have ${gold} coins.`; return; }
+  if (gold < travelCost) { errEl.textContent = `Not enough gold. You have ${formatGold(gold)} coins.`; return; }
 
   // Check not already traveling
   if (_charData?.travelingUntil?.toDate && _charData.travelingUntil.toDate() > new Date()) {
@@ -4499,6 +4524,9 @@ async function deleteMsg(docId, colPath) {
 window.deleteMsg = deleteMsg;
 
 function inkConfirm(message) {
+  if (window.FOLScroll?.confirm) {
+    return window.FOLScroll.confirm({ title: 'CONFIRM ACTION', message });
+  }
   // Remove any existing confirm modal
   document.getElementById("ink-confirm-modal")?.remove();
 
@@ -4736,12 +4764,17 @@ async function _finishRewardLocal(kr, drops, prevRank) {
     _syncAllDisplays(_charData);
   }
   if (kr.px.leveledUp) {
-    window.showToast(`🎉 LEVEL UP! Now Level ${kr.px.newLevel}!`, 'success');
+    showProgressionScroll(kr.px.newRank !== prevRank ? 'RANK ASCENSION' : 'LEVEL UP', `You have reached Level ${kr.px.newLevel}${kr.px.newRank !== prevRank ? ` and risen to ${kr.px.newRank}` : ''}.`, '✦');
     logActivity('⬆️', `<b>Level Up!</b> You reached <b>Level ${kr.px.newLevel}</b>.`, '#e8d070');
     if (kr.px.newRank !== prevRank) {
       logActivity('👑', `<b>Rank Ascension!</b> You are now <b>${kr.px.newRank}</b>.`, '#c9a84c');
     }
   }
+}
+
+function showProgressionScroll(title, message, icon = '✦') {
+  if (window.FOLScroll?.show) return window.FOLScroll.show({ title, message, icon, size: 'standard', actions: [{ label: 'CONTINUE' }] });
+  return window.showToast(`${title}: ${message}`, 'success');
 }
 
 // ═══════════════════════════════════════════════════
@@ -4846,6 +4879,7 @@ window._doGather = async function() {
     try { _res = await _itemAction('gather'); }
     finally { window._gatherWritePending = false; }
     const found = _res.found, rarity = _res.rarity, count = _res.count;
+    window.FOLMotion?.play(logEl, 'reward', `gather:${found}:${Date.now()}`);
     const newProfLvl = _res.prof.lvl, leveledProf = _res.prof.leveled;
     const companionLeveledUp = !!_res.companion?.leveled, companionLevel = _res.companion?.lvl;
 
@@ -4870,6 +4904,7 @@ window._doGather = async function() {
     if (companionLeveledUp) {
       logLines.push(`<div class="gather-log-entry success">🐾 <b>Your companion leveled up!</b> Now Level ${companionLevel}!</div>`);
       window.showToast(`Your companion has reached Level ${companionLevel}.`, "success");
+      window.FOLMotion?.play(document.getElementById('prof-companion'), 'milestone', `companion-level:${companionLevel}:${Date.now()}`);
       logActivity('🐾', `<b>Companion Level Up!</b> Now Level ${companionLevel}.`, '#70c090');
     }
     if (_charData.companion) {
@@ -5018,7 +5053,7 @@ window.saveBioChange = async function() {
   }
 };
 
-function set(id, val)    { const e = document.getElementById(id); if (e) { e.textContent = val; } else { console.warn('[SET] Element not found:', id); } }
+function set(id, val)    { const e = document.getElementById(id); if (e) { e.textContent = ['stat-gold','s-gold','market-gold-display'].includes(id) ? formatGold(val) : val; } else { console.warn('[SET] Element not found:', id); } }
 function css(id, p, v)   { const e = document.getElementById(id); if (e) { e.style[p] = v; } else { console.warn('[CSS] Element not found:', id); } }
 function escapeHtml(str) { const d = document.createElement("div"); d.textContent = str; return d.innerHTML; }
 function chatJsArg(value) { return escapeHtml(JSON.stringify(String(value ?? ""))); }
@@ -5499,7 +5534,7 @@ window.startBestowWatcher = function() {
       const gold       = data.lastBestowGold  ?? 0;
       const itemsAdded = data.lastBestowItems ?? 0;
       const parts = [];
-      if (gold > 0)       parts.push(`+${gold.toLocaleString()}💰`);
+      if (gold > 0)       parts.push(`+${formatGold(gold)}💰`);
       if (itemsAdded > 0) parts.push(`+${itemsAdded} item${itemsAdded > 1 ? 's' : ''}`);
       const msg = parts.length ? parts.join(', ') : 'resources';
       window.showToast(`✨ Divine Bestowment: ${msg}`, 'success');
@@ -6111,13 +6146,21 @@ function showMemberActionsModal(member, leaderName) {
 
 // Assign leave task (leader only)
 window.assignLeaveTask = async function(memberUid) {
-  const task = prompt('Enter the leave task for this member:');
+  const task = window.FOLScroll?.prompt
+    ? await window.FOLScroll.prompt({ title: 'ASSIGN A LEAVE TASK', message: 'Write a brief task for this faction member.', label: 'Leave task', placeholder: 'Enter the assigned task…', submitLabel: 'ASSIGN' })
+    : prompt('Enter the leave task for this member:');
   if (!task) return;
   // The SERVER checks you really lead this faction and that the member is in it.
   try { await _itemAction('assignLeaveTask', { memberUid, task }); }
-  catch (e) { alert(e?.userAbort ? e.message : 'Could not assign the task. Try again.'); return; }
-  alert('Leave task assigned!');
+  catch (e) {
+    const message = e?.userAbort ? e.message : 'Could not assign the task. Try again.';
+    if (window.FOLScroll) window.FOLScroll.show({ title: 'TASK NOT ASSIGNED', icon: '⚠', message, size: 'compact', actions: [{ label: 'CLOSE', className: 'btn-secondary' }] });
+    else window.showToast(message, 'error');
+    return;
+  }
   document.getElementById('member-actions-modal')?.remove();
+  if (window.FOLScroll) window.FOLScroll.show({ title: 'TASK ASSIGNED', icon: '✦', message: 'The faction member has received the leave task.', size: 'compact', actions: [{ label: 'CONTINUE' }] });
+  else window.showToast('Leave task assigned!', 'success');
 };
 
 // Leave a faction
@@ -7606,7 +7649,7 @@ window._showAutoBattleSummary = function(kind) {
       ${se.reason ? `<div style="text-align:center;font-size:.85rem;color:var(--ash,#9a9078);margin-bottom:10px">${esc(se.reason)}</div>` : '<div style="margin-bottom:10px"></div>'}
       ${row('Zone', esc(se.zone || '—'))}
       ${row('Monsters slain', se.kills)}
-      ${row('Gold earned', se.gold.toLocaleString() + ' 💰')}
+      ${row('Gold earned', formatGold(se.gold) + ' 💰')}
       ${row('EXP earned', se.xp.toLocaleString())}
       ${se.levelUps ? row('Level-ups', '🎉 ' + se.levelUps) : ''}
       ${row('Time', dur)}
@@ -7983,6 +8026,7 @@ function showBattleResult(d) {
   const resultEl = document.getElementById('battle-result');
   if (resultEl) {
     resultEl.style.display = 'block';
+    window.FOLMotion?.play(resultEl, 'milestone', `battle-result:${d?.id || d?.battleId || `${d?.won ? 'win' : 'result'}:${Date.now()}`}`);
     resultEl.style.visibility = 'visible';
     resultEl.style.opacity = '1';
     setTimeout(() => resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
@@ -7996,7 +8040,7 @@ function showBattleResult(d) {
     const monsterName = d.monster?.name || d.battle?.monster?.name || 'your foe';
     const gold = Number(d.drops?.gold ?? d.rewards?.drops?.gold ?? 0);
     const exp = Number(d.expGain ?? d.rewards?.expGain ?? 0);
-    window.showToast(`Victory is yours! ${monsterName} has fallen; you claim ${gold} gold and ${exp} EXP.`, 'success');
+    window.showToast(`Victory is yours! ${monsterName} has fallen; you claim ${formatGold(gold)} gold and ${exp} EXP.`, 'success');
   }
 
   const logEl = document.getElementById('battle-result-log');
@@ -8016,7 +8060,7 @@ function showBattleResult(d) {
     Object.assign(_charData, d.updates);
     window._charData = _charData;
     if (d.leveledUp) {
-      window.showToast(`🎉 LEVEL UP! Now Level ${d.newLevel} ${d.newRank}!`, 'success');
+      showProgressionScroll(d.newRank ? 'LEVEL & RANK ASCENSION' : 'LEVEL UP', `You have reached Level ${d.newLevel}${d.newRank ? ` and risen to ${d.newRank}` : ''}.`, '✦');
     }
   }
   // Always sync HP/mana/gold/xp from latest charData
@@ -9158,7 +9202,7 @@ window.doCraft = async function(npc, recipeName) {
     const cost = otherRecipe.cost || 0;
     const gold = window._charData?.gold || 0;
     if (gold < cost) {
-      window.showToast(`Not enough gold. Need ${cost} coins.`, 'error');
+      window.showToast(`Not enough gold. Need ${formatGold(cost)} coins.`, 'error');
       return;
     }
     showCraftingModal(recipeName);
@@ -9166,7 +9210,8 @@ window.doCraft = async function(npc, recipeName) {
       // The SERVER checks the price and your gold and adds the potion (same shop the vendors use).
       await httpsCallable(functions, 'buyFromShop')({ itemName: recipeName, qty: 1 });
       showCraftingResult(`${recipeName} purchased and added to your inventory.`);
-      logActivity('🧪', `<b>Purchased:</b> ${recipeName} for ${cost} coins.`, '#a09080');
+      window.FOLMotion?.play(document.querySelector('#panel-crafting .crafting-result-message'), 'reward', `brew-purchase:${recipeName}:${Date.now()}`);
+      logActivity('🧪', `<b>Purchased:</b> ${recipeName} for ${formatGold(cost)} coins.`, '#a09080');
       await refreshCharData();
       setTimeout(hideCraftingModal, 1700);
     } catch (err) {
@@ -9181,6 +9226,7 @@ window.doCraft = async function(npc, recipeName) {
   try {
     const result = await fnCraftItem({ npc, recipeName });
     showCraftingResult(`${recipeName} crafted and added to your inventory.`);
+    window.FOLMotion?.play(document.querySelector('#panel-crafting .crafting-result-message'), 'reward', `craft:${recipeName}:${Date.now()}`);
     logActivity('🔨', `<b>Crafted:</b> ${recipeName} at ${npc}.`, '#a09080');
     await refreshCharData();
     // Stamp iid on crafted equipment (Cloud Function writes to Firestore directly)
@@ -9566,9 +9612,6 @@ function _syncAllDisplays(c) {
   set('s-mana',  `${mana} / ${manaMax}`);
   set('s-gold',  gold);
   set('s-xp',    `${xp} / ${xpMax}`);
-  set('s-level', `Level ${_dispLvl}`);
-  set('s-rank',  rank);
-  set('s-loc',   loc);
   // Sidebar XP bar
   set('sb-xp',   `${xp} / ${xpMax}`);
   css('sb-xpfill', 'width', Math.min(100, Math.round((xp / xpMax) * 100)) + '%');
@@ -10059,6 +10102,7 @@ window.chooseCompanion = async function(index) {
     window._charData.companionLevel = 1;
     window._charData.companionExp = 0;
     window.renderCompanionPanel();
+    window.FOLMotion?.play(document.querySelector('#panel-companion .companion-card'), 'reward', `companion-choice:${name}:${Date.now()}`);
     const switchMsg = isSwitch ? ' (Companion Change Potion consumed)' : '';
     window.showToast(`${name} now travels at your side.${switchMsg}`, 'success');
     logActivity('🐾', `<b>Companion ${isSwitch ? 'Switched' : 'Chosen'}!</b> ${name} joined your journey.`, '#c9a84c');
@@ -10158,15 +10202,16 @@ async function _showExploreEvent(ev) {
   try { await refreshCharData(); } catch (_) {}
   set('stat-gold', _charData?.gold ?? 0); set('s-gold', _charData?.gold ?? 0);
   if (ev.kind === 'robbed') {
-    window.showToast(`You've been robbed! Lost ${ev.gold} coins.`, 'error');
-    logActivity('💰', `<b>You've Been Robbed!</b> A shadow slipped past you and made off with <b>${ev.gold} coins</b>.`, '#e05555');
+    window.showToast(`You've been robbed! Lost ${formatGold(ev.gold)} coins.`, 'error');
+    logActivity('💰', `<b>You've Been Robbed!</b> A shadow slipped past you and made off with <b>${formatGold(ev.gold)} coins</b>.`, '#e05555');
   } else if (ev.kind === 'stranger') {
     window._allInvItems = _charData.inventory; window._refreshInvDisplay?.();
-    window.showToast(`A Kind Stranger gifted you ${ev.gold} coins and a ${ev.item}!`, 'success');
-    logActivity('🤝', `<b>A Kind Stranger</b> crossed your path and left you <b>${ev.gold} coins</b> and a <b>${ev.item}</b>.`, '#70c090');
+    window.showToast(`A Kind Stranger gifted you ${formatGold(ev.gold)} coins and a ${ev.item}!`, 'success');
+    logActivity('🤝', `<b>A Kind Stranger</b> crossed your path and left you <b>${formatGold(ev.gold)} coins</b> and a <b>${ev.item}</b>.`, '#70c090');
   } else if (ev.kind === 'loot') {
-    window.showToast(`Hidden Loot! Found ${ev.gold} coins!`, 'success');
-    logActivity('📦', `<b>Hidden Loot!</b> You stumbled upon a concealed stash containing <b>${ev.gold} coins</b>.`, '#c9a84c');
+    window.showToast(`Hidden Loot! Found ${formatGold(ev.gold)} coins!`, 'success');
+    window.FOLMotion?.play(document.getElementById('toast'), 'reward', `explore-loot:${ev.eventId || `${ev.gold}:${Date.now()}`}`);
+    logActivity('📦', `<b>Hidden Loot!</b> You stumbled upon a concealed stash containing <b>${formatGold(ev.gold)} coins</b>.`, '#c9a84c');
   } else if (ev.kind === 'traveler') {
     window.showToast('You encountered a Lost Traveler. Your bond with a local NPC grows.', 'info');
     logActivity('🧭', `<b>Lost Traveler</b> — You helped a wandering stranger find their way. Your reputation in the region improves.`, '#5b9fe0');

@@ -1,0 +1,143 @@
+/* Shared medieval scroll presentation. The host modal continues to own its
+   data, callbacks, backdrop and sizing; this file only supplies the surface. */
+.fol-scroll-surface {
+  --fol-roll-height: clamp(28px, 3.6vw, 42px);
+  --fol-paper-ink: #352719;
+  position: relative !important;
+  isolation: isolate;
+  overflow: auto !important;
+  overscroll-behavior: contain;
+  max-height: min(88dvh, 920px) !important;
+  color: var(--fol-paper-ink) !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: 0 24px 66px rgba(0,0,0,.58), 0 0 0 1px rgba(222,183,105,.35) !important;
+  padding: calc(var(--fol-roll-height) + 12px) clamp(22px, 4vw, 42px) calc(var(--fol-roll-height) + 14px) !important;
+  clip-path: polygon(3% 0,97% 0,98% 1%,97.4% 3%,98.2% 6%,97.5% 9%,98.3% 13%,97.5% 19%,98.2% 25%,97.5% 32%,98.1% 40%,97.4% 48%,98.2% 56%,97.5% 64%,98.1% 73%,97.5% 81%,98.2% 89%,97.4% 96%,97% 100%,3% 100%,2.5% 98%,3.1% 94%,2.4% 88%,3% 81%,2.5% 74%,3.1% 65%,2.5% 57%,3.1% 48%,2.4% 40%,3.1% 32%,2.5% 24%,3.1% 16%,2.5% 9%,3.2% 4%);
+}
+
+.fol-scroll-surface::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background-color: #d7bd84;
+  background-image:
+    url("../assets/parchment-grain.svg"),
+    radial-gradient(ellipse at 8% 18%, rgba(119,71,30,.17), transparent 25%),
+    radial-gradient(ellipse at 90% 72%, rgba(116,67,28,.13), transparent 27%),
+    linear-gradient(90deg, rgba(94,54,24,.22), transparent 5%, rgba(255,247,218,.35) 48%, transparent 94%, rgba(91,52,26,.22)),
+    linear-gradient(180deg,#d3b579 0%,#ead9aa 13%,#ddc590 52%,#ead8a7 86%,#c9aa6e 100%);
+  background-size: 256px 256px, auto, auto, auto, auto;
+  box-shadow: inset 0 0 22px rgba(81,48,24,.22), inset 0 0 4px rgba(66,40,22,.38);
+}
+
+.fol-scroll-surface > .fol-scroll-roller {
+  position: sticky;
+  z-index: 5;
+  display: block;
+  width: calc(100% + clamp(22px, 4vw, 42px) * 2 + 10px);
+  height: var(--fol-roll-height);
+  margin-left: calc(clamp(22px, 4vw, 42px) * -1 - 5px);
+  pointer-events: none;
+  border-radius: 50% / 42%;
+  background:
+    radial-gradient(ellipse at 50% 12%, rgba(255,224,156,.57), transparent 25%),
+    linear-gradient(180deg,#5e3823 0%,#97633a 13%,#70452b 27%,#3f2b20 50%,#815333 72%,#4b3020 90%,#281d17 100%);
+  border: 1px solid rgba(49,31,19,.82);
+  box-shadow: 0 6px 9px rgba(53,31,17,.42), inset 0 2px 2px rgba(255,224,163,.28), inset 0 -3px 4px rgba(19,13,9,.55);
+}
+.fol-scroll-roller--top { top: calc(var(--fol-roll-height) * -1 - 6px); margin-bottom: 5px; }
+.fol-scroll-roller--bottom { bottom: calc(var(--fol-roll-height) * -1 - 6px); margin-top: 5px; }
+.fol-scroll-surface > .fol-scroll-roller::before,
+.fol-scroll-surface > .fol-scroll-roller::after {
+  content: "";
+  position: absolute;
+  top: 15%;
+  width: clamp(12px, 2vw, 22px);
+  height: 70%;
+  border: 1px solid rgba(42,26,16,.75);
+  border-radius: 40%;
+  background: linear-gradient(90deg,#2d2018,#a97848 24%,#553723 54%,#b17b46 76%,#34231a);
+  box-shadow: 0 1px 3px rgba(0,0,0,.5);
+}
+.fol-scroll-surface > .fol-scroll-roller::before { left: -7px; }
+.fol-scroll-surface > .fol-scroll-roller::after { right: -7px; }
+
+.fol-scroll-surface > :not(.fol-scroll-roller) {
+  position: relative;
+  z-index: 1;
+  color: var(--fol-paper-ink);
+  animation: fol-scroll-content-in .32s ease-out both;
+  animation-delay: .25s;
+}
+.fol-scroll-surface :is(h1,h2,h3,.confirm-modal-title,.travel-modal-title,.sell-modal-title,.deity-modal-title,.battle-result-title,.quest-title) {
+  color: #50351d !important;
+  text-shadow: 0 1px rgba(255,244,208,.55);
+}
+.fol-scroll-surface :is(p,.confirm-modal-desc,.travel-modal-dest,.deity-modal-desc,.battle-result-log-line,label) { color: #493821 !important; }
+.fol-scroll-surface .fol-scroll-title { margin: 0 0 14px; text-align: center; font-size: clamp(1.05rem, 2vw, 1.45rem); letter-spacing: .08em; }
+.fol-scroll-surface .fol-scroll-emblem { margin: 0 auto 10px; text-align: center; font-size: 2rem; }
+.fol-scroll-surface .fol-scroll-message { margin: 0 0 18px; line-height: 1.65; white-space: pre-line; color: #493821 !important; }
+.fol-scroll-surface .fol-scroll-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 18px; }
+.fol-scroll-surface .fol-scroll-actions button,
+.fol-scroll-surface .fol-scroll-dismiss { min-width: 112px; }
+.fol-scroll-surface button {
+  color: #3b2919 !important;
+  border-color: rgba(95,65,32,.55) !important;
+  background: linear-gradient(180deg,rgba(249,231,184,.88),rgba(205,174,113,.93)) !important;
+  box-shadow: inset 0 1px rgba(255,250,225,.65), 0 2px 5px rgba(74,48,24,.19);
+}
+.fol-scroll-surface button:hover { background: linear-gradient(180deg,#fff0c7,#d6b56f) !important; }
+.fol-scroll-surface :is(.btn-primary,.ink-confirm-ok,.trade-confirm-btn) { background: linear-gradient(180deg,#d1ad5c,#b88c3d) !important; }
+.fol-scroll-surface :is(.btn-secondary,.btn-ghost,.ink-confirm-cancel,.trade-modal-close,.fol-scroll-dismiss) { background: linear-gradient(180deg,#eee0bb,#d5c195) !important; }
+.fol-scroll-surface :is(.danger-btn,.btn-danger) { color: #782f22 !important; border-color: rgba(120,47,34,.55) !important; }
+.fol-scroll-surface input,
+.fol-scroll-surface select,
+.fol-scroll-surface textarea {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 7px;
+  padding: 10px 12px;
+  border: 1px solid rgba(103,73,43,.46);
+  border-radius: 2px;
+  color: #372719 !important;
+  background: rgba(255,248,224,.62) !important;
+  border-color: rgba(103,73,43,.46) !important;
+}
+.fol-scroll-surface label { display: block; color: #493821 !important; line-height: 1.5; }
+.fol-scroll-surface .fol-scroll-roller { animation: none !important; }
+.fol-scroll-surface.is-opening { animation: fol-scroll-unfurl .68s cubic-bezier(.2,.72,.24,1) both; transform-origin: top center; }
+.fol-scroll-surface.is-closing { animation: fol-scroll-refurl .34s cubic-bezier(.55,.02,.8,.35) both; transform-origin: top center; pointer-events: none; }
+.fol-scroll-surface.is-opening > .fol-scroll-roller--bottom { animation: fol-scroll-bottom-roll .68s cubic-bezier(.2,.72,.24,1) both; }
+.fol-scroll-surface.is-closing > .fol-scroll-roller--bottom { animation: fol-scroll-bottom-refurl .34s cubic-bezier(.55,.02,.8,.35) both; }
+.fol-scroll-surface[data-fol-scroll-size="compact"] { width: min(92vw, 440px) !important; }
+.fol-scroll-surface[data-fol-scroll-size="standard"] { width: min(94vw, 680px) !important; }
+.fol-scroll-surface[data-fol-scroll-size="large"] { width: min(96vw, 980px) !important; }
+
+@keyframes fol-scroll-unfurl {
+  0% { clip-path: inset(0 0 87% 0); filter: drop-shadow(0 8px 5px rgba(0,0,0,.5)); }
+  18% { clip-path: inset(0 0 73% 0); }
+  68% { clip-path: inset(0 0 18% 0); }
+  100% { clip-path: polygon(3% 0,97% 0,98% 1%,97.4% 3%,98.2% 6%,97.5% 9%,98.3% 13%,97.5% 19%,98.2% 25%,97.5% 32%,98.1% 40%,97.4% 48%,98.2% 56%,97.5% 64%,98.1% 73%,97.5% 81%,98.2% 89%,97.4% 96%,97% 100%,3% 100%,2.5% 98%,3.1% 94%,2.4% 88%,3% 81%,2.5% 74%,3.1% 65%,2.5% 57%,3.1% 48%,2.4% 40%,3.1% 32%,2.5% 24%,3.1% 16%,2.5% 9%,3.2% 4%); filter: drop-shadow(0 19px 20px rgba(0,0,0,.35)); }
+}
+@keyframes fol-scroll-refurl { to { clip-path: inset(0 0 87% 0); filter: drop-shadow(0 8px 5px rgba(0,0,0,.5)); } }
+@keyframes fol-scroll-bottom-roll { from { transform: translateY(calc(var(--fol-roll-height) * -1 - 4px)); } to { transform: translateY(0); } }
+@keyframes fol-scroll-bottom-refurl { to { transform: translateY(calc(var(--fol-roll-height) * -1 - 4px)); } }
+@keyframes fol-scroll-content-in { from { opacity: 0; } to { opacity: 1; } }
+
+@media (max-width: 600px) {
+  .fol-scroll-surface { --fol-roll-height: 28px; max-width: 96vw !important; max-height: min(88dvh, 920px) !important; padding: 38px 22px 40px !important; }
+  .fol-scroll-surface[data-fol-scroll-size="compact"],
+  .fol-scroll-surface[data-fol-scroll-size="standard"],
+  .fol-scroll-surface[data-fol-scroll-size="large"] { width: min(96vw, 680px) !important; }
+  .fol-scroll-surface > .fol-scroll-roller { width: calc(100% + 54px); margin-left: -27px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fol-scroll-surface.is-opening, .fol-scroll-surface.is-closing,
+  .fol-scroll-surface.is-opening > .fol-scroll-roller--bottom,
+  .fol-scroll-surface.is-closing > .fol-scroll-roller--bottom,
+  .fol-scroll-surface > :not(.fol-scroll-roller) { animation-duration: .01ms !important; animation-delay: 0ms !important; }
+}

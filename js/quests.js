@@ -593,6 +593,7 @@ async function _checkDailyCompletion(id) {
     window._bonusClaimed = !!r.bonus;
     await _finishRewardLocal(r, { gold: r.gold + (r.bonusGold || 0), items: r.given }, prevRank);
     window.showToast(`Quest fulfilled: ${q.label}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
+    window.FOLMotion?.play(document.getElementById('toast'), 'milestone', `daily-quest:${id}:${new Date().toDateString()}`);
     logActivity('📋', `<b>Daily Quest Complete:</b> ${q.label}. +${r.gold}💰 +${r.expGain} EXP`, '#70c090');
     if (r.bonusGold) {
       window.showToast(`The day's tasks are done. Your bonus of ${r.bonusGold} gold is yours.`, "success");
@@ -610,7 +611,9 @@ async function _checkDailyCompletion(id) {
 // The server also writes the completedBy log on the quest document.
 async function _completeStoryQuest(q, r) {
   if (!window._storyProgress[q.id]) window._storyProgress[q.id] = { count: 0, done: false, locations: new Set() };
-  window.showToast(`Story fulfilled: ${q.title}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
+  if (window.FOLScroll) window.FOLScroll.show({ title: 'STORY FULFILLED', icon: '📜', message: `${q.title}\n\nYou claim ${Number(r.gold || 0).toLocaleString()} gold and ${Number(r.expGain || 0).toLocaleString()} EXP.`, size: 'standard', actions: [{ label: 'CONTINUE' }] });
+  else window.showToast(`Story fulfilled: ${q.title}. You claim ${r.gold} gold and ${r.expGain} EXP.`, "success");
+  window.FOLMotion?.play(document.getElementById('toast'), 'milestone', `story-quest:${q.id}`);
   logActivity('📖', `<b>Story Quest Complete:</b> ${q.title}. +${r.gold}💰 +${r.expGain} EXP`, '#c9a84c');
 }
 

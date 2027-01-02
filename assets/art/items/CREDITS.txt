@@ -10,4 +10,12 @@ https://markgosbell.itch.io/75-free-rpg-item-icons-png-or-svg
 License: Creative Commons Zero v1.0 Universal (CC0), as stated on the creator's itch.io page. The creator states that no generative AI was used.
 This project uses selected PNG icons from the pack.
 
+Limofeus, “Hand drawn dungeon icon pack”
+https://limofeus.itch.io/handdrawniconpack
+License: CC0, as stated on the creator's itch.io page. The creator describes the pack as hand-drawn and states that no generative AI was used.
+This project includes the pack's transparent Cartoony item icons, cropped to their artwork and recolored with CSS.
+
+Forge of Legends item-specific artwork
+The remaining catalog items use original, locally generated SVG line drawings made for this project. Their silhouettes are selected by item family and each item has its own file.
+
 No gameplay data or item definitions were changed for this art migration.

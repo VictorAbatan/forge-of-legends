@@ -256,9 +256,11 @@ function createGameHandlers({ db, FieldValue, HttpsError, getItemType, rng = Mat
       const g = gold(c);
       if (!Number.isSafeInteger(g)) throw fail("failed-precondition", "Your gold balance is outside the supported range.");
       if (g < bet) throw fail("failed-precondition", `Not enough gold. You have ${g}.`);
-      const playerRoll = Math.floor(rng() * 6) + 1;
+      // The player chooses a face; only Rowan rolls. Keep the response field
+      // for the player's die so the existing view can show their chosen face.
+      const playerRoll = pick;
       const houseRoll = Math.floor(rng() * 6) + 1;
-      const won = playerRoll === pick;
+      const won = houseRoll === pick;
       const net = won ? bet * HOUSE_MULTIPLIER - bet : -bet;
       const nextGold = g + net;
       if (!Number.isSafeInteger(nextGold)) throw fail("failed-precondition", "This wager would exceed the supported gold range.");

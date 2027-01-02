@@ -23,6 +23,8 @@ function _showRaidResult() {
   // Show result as fixed centered overlay (needs flex for centering)
   const resultEl = document.getElementById('raid-result');
   resultEl.style.display = 'flex';
+  window.FOLMotion?.play(resultEl, 'milestone', `raid-result:${s.runId}:${s.status}`);
+  window.FOLAudio?.setEncounter(null);
 
   const isWin = s.status === 'victory';
   document.getElementById('raid-result-icon').textContent  = isWin ? '🏆' : '💀';

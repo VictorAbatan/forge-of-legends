@@ -1,0 +1,24 @@
+Fantasy RPG SFX (Free) - License
+Copyright (c) 2026 SdavGha
+
+The sounds in this pack were generated with AI (Stable Audio Open Small by Stability AI,
+run locally under the Stability AI Community License) and every sound was picked by a
+person for the game Tower & Trail. It is tagged as AI-generated on itch.io.
+
+Powered by Stability AI.
+
+What you can do
+- Use the sounds in your own games, videos and projects, free or commercial, as many times as you like
+- Edit, cut, pitch, layer and mix them with your own audio
+- No attribution required
+
+What you can't do
+- Resell or share the sound files themselves, on their own or in another sound pack, even if edited
+- Use the sounds to train AI or machine learning models
+- Claim the sounds were recorded or made by hand without AI
+
+Please note
+- This is a non-exclusive licence: anyone can download and use the same pack
+- Because the sounds were made with AI, I can't promise they are protected by copyright,
+  or that no similar sound exists elsewhere
+- Provided "as is", without warranty of any kind

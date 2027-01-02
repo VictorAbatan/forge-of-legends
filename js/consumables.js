@@ -50,6 +50,7 @@ async function _useItemInner(itemName, kind) {
     syncAllDisplays(getCharData());
     window._refreshInvDisplay();
     window.showToast('💀➡️✨ Resurrection Potion used — you have returned!', 'success');
+    window.FOLMotion?.play(document.getElementById('toast'), 'reward', `consumable:${itemName}:${Date.now()}`);
     logActivity('💀', `Used a <b>Resurrection Potion</b> and returned from death.`, '#c9a84c');
     return;
   }
@@ -93,7 +94,10 @@ async function _useItemInner(itemName, kind) {
   syncAllDisplays(getCharData());
   window._refreshInvDisplay(); // re-render keeping the active tab filter
 
-  if (toastMsg) window.showToast(toastMsg, 'success');
+  if (toastMsg) {
+    window.showToast(toastMsg, 'success');
+    window.FOLMotion?.play(document.getElementById('toast'), 'confirm', `consumable:${itemName}:${Date.now()}`);
+  }
   await incrementQuest(kind, 1);
   logActivity('🧪', `Used <b>${itemName}</b>.`, '#888');
   // Re-render potion strip if battle is active

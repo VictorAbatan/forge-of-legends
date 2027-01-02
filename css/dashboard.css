@@ -1357,6 +1357,7 @@
   align-items: center;
   justify-content: center;
   background: rgba(0,0,0,0.72);
+  z-index: 12000 !important;
 }
 .equip-modal-box {
   background: var(--ink2);
@@ -1365,7 +1366,7 @@
   padding: 22px 20px 18px;
   width: 320px;
   max-width: calc(100vw - 32px);
-  max-height: 80vh;
+  max-height: min(80vh, 760px);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1384,6 +1385,7 @@
 .equip-modal-list {
   overflow-y: auto;
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1461,6 +1463,35 @@
 }
 .equip-modal-actions button {
   flex: 1;
+}
+
+@media (max-width: 768px) {
+  .equip-modal { padding: 16px; }
+  .equip-modal-box {
+    width: min(440px, calc(100vw - 32px));
+    max-width: 100%;
+    max-height: min(84dvh, 720px);
+    padding: 18px 16px 14px;
+  }
+  .equip-modal-list { max-height: min(52dvh, 430px); }
+}
+
+.shrine-panel-header { display:flex; align-items:center; gap:16px; }
+.shrine-panel-heading { min-width:0; }
+.shrine-deity-image {
+  width:clamp(76px, 13vw, 132px);
+  height:clamp(76px, 13vw, 132px);
+  flex:0 0 auto;
+  object-fit:cover;
+  border:1px solid var(--border-bright);
+  border-radius:12px;
+  box-shadow:0 8px 24px rgba(0,0,0,.38);
+}
+.shrine-wrong-deity-image-wrap { display:flex; justify-content:center; margin:0 auto 12px; }
+.shrine-wrong-deity-image { width:clamp(112px, 30vw, 180px); height:clamp(112px, 30vw, 180px); object-fit:cover; border:1px solid var(--border-bright); border-radius:14px; box-shadow:0 8px 24px rgba(0,0,0,.38); }
+@media (max-width: 480px) {
+  .shrine-panel-header { align-items:flex-start; gap:12px; }
+  .shrine-deity-image { width:72px; height:72px; }
 }
 
 /* ── Stat allocation ── */

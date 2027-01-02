@@ -28,6 +28,18 @@ const MIN_PLAYERS = 3;
 const MAX_PLAYERS = 4;
 const ADVANCE_DELAY_MS = 3000;   // the client waits 4 s; a little tolerance for clock drift
 
+function formatGold(value) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return "0";
+  const abs = Math.abs(amount);
+  if (abs < 1000) return Math.round(amount).toLocaleString("en-US");
+  const suffixes = ["", "k", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No"];
+  const tier = Math.min(suffixes.length - 1, Math.floor(Math.log(abs) / Math.log(1000)));
+  const scaled = Number((abs / (1000 ** tier)).toPrecision(3));
+  const sign = amount < 0 ? "−" : "";
+  return `${sign}${scaled}${suffixes[tier]}`;
+}
+
 function buildDeck() {
   const deck = [];
   for (const id of CARD_IDS) for (let i = 0; i < 3; i++) deck.push(`${id}_${i}`);
@@ -103,7 +115,7 @@ function scoreGame({ players, totalPrize }) {
   const notifs = [];
   if (isTie) {
     notifs.push(`🤝 Tie! ${names} each won ${topWins} round${topWins !== 1 ? "s" : ""} — pot split!`);
-    top.forEach((p) => notifs.push(`💰 ${p.name}: +${splitPayouts[p.uid].toLocaleString("en-US")} 💰`));
+    top.forEach((p) => notifs.push(`💰 ${p.name}: +${formatGold(splitPayouts[p.uid])} 💰`));
   } else {
     notifs.push(`🏆 ${top[0].name} wins DEVIL'S HAND with ${topWins} round${topWins !== 1 ? "s" : ""} won!`);
     notifs.push(`💰 Total prize: ${totalPrize.toLocaleString("en-US")} 💰`);

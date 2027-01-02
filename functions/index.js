@@ -2083,8 +2083,8 @@ exports.createPubGame = onCall(CALL_OPTS, async (request) => {
 
     const gameRef    = db.collection("pubGames").doc();
     const playerEntry = gameType === "tavern-dice"
-      ? { uid, name: playerName || char.name, pick: playerPick, bet }
-      : { uid, name: playerName || char.name, bet, roll: null };
+      ? { uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", pick: playerPick, bet }
+      : { uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", bet, roll: null };
 
     tx.set(gameRef, {
       gameType,
@@ -2160,8 +2160,8 @@ exports.joinPubGame = onCall(CALL_OPTS, async (request) => {
       throw new HttpsError("failed-precondition", "Table is full.");
 
     const playerEntry = game.gameType === "tavern-dice"
-      ? { uid, name: playerName || char.name, pick: playerPick, bet }
-      : { uid, name: playerName || char.name, bet, roll: null };
+      ? { uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", pick: playerPick, bet }
+      : { uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", bet, roll: null };
 
     tx.update(gameRef, {
       players: FieldValue.arrayUnion(playerEntry),
@@ -2244,6 +2244,7 @@ exports.rollPubGame = onCall(CALL_OPTS, async (request) => {
       rollResult,
       winnerUid:   winner.uid,
       winnerName:  winner.name,
+      winnerAvatarUrl: winner.avatarUrl || "",
       prize,
       goldSettled: false,   // settlePubGame trigger will flip this and award gold
       completedAt: FieldValue.serverTimestamp(),
@@ -2298,7 +2299,7 @@ exports.createDevilsHandGame = onCall(CALL_OPTS, async (request) => {
       round:         0,
       tableCards:    [],
       hands:         {},
-      players:       [{ uid, name: playerName || char.name, status: "waiting", totalBet: 0, roundsWon: 0 }],
+      players:       [{ uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", status: "waiting", totalBet: 0, roundsWon: 0 }],
       turnOrder:     [],
       currentTurn:   0,
       roundPot:      0,
@@ -2366,7 +2367,7 @@ exports.joinDevilsHandGame = onCall(CALL_OPTS, async (request) => {
     if (game.players.length >= 4)
       throw new HttpsError("failed-precondition", "Table is full. (4 players max)");
 
-    const newPlayer = { uid, name: playerName || char.name, status: "waiting", totalBet: 0, roundsWon: 0 };
+    const newPlayer = { uid, name: playerName || char.name, avatarUrl: char.avatarUrl || "", status: "waiting", totalBet: 0, roundsWon: 0 };
 
     tx.update(gameRef, {
       players:       FieldValue.arrayUnion(newPlayer),

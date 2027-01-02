@@ -66,7 +66,11 @@ function startBossRaid(party, bossTemplate) {
     currentTurnIdx: 0, // index into party array whose turn it is
   };
 
-  setRaidState(raidState); showArena();
+  setRaidState(raidState);
+  showArena();
+  const isDeityEncounter = /deity|god|divine/i.test(boss.name || '');
+  window.FOLAudio?.setEncounter(isDeityEncounter ? 'deity' : 'boss');
+  window.FOLMotion?.play(document.getElementById('boss-raid-arena'), isDeityEncounter ? 'glow' : 'encounter', `raid-start:${raidState.runId}`);
 };
 
 

@@ -9,6 +9,10 @@
   --radius-card: 16px;
   --radius-panel: 22px;
   --radius-modal: 24px;
+  --motion-short: 160ms;
+  --motion-medium: 300ms;
+  --motion-event: 520ms;
+  --motion-ease: cubic-bezier(.2,.75,.25,1);
 }
 
 .main-content { background: #181519 !important; }
@@ -29,13 +33,15 @@
   position: absolute;
   z-index: -1;
   inset: 0;
-  background-image: linear-gradient(180deg, rgba(16, 14, 17, .68), rgba(20, 17, 20, .84) 42%, rgba(19, 16, 19, .93)), var(--panel-art, none);
-  background-size: cover;
-  background-position: center;
+  background-image: linear-gradient(180deg, rgba(16, 14, 17, .68), rgba(20, 17, 20, .84) 42%, rgba(19, 16, 19, .93)), radial-gradient(ellipse at 12% 20%, rgba(221, 183, 101, .075), transparent 48%), var(--panel-art, none);
+  background-size: cover, 180% 180%, cover;
+  background-position: center, 0% 50%, center;
   background-repeat: no-repeat;
   border-radius: inherit;
   transform: scale(1.005);
 }
+.panel.active::before { animation: fol-ambient-light 34s ease-in-out infinite alternate; }
+@keyframes fol-ambient-light { to { background-position: center, 100% 50%, center; } }
 
 #panel-home { --panel-art: url("../assets/backgrounds/FOL/dashboard%20overview%20pc.jpeg"); }
 #panel-worlddev, #panel-quests, #panel-activity { --panel-art: url("../assets/backgrounds/FOL/guild%20archive%20pc.jpeg"); }
@@ -277,6 +283,7 @@
   .avatar-modal-actions { position:sticky; bottom:-18px; padding:12px 0 4px; background:linear-gradient(transparent,rgba(28,23,28,.99) 30%); }
 }
 @media (prefers-reduced-motion:reduce) {
+  .panel.active::before { animation:none !important; }
   .dashboard-welcome, .pub-hostess-stage.is-welcomed .pub-hostess-portrait, .pub-travel-monitor-icon, .travel-mode-riding { animation:none !important; }
   .pub-hostess-portrait, .pub-travel-monitor-fill, .travel-progress-marker, .pub-welcome-overlay, .pub-welcome-card { transition:none !important; }
 }

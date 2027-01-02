@@ -1251,7 +1251,7 @@ document.addEventListener("DOMContentLoaded", () => {
   setTimeout(renderFactionQuestRewardPicker, 300);
 });
 
-import { renderItemArtwork } from "./item-art.js?v=2";
+import { renderItemArtwork } from "./item-art.js?v=3";
 import { auth, db, storage } from "../firebase/firebase.js";
 import { notifyFactionMembers } from "./factionMissionNotifications.js";
 import { onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
@@ -1490,7 +1490,10 @@ function loadWorldDevelopmentEvents() {
       window.showToast('Only Alistor and Elionidas can delete World Developments.', 'error');
       return;
     }
-    if (!confirm('Delete this World Development event? This cannot be undone.')) return;
+    const confirmed = window.FOLScroll?.confirm
+      ? await window.FOLScroll.confirm({ title: 'DELETE WORLD EVENT', message: 'Delete this World Development event? This cannot be undone.' })
+      : confirm('Delete this World Development event? This cannot be undone.');
+    if (!confirmed) return;
     try {
       await deleteDoc(doc(db, 'worldEvents', id));
       window.showToast('World Development event deleted.', 'success');
@@ -3071,7 +3074,10 @@ window._toggleFactionLeadersSection = function() {
 
 
 window._deleteQuest = async function(id, type) {
-  if (!confirm('Delete this quest? This cannot be undone.')) return;
+  const confirmed = window.FOLScroll?.confirm
+    ? await window.FOLScroll.confirm({ title: 'DELETE QUEST', message: 'Delete this quest? This cannot be undone.' })
+    : confirm('Delete this quest? This cannot be undone.');
+  if (!confirmed) return;
   try {
     const col = type === 'faction' ? 'factionMissions' : 'storyQuests';
     await deleteDoc(doc(db, col, id));
@@ -3183,7 +3189,11 @@ const _DEITY_INGREDIENTS_MAP = {
 // Brings a dead player back at full HP and Mana (the deity's write is allowed by the Firestore rules).
 window._deityRevivePlayer = async function(playerUid, playerName) {
   if (!playerUid) return;
-  if (!confirm(`Revive ${playerName || 'this player'}? They return to life at full HP and Mana.`)) return;
+  const message = `Revive ${playerName || 'this player'}? They return to life at full HP and Mana.`;
+  const confirmed = window.FOLScroll?.confirm
+    ? await window.FOLScroll.confirm({ title: 'DIVINE REVIVAL', message })
+    : confirm(message);
+  if (!confirmed) return;
   try {
     const ref  = doc(db, 'characters', playerUid);
     const snap = await getDoc(ref);
@@ -5821,7 +5831,11 @@ function _editBoss(bossDocId) {
 }
 
 async function _deleteBoss(bossDocId, bossName) {
-  if (!confirm(`Delete boss "${bossName}"? This cannot be undone.`)) return;
+  const message = `Delete boss "${bossName}"? This cannot be undone.`;
+  const confirmed = window.FOLScroll?.confirm
+    ? await window.FOLScroll.confirm({ title: 'DELETE BOSS', message })
+    : confirm(message);
+  if (!confirmed) return;
   try {
     await deleteDoc(doc(db, "bosses", bossDocId));
     window.showToast(`Boss "${bossName}" deleted.`, "success");
@@ -5842,6 +5856,9 @@ async function _toggleBossActive(bossDocId, makeActive) {
 // ── Chat edit / delete helpers ────────────────────────────────────────────────
 
 function inkConfirm(message) {
+  if (window.FOLScroll?.confirm) {
+    return window.FOLScroll.confirm({ title: 'CONFIRM ACTION', message });
+  }
   document.getElementById("ink-confirm-modal")?.remove();
   return new Promise(resolve => {
     const overlay = document.createElement("div");

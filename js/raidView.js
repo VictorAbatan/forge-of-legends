@@ -90,8 +90,12 @@ function _refreshRaidUI() {
     forceEndBtn.className = 'btn-secondary';
     forceEndBtn.style.cssText = 'margin-top:12px;font-size:0.78rem;opacity:0.7;width:auto;padding:6px 14px;color:var(--ash-light)';
     forceEndBtn.textContent = '⛔ Force End Raid';
-    forceEndBtn.onclick = function() {
-      if (confirm('Force-end this raid for all party members?')) window.forceEndRaid();
+    forceEndBtn.onclick = async function() {
+      const message = 'Force-end this raid for all party members?';
+      const confirmed = window.FOLScroll?.confirm
+        ? await window.FOLScroll.confirm({ title: 'END RAID', message })
+        : confirm(message);
+      if (confirmed) window.forceEndRaid();
     };
     const waitingEl = document.getElementById('raid-waiting-msg');
     if (waitingEl && waitingEl.parentNode) waitingEl.parentNode.insertBefore(forceEndBtn, waitingEl.nextSibling);

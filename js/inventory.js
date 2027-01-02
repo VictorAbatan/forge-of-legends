@@ -1,4 +1,5 @@
 // Inventory display and material-sale interface.
+import { formatGold } from "./formatting.js?v=1";
 export function renderEquipPanel(charData, { getItemIcon, renderItemArtwork, EQUIP_WEAPON_STATS, EQUIP_ARMOR_STATS }) {
   const panel = document.getElementById('equip-panel');
   if (!panel) return;
@@ -161,7 +162,7 @@ window.previewSellMaterial = function(itemName) {
   const goldVal = SELL_RATES[tier];
   const tierColour = { mythic:"#d070e0", legendary:"#c9a84c", rare:"#5b9fe0", uncommon:"#70c090", common:"#aaa" }[tier];
   inkConfirm(
-    `Sell <strong style="color:var(--gold)">${itemName}</strong> for <strong style="color:${tierColour}">${goldVal} 🪙</strong>?`
+    `Sell <strong style="color:var(--gold)">${itemName}</strong> for <strong style="color:${tierColour}">${formatGold(goldVal)} 🪙</strong>?`
   ).then(confirmed => { if (confirmed) window.convertMaterialToGold(itemName); });
 };
 
@@ -179,8 +180,9 @@ window.convertMaterialToGold = async function(itemName) {
   window._allInvItems = getCharData().inventory;
   syncAllDisplays(getCharData());
   window._refreshInvDisplay();
-  window.showToast('Sold ' + itemName + ' and gained ' + goldVal + ' gold.', 'success');
-  logActivity('💱', '<b>Converted</b> ' + itemName + ' → <b>' + goldVal + '🪙</b>.', '#c9a84c');
+  window.showToast('Sold ' + itemName + ' and gained ' + formatGold(goldVal) + ' gold.', 'success');
+  window.FOLMotion?.play(document.getElementById('toast'), 'confirm', `material-sale:${itemName}:${Date.now()}`);
+  logActivity('💱', '<b>Converted</b> ' + itemName + ' → <b>' + formatGold(goldVal) + '🪙</b>.', '#c9a84c');
 };
 
 window._activeInvTab = "all"; // track active tab globally

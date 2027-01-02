@@ -21,7 +21,8 @@
 
 import { db, app } from "../firebase/firebase.js";
 import { chatMessagesPath } from "./chatRoute.js";
-import { renderItemArtwork } from "./item-art.js?v=2";
+import { renderItemArtwork } from "./item-art.js?v=3";
+import { formatGold } from "./formatting.js?v=1";
 import {
   doc, getDoc, getDocFromServer, addDoc,
   collection, onSnapshot, serverTimestamp,
@@ -392,6 +393,7 @@ export async function confirmTrade(tradeId) {
       .catch(e => console.warn('[Trade] Could not post completion:', e));
     _closeTradeModal();
     window.showToast?.('🤝 Trade complete!', '');
+    window.FOLMotion?.play(document.getElementById('toast'), 'milestone', `trade-complete:${tradeId}`);
   } else {
     window.showToast?.('✅ Confirmed! Your items are locked until the trade completes or you edit your offer.', '');
   }
@@ -450,7 +452,7 @@ function _getIcon(name) {
 
 function _buildTradeSummary(items, gold) {
   const parts = (items || []).map(i => `${i.qty}× ${i.name}`);
-  if (gold && gold > 0) parts.push(`${gold} gold`);
+  if (gold && gold > 0) parts.push(`${formatGold(gold)} gold`);
   return parts.length ? parts.join(', ') : 'nothing';
 }
 
@@ -792,7 +794,7 @@ function _renderTradeModal(trade, tradeId) {
 
   // Their gold
   const goldTheirs = document.getElementById('trade-gold-theirs');
-  if (goldTheirs) goldTheirs.textContent = theirGold || 0;
+  if (goldTheirs) goldTheirs.textContent = formatGold(theirGold || 0);
 
   // Labels — show confirmed tick
   const labelMine = document.getElementById('trade-label-mine');

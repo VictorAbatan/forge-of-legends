@@ -1,4 +1,5 @@
 // Player market, NPC purchases and item previews for the dashboard.
+import { formatGold } from "./formatting.js?v=1";
 export function createMarketSystem({
   db, collection, query, orderBy, where, limit, startAfter, getDocs, httpsCallable,
   getFunctionsInstance, getUid, getCharData, isAutoBattleRunning,
@@ -23,7 +24,7 @@ async function buyItem({ name, qty = 1, price }) {
   // Friendly pre-check only. The SERVER looks up the real price and checks the real
   // gold balance (buyFromShop), so a tampered price here changes nothing.
   const gold = getCharData()?.gold ?? 0;
-  if (price && gold < price * qty) { errEl.textContent = `Not enough gold. You have ${gold} coins.`; return; }
+  if (price && gold < price * qty) { errEl.textContent = `Not enough gold. You have ${formatGold(gold)} coins.`; return; }
 
   const btn = document.getElementById("btn-confirm-buy");
   btn.disabled = true; btn.textContent = "BUYING...";
@@ -49,6 +50,7 @@ async function buyItem({ name, qty = 1, price }) {
     window._allInvItems = getCharData()?.inventory || [];
     syncAllDisplays(getCharData());
     window._refreshInvDisplay();
+    window.FOLMotion?.play(document.getElementById('panel-market'), 'reward', `buy:${name}:${Date.now()}`);
     document.getElementById("buy-modal").style.display = "none";
     window.showToast(`The merchant's bargain is sealed: ${qty} × ${name} added to your pack.`, "success");
     const npcMsgEl = document.getElementById("npc-market-success-msg");
@@ -436,8 +438,8 @@ async function sellItem() {
   const { minP, maxP } = bracket;
   if (price < minP || (maxP !== Infinity && price > maxP)) {
     const rangeLabel = maxP === Infinity
-      ? `at least ${minP.toLocaleString()} coins`
-      : `between ${minP.toLocaleString()} and ${maxP.toLocaleString()} coins`;
+      ? `at least ${formatGold(minP)} coins`
+      : `between ${formatGold(minP)} and ${formatGold(maxP)} coins`;
     errEl.textContent = `Price for this item must be ${rangeLabel}.`;
     return;
   }
@@ -462,9 +464,10 @@ async function sellItem() {
     syncAllDisplays(getCharData());
     window._refreshInvDisplay?.();
 
-    window.showToast(`${item.name} is offered on the market for ${price} coins each.`, "success");
-    logActivity('🏪', `<b>Listed on Market:</b> ${item.name} × ${qty} @ ${price}💰 each.`, '#c9a84c');
+    window.showToast(`${item.name} is offered on the market for ${formatGold(price)} coins each.`, "success");
+    logActivity('🏪', `<b>Listed on Market:</b> ${item.name} × ${qty} @ ${formatGold(price)}💰 each.`, '#c9a84c');
     await incrementQuest("listing", 1);
+    window.FOLMotion?.play(document.getElementById('panel-market'), 'confirm', `market-list:${item.iid || item.name}:${Date.now()}`);
     document.getElementById("sell-modal").style.display = "none";
     loadPlayerListings();
   } catch(err) {
@@ -533,7 +536,7 @@ window.renderPlayerMarketListings = function() {
       <div class="listing-item-name">${l.itemName}</div>
       <div class="listing-item-class" style="font-family:var(--font-mono);font-size:0.6rem;letter-spacing:0.1em;color:var(--gold-dim);text-transform:uppercase;margin:2px 0">${cls}</div>
       <div class="listing-item-qty">Qty: ${l.qty}</div>
-      <div class="listing-price">${l.pricePerUnit} 🪙 <span class="listing-price-sub">per unit</span></div>
+      <div class="listing-price">${formatGold(l.pricePerUnit)} 🪙 <span class="listing-price-sub">per unit</span></div>
       <div class="listing-seller">by ${l.sellerName}</div>
       <div style="margin-top:8px">${viewBtn}${buyBtn}</div>`;
     container.appendChild(el);
@@ -697,7 +700,11 @@ async function loadPlayerListings() {
 
 window._cancelListing = async (listingId) => {
   if (!listingId) return;
-  if (!confirm("Cancel this listing and return the unsold items to your inventory?")) return;
+  const message = "Cancel this listing and return the unsold items to your inventory?";
+  const confirmed = window.FOLScroll?.confirm
+    ? await window.FOLScroll.confirm({ title: 'CANCEL MARKET LISTING', message })
+    : confirm(message);
+  if (!confirmed) return;
   try {
     const res = await httpsCallable(getFunctionsInstance(), "cancelListing")({ listingId });
     await refreshCharData();
@@ -721,7 +728,7 @@ window._buyListing = async (listingId, name, icon, price, type, maxQty) => {
     const qty = target.qty || 1;
     const totalPrice = target.price * qty;
 
-    if (gold < totalPrice) { errEl.textContent = `Not enough gold. You have ${gold} coins.`; return; }
+    if (gold < totalPrice) { errEl.textContent = `Not enough gold. You have ${formatGold(gold)} coins.`; return; }
     if (!listingId) { errEl.textContent = "Invalid listing. Please refresh the market."; return; }
 
     const btn = document.getElementById("btn-confirm-buy");

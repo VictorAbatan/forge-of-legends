@@ -2,6 +2,7 @@
 // Run from the repository root with: node tools/build-item-art-registry.cjs
 const fs = require('node:fs');
 const path = require('node:path');
+const { writeUnmappedArtwork } = require('./item-art-procedural.cjs');
 
 const source = fs.readFileSync('js/dashboard.js', 'utf8');
 const objectStart = source.indexOf('const ITEM_ICONS = {');
@@ -19,6 +20,16 @@ for (const directory of ['comigo', 'gosbell']) {
     if (filename.toLowerCase().endsWith('.png')) {
       assets.push({ id: `${directory}/${filename}`, base: path.basename(filename, '.png') });
     }
+  }
+}
+const limofeusRoot = path.join('assets/art/items/limofeus/trimmed');
+for (const category of fs.readdirSync(limofeusRoot)) {
+  const categoryPath = path.join(limofeusRoot, category);
+  if (!fs.statSync(categoryPath).isDirectory()) continue;
+  for (const filename of fs.readdirSync(categoryPath)) {
+    if (!filename.toLowerCase().endsWith('.png')) continue;
+    const base = path.basename(filename, '.png').replace(/_\d+$/, '').replace(/\d+$/, '');
+    assets.push({ id: `limofeus/trimmed/${category}/${filename}`, base, sourceCategory: category });
   }
 }
 
@@ -78,7 +89,8 @@ function assign(names, candidates, kind, isCompatible = () => true) {
   }).sort((a, b) => (b.ranked[0]?.score || 0) - (a.ranked[0]?.score || 0));
 
   for (const { name, ranked } of pending) {
-    const candidate = ranked.find(asset => asset.score >= 0 && !used.has(asset.id));
+    // Only use a downloaded drawing when its name supports the match.
+    const candidate = ranked.find(asset => asset.score >= 12 && !used.has(asset.id));
     if (candidate) {
       registry[name] = candidate.id;
       used.add(candidate.id);
@@ -154,7 +166,43 @@ assign(pickNames(/scroll|fragment|truth|quill|ink|rune|orb|soul|magic|void|essen
   return false;
 });
 
+const familyFor = name => {
+  if (weapons.includes(name)) return 'weapon';
+  if (armor.includes(name)) return 'armor';
+  if (/potion|elixir|draught|tonic|serum|infusion/i.test(name)) return 'potion';
+  if (/fish|carp|sardine|eel|snapper|minnow|koi|whale|unagi/i.test(name)) return 'fish';
+  if (/meat|steak|roast|feast|banquet|platter|meal|soup|stew|broth|skewer|sashimi|dish/i.test(name)) return 'food';
+  if (/herb|leaf|root|moss|vine|petal|bloom|flower|rose|orchid|lotus|mushroom|seed|garlic|fruit|berry|apple|pear|melon|grape|fig/i.test(name)) return 'plant';
+  if (/ore|metal|iron|copper|silver|gold|bronze|mythril|adamantium|titanium|palladium|quartz|crystal|gem|diamond|rock|stone|marble|limestone|obsidian/i.test(name)) return 'mineral';
+  if (/bone|fang|claw|horn|hide|leather|fur|feather|scale|heart|eye|fat|venison|phoenix|cyclops|leviathan|dragon|toad/i.test(name)) return 'creature';
+  if (/wood|bark|branch|tree|log/i.test(name)) return 'wood';
+  if (/scroll|fragment|truth|quill|ink|rune|orb|soul|magic|void|essence|relic|tear|dew|oath|shackle|footprint|water/i.test(name)) return 'magic';
+  return 'misc';
+};
+const familyAssetMatch = (family, base) => {
+  const patterns = {
+    weapon: /sword|dagger|knife|bow|staff|wand|axe|cleaver|hammer|mace|spear|rapier|javelin|glaive|maul|club|falx|estoc|claymore|zweihander|halberd|pickaxe|shovel|harpoon|spellbook|implement|sling/i,
+    armor: /chestplate|helmet|hat|hood|boots|shield|buckler|shirt|pants|ring|necklace|belt|cloak|robe|pouch|cape|circlet|underwear|shorts|mantle|vest|coat|armor|armour|hide|chain|plate/i,
+    potion: /potion|testtube|alembic|bottle|cauldron|vase/i,
+    fish: /fish|whale|eel|koi|carp|sardine|snapper|puffer|trout/i,
+    food: /bread|drumstick|carrot|tomato|apple|fruit|fish|cauldron|dumpling|coffee|meat|meal/i,
+    plant: /herb|leaf|flower|rose|mushroom|tree|twig|log|fruit|vine|foliage|bloom/i,
+    mineral: /metalbars|crystal|diamond|rock|stone|gem|ore|mine|ritualstone|pickaxe|meteor/i,
+    creature: /skull|feather|eye|blood|track|monster|ghost|slime|rat|bat|bones|fang|claw|horn/i,
+    wood: /log|twig|tree|pine|forest|plank|stump|vine/i,
+    magic: /scroll|book|note|crystal|star|magicwand|eye|ritual|orb|spark|document|paper|spell/i,
+    misc: /backpack|bag|barrel|banner|chain|chest|coin|crate|crown|document|gate|moneybag|net|paper|sign|torch|vase|compass|pouch|scroll/i
+  };
+  return patterns[family]?.test(base) || false;
+};
+writeUnmappedArtwork(catalog, registry, used, 'assets/art/items', familyFor, itemWeaponType, armorSlot);
+
 const missing = catalog.filter(name => !registry[name]);
+const artworkSources = Object.entries(registry).reduce((counts, [, artwork]) => {
+  const source = (Array.isArray(artwork) ? artwork[0] : artwork).split('/')[0];
+  counts[source] = (counts[source] || 0) + 1;
+  return counts;
+}, {});
 const files = Object.values(registry).flatMap(value => typeof value === 'string' ? [value] : value);
 const duplicates = files.filter((file, index) => files.indexOf(file) !== index);
 if (duplicates.length) throw new Error(`Duplicate artwork assigned: ${[...new Set(duplicates)].join(', ')}`);
@@ -169,26 +217,19 @@ const safePairAlt = robustLookup.replace(
   "renderImage(file, rawName + ' dagger ' + (index + 1), 'item-art-pair-piece')",
   "renderImage(file, escapeAttribute(rawName + ' dagger ' + (index + 1)), 'item-art-pair-piece')"
 );
-fs.writeFileSync('js/item-art.js', safePairAlt);
-fs.writeFileSync('assets/art/items/ITEMS_NEEDING_ART.txt', `Items still using the star fallback (${missing.length}):\n\n${missing.map(name => `- ${name}`).join('\n')}\n`);
-const groups = [
-  ['Weapons', missing.filter(name => weapons.includes(name))],
-  ['Armor', missing.filter(name => armor.includes(name))],
-  ['Potions and food', missing.filter(name => !weapons.includes(name) && !armor.includes(name) && /potion|elixir|draught|tonic|serum|infusion|meat|steak|roast|feast|banquet|platter|meal|soup|stew|broth|skewer|sashimi|dish/i.test(name))],
-  ['Materials, creatures, and quest items', missing.filter(name => !weapons.includes(name) && !armor.includes(name) && !/potion|elixir|draught|tonic|serum|infusion|meat|steak|roast|feast|banquet|platter|meal|soup|stew|broth|skewer|sashimi|dish/i.test(name))]
-];
+const noStarArtwork = safePairAlt.replace('✦', '◇');
+for (const file of files) {
+  if (!fs.existsSync(path.join('assets/art/items', file))) throw new Error(`Missing image file: ${file}`);
+}
+if (missing.length) throw new Error(`Catalog items still need artwork: ${missing.join(', ')}`);
+fs.writeFileSync('js/item-art.js', noStarArtwork);
+fs.writeFileSync('assets/art/items/ITEMS_NEEDING_ART.txt', `All ${catalog.length} catalog items have explicit artwork assignments.\n`);
 const markdown = [
-  '# Items still using the star fallback',
-  '',
-  `**${missing.length} of ${catalog.length} catalog items** still need compatible, unique artwork. Each image assigned so far is used by one catalog item only.`,
-  '',
-  ...groups.flatMap(([heading, entries]) => [`## ${heading} (${entries.length})`, '', ...(entries.length ? entries.map(name => `- ${name}`) : ['- None']), '']),
-  '## Sourcing plan',
-  '',
-  'The first candidate is [Larchrow’s 239 RPG Item Icons](https://larchrow.itch.io/larchrow-rpg-item-icons). Its creator lists distinct weapons, armor, potions, food, materials, magic and miscellaneous icons; says the set uses no generative AI; and permits use in commercial and non-commercial games. The pack license prohibits reselling or redistributing the assets as a standalone pack, so keep the files embedded in the game and retain the license/credit details.',
-  '',
-  'After adding a pack, match the missing names to the closest correct item type, keep every source file assigned once, and regenerate this report. For any remaining fantasy-specific names, source a second no-AI pack with an explicit game-use license or commission original icons; do not reuse a generic icon to fill the gap.',
-  ''
+  '# Item artwork coverage', '',
+  `**${Object.keys(registry).length}/${catalog.length} catalog items have explicit artwork.** No item uses the star fallback. Each assigned source file is used once; Twin Daggers is composed from two separate dagger drawings.`, '',
+  `Artwork mix: ${artworkSources.generated || 0} original item-specific SVGs and ${Object.entries(artworkSources).filter(([source]) => source !== 'generated').reduce((sum, [, count]) => sum + count, 0)} sourced hand-drawn icons.`, '',
+  `The coverage check found ${missing.length} unresolved items, ${duplicates.length} repeated source assignments, and ${files.filter(file => !fs.existsSync(path.join('assets/art/items', file))).length} missing image files.`, '',
+  'Artwork sources and licenses are listed in [CREDITS.txt](CREDITS.txt).', ''
 ].join('\n');
 fs.writeFileSync('assets/art/items/ITEMS_NEEDING_ART.md', markdown);
 console.log(`Registry: ${Object.keys(registry).length}/${catalog.length}; unresolved ${missing.length}; duplicate files ${duplicates.length}`);
